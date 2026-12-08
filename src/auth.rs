@@ -25,7 +25,6 @@ const DIGEST_AUTH_TIMEOUT: u32 = 60 * 60; // 1 hour
 /// authenticated clients can add entries, and expired entries are pruned, but
 /// the cap keeps a long-running server's memory use predictable.
 const MAX_NONCE_COUNTS: usize = 10_000;
-const TOKEN_EXPIRATION: u64 = 1000 * 60 * 60 * 24 * 3; // 3 days
 /// Upper bound on the depth of an auth rule path. The permission tree is built
 /// and traversed recursively, so an absurdly deep rule would otherwise risk a
 /// stack overflow (which aborts the process under `panic = "abort"`).
@@ -369,12 +368,12 @@ impl AccessControl {
             .is_some_and(|access_paths| !access_paths.perm().indexonly())
     }
 
-    pub fn generate_token(&self, path: &str, user: &str) -> Result<String> {
+    pub fn generate_token(&self, path: &str, user: &str, token_expiration: u64) -> Result<String> {
         let (pass, _) = self
             .users
             .get(user)
             .ok_or_else(|| anyhow!("Not found user '{user}'"))?;
-        let exp = (unix_now().as_millis() as u64).saturating_add(TOKEN_EXPIRATION);
+        let exp = (unix_now().as_millis() as u64).saturating_add(token_expiration);
         let message = format!("{path}:{exp}");
         let signing_key = derive_secret_key(user, pass);
         let sig = signing_key.sign(message.as_bytes()).to_bytes();
