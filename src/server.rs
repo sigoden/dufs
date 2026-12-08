@@ -1304,7 +1304,7 @@ impl Server {
                 return Ok(());
             }
         };
-        let output = self.args.auth.generate_token(relative_path, &user)?;
+        let output = self.args.auth.generate_token(relative_path, &user, self.args.token_expiration)?;
         res.headers_mut()
             .typed_insert(ContentType::from(mime_guess::mime::TEXT_PLAIN_UTF_8));
         res.headers_mut()

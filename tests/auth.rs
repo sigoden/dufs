@@ -765,6 +765,28 @@ fn token_auth_cannot_renew(
 }
 
 #[rstest]
+fn token_auth_expires(
+    #[with(&["-a", "user:pass@/", "--token-expiration", "200"])] server: TestServer,
+) -> Result<(), Error> {
+    let url = format!("{}index.html?tokengen", server.url());
+    let token = fetch!(b"GET", &url)
+        .basic_auth("user", Some("pass"))
+        .send()?
+        .text()?;
+
+    let url = format!("{}index.html?token={token}", server.url());
+    let resp = fetch!(b"GET", &url).send()?;
+    assert_eq!(resp.status(), 200);
+
+    // The token is not accepted after expired.
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let resp = fetch!(b"GET", &url).send()?;
+    assert_eq!(resp.status(), 401);
+
+    Ok(())
+}
+
+#[rstest]
 fn auth_digest_malformed_header(
     #[with(&["--auth", "user:pass@/:rw", "-A"])] server: TestServer,
 ) -> Result<(), Error> {

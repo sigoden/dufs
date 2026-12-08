@@ -214,6 +214,15 @@ pub fn build_cli() -> Command {
                 .value_parser(value_parser!(PathBuf))
                 .help("Specify the file to save logs to, other than stdout/stderr"),
         )
+       .arg(
+            Arg::new("token-expiration")
+                .env("DUFS_TOKEN_EXPIRATION")
+                .hide_env(true)
+                .long("token-expiration")
+                .value_parser(value_parser!(u64))
+                .help("Specify download token's expiration time in milliseconds [default: 3 days]")
+                .value_name("ms"),
+        )
         .arg(
             Arg::new("compress")
                 .env("DUFS_COMPRESS")
@@ -300,6 +309,9 @@ pub struct Args {
     #[serde(rename = "log-format")]
     pub http_logger: HttpLogger,
     pub log_file: Option<PathBuf>,
+    #[serde(default = "default_token_expiration")]
+    #[default(default_token_expiration())]
+    pub token_expiration: u64,
     pub compress: Compress,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
@@ -424,6 +436,10 @@ impl Args {
 
         if let Some(log_file) = matches.get_one::<PathBuf>("log-file") {
             args.log_file = Some(log_file.clone());
+        }
+
+        if let Some(token_expiration) = matches.get_one::<u64>("token-expiration") {
+            args.token_expiration = *token_expiration;
         }
 
         if let Some(compress) = matches.get_one::<Compress>("compress") {
@@ -643,6 +659,10 @@ fn default_addrs() -> Vec<BindAddr> {
 
 fn default_port() -> u16 {
     5000
+}
+
+fn default_token_expiration() -> u64 {
+    1000 * 60 * 60 * 24 * 3 // 3 days
 }
 
 #[cfg(test)]
