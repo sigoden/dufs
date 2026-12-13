@@ -2324,8 +2324,14 @@ async fn zip_dir<W: AsyncWrite + Unpin>(
 fn extract_cache_headers(meta: &Metadata) -> Option<(ETag, LastModified)> {
     let mtime = meta.modified().ok().or_else(|| meta.created().ok())?;
     let etag = etag_from_metadata(meta)?.parse::<ETag>().ok()?;
-    let last_modified = LastModified::from(mtime);
+    let last_modified = to_last_modified(mtime)?;
     Some((etag, last_modified))
+}
+
+/// `LastModified::from` panics outside 1970..10000, so skip such times.
+fn to_last_modified(mtime: SystemTime) -> Option<LastModified> {
+    let secs = mtime.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs();
+    (secs < 253_402_300_800).then(|| LastModified::from(mtime))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2630,4 +2636,24 @@ where
         }
     }
     paths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn test_to_last_modified_out_of_range() {
+        assert!(to_last_modified(SystemTime::UNIX_EPOCH).is_some());
+        assert!(to_last_modified(SystemTime::UNIX_EPOCH - Duration::from_secs(1)).is_none());
+        assert!(
+            to_last_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(253_402_300_799))
+                .is_some()
+        );
+        assert!(
+            to_last_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(253_402_300_800))
+                .is_none()
+        );
+    }
 }
