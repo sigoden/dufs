@@ -555,3 +555,156 @@ fn patch_if_match(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     assert_eq!(resp.status(), 204);
     Ok(())
 }
+
+fn read_http_response_head(
+    reader: &mut std::io::BufReader<std::net::TcpStream>,
+) -> Result<(u16, Vec<(String, String)>), Error> {
+    use std::io::{BufRead, Read};
+
+    let mut status_line = String::new();
+    let n = reader.read_line(&mut status_line)?;
+    assert!(n > 0, "unexpected EOF reading HTTP status line");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or("missing HTTP status code")?
+        .parse()?;
+
+    let mut headers = Vec::new();
+    let mut content_length: usize = 0;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        if line == "\r\n" || line == "\n" || line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if key == "content-length" {
+                content_length = val.parse()?;
+            }
+            headers.push((key, val));
+        }
+    }
+    if content_length > 0 {
+        let mut body = vec![0u8; content_length];
+        reader.read_exact(&mut body)?;
+    }
+    Ok((status, headers))
+}
+
+#[rstest]
+fn propfind_split_packet_preserves_keep_alive(server: TestServer) -> Result<(), Error> {
+    use std::io::{BufReader, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let mut stream = TcpStream::connect(("127.0.0.1", server.port()))?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_nodelay(true)?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+
+    let body = b"<d:propfind xmlns:d='DAV:'><d:prop><d:displayname/></d:prop></d:propfind>";
+    let head = format!(
+        "PROPFIND / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nDepth: 1\r\nContent-Length: {}\r\n\r\n",
+        server.port(),
+        body.len()
+    );
+
+    // Send headers and XML body in separate writes (as Go's net/http does).
+    stream.write_all(head.as_bytes())?;
+    stream.flush()?;
+    std::thread::sleep(Duration::from_millis(50));
+    stream.write_all(body)?;
+    stream.flush()?;
+
+    let (status1, _) = read_http_response_head(&mut reader)?;
+    assert_eq!(status1, 207);
+
+    // The same HTTP/1.1 connection must remain open for the next request.
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()?;
+
+    let (status2, _) = read_http_response_head(&mut reader)?;
+    assert_eq!(status2, 207);
+    Ok(())
+}
+
+#[rstest]
+fn propfind_unauth_split_packet_preserves_keep_alive(
+    #[with(&["-a", "user:pass@/:rw"])] server: TestServer,
+) -> Result<(), Error> {
+    use std::io::{BufReader, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let mut stream = TcpStream::connect(("127.0.0.1", server.port()))?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_nodelay(true)?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+
+    let body = b"<d:propfind xmlns:d='DAV:'><d:prop><d:displayname/></d:prop></d:propfind>";
+    let unauth_head = format!(
+        "PROPFIND / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nDepth: 1\r\nContent-Length: {}\r\n\r\n",
+        server.port(),
+        body.len()
+    );
+
+    stream.write_all(unauth_head.as_bytes())?;
+    stream.flush()?;
+    std::thread::sleep(Duration::from_millis(50));
+    stream.write_all(body)?;
+    stream.flush()?;
+
+    let (status1, _) = read_http_response_head(&mut reader)?;
+    assert_eq!(status1, 401);
+
+    // Retry with Basic auth on the exact same keep-alive socket.
+    let auth_head = format!(
+        "PROPFIND / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Basic dXNlcjpwYXNz\r\nDepth: 1\r\nContent-Length: {}\r\n\r\n",
+        server.port(),
+        body.len()
+    );
+    stream.write_all(auth_head.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()?;
+
+    let (status2, _) = read_http_response_head(&mut reader)?;
+    assert_eq!(status2, 207);
+    Ok(())
+}
+
+#[rstest]
+fn rejected_large_put_sets_connection_close(
+    #[with(&["-a", "user:pass@/:rw", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    use std::io::{BufReader, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let mut stream = TcpStream::connect(("127.0.0.1", server.port()))?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+
+    let body = vec![b'x'; 128 * 1024];
+    let head = format!(
+        "PUT /denied.bin HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: {}\r\n\r\n",
+        server.port(),
+        body.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(&body)?;
+    stream.flush()?;
+
+    let (status, headers) = read_http_response_head(&mut reader)?;
+    assert_eq!(status, 401);
+    assert!(
+        headers
+            .iter()
+            .any(|(k, v)| k == "connection" && v.eq_ignore_ascii_case("close")),
+        "expected Connection: close header, got: {headers:?}"
+    );
+    Ok(())
+}
