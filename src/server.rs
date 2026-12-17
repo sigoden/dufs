@@ -5,7 +5,8 @@ use crate::error::DufsErrorCode;
 use crate::http_utils::{body_full, IncomingStream, LengthLimitedStream};
 use crate::noscript::{detect_noscript, generate_noscript_html};
 use crate::utils::{
-    decode_uri, encode_uri, get_file_name, glob, join_within, parse_range, try_get_file_name,
+    decode_uri, encode_uri, get_file_name, glob, join_within, parse_range, to_last_modified,
+    try_get_file_name,
 };
 use crate::Args;
 
@@ -2324,7 +2325,7 @@ async fn zip_dir<W: AsyncWrite + Unpin>(
 fn extract_cache_headers(meta: &Metadata) -> Option<(ETag, LastModified)> {
     let mtime = meta.modified().ok().or_else(|| meta.created().ok())?;
     let etag = etag_from_metadata(meta)?.parse::<ETag>().ok()?;
-    let last_modified = LastModified::from(mtime);
+    let last_modified = to_last_modified(mtime)?;
     Some((etag, last_modified))
 }
 
