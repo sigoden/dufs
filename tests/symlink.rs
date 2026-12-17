@@ -13,7 +13,7 @@ use std::os::unix::fs::symlink as symlink_file;
 use std::os::windows::fs::symlink_dir;
 
 #[rstest]
-fn default_not_allow_symlink(server: TestServer, tmpdir: TempDir) -> Result<(), Error> {
+fn default_denies_external_symlinks(server: TestServer, tmpdir: TempDir) -> Result<(), Error> {
     // Create symlink directory "foo" to point outside the root
     let dir = "foo";
     symlink_dir(tmpdir.path(), server.path().join(dir)).expect("Couldn't create symlink");
@@ -29,8 +29,25 @@ fn default_not_allow_symlink(server: TestServer, tmpdir: TempDir) -> Result<(), 
 }
 
 #[rstest]
-fn allow_symlink(
-    #[with(&["--allow-symlink"])] server: TestServer,
+fn allow_all_does_not_follow_external_symlinks(
+    #[with(&["-A"])] server: TestServer,
+    tmpdir: TempDir,
+) -> Result<(), Error> {
+    let dir = "foo";
+    symlink_dir(tmpdir.path(), server.path().join(dir)).expect("Couldn't create symlink");
+    let resp = reqwest::blocking::get(format!("{}{}", server.url(), dir))?;
+    assert_eq!(resp.status(), 404);
+    let resp = reqwest::blocking::get(format!("{}{}/index.html", server.url(), dir))?;
+    assert_eq!(resp.status(), 404);
+    let resp = reqwest::blocking::get(server.url())?;
+    let paths = utils::retrieve_index_paths(&resp.text()?);
+    assert!(!paths.contains(&format!("{dir}/")));
+    Ok(())
+}
+
+#[rstest]
+fn external_symlinks(
+    #[with(&["--external-symlinks"])] server: TestServer,
     tmpdir: TempDir,
 ) -> Result<(), Error> {
     // Create symlink directory "foo" to point outside the root
@@ -200,12 +217,12 @@ fn move_retarget_denied(
     Ok(())
 }
 
-/// `--allow-symlink` keeps its meaning with access rules: a link that resolves
+/// `--external-symlinks` keeps its meaning with access rules: a link that resolves
 /// outside the root is served under the requested path's permission.
 #[cfg(unix)]
 #[rstest]
 fn symlink_outside_root_follows_request_path(
-    #[with(&["--auth", "alice:alice@/public:ro,/rw:rw", "--allow-symlink", "-A"])]
+    #[with(&["--auth", "alice:alice@/public:ro,/rw:rw", "--external-symlinks", "-A"])]
     server: TestServer,
 ) -> Result<(), Error> {
     let outside = assert_fs::TempDir::new()?;
@@ -407,7 +424,7 @@ fn listing_and_search_follow_target_descendants(
 #[cfg(unix)]
 #[rstest]
 fn listing_through_symlink_hides_denied_entries(
-    #[with(&["--auth", "alice:alice@/public:rw,/shared/team/secret.txt:ro", "--allow-symlink"])]
+    #[with(&["--auth", "alice:alice@/public:rw,/shared/team/secret.txt:ro", "--external-symlinks"])]
     server: TestServer,
 ) -> Result<(), Error> {
     std::fs::create_dir_all(server.path().join("shared/team"))?;

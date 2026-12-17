@@ -755,7 +755,7 @@ impl Server {
                 self.running.clone(),
                 path_buf,
                 hidden,
-                self.args.allow_symlink,
+                self.args.external_symlinks,
                 self.args.serve_path.clone(),
                 self.args.auth.clone(),
                 user.clone(),
@@ -816,7 +816,7 @@ impl Server {
         let hidden = self.args.hidden.clone();
         let running = self.running.clone();
         let compression = self.args.compress.to_compression();
-        let follow_symlinks = self.args.allow_symlink;
+        let follow_symlinks = self.args.external_symlinks;
         let serve_path = self.args.serve_path.clone();
         let auth = self.args.auth.clone();
         tokio::spawn(async move {
@@ -1676,7 +1676,7 @@ impl Server {
     }
 
     async fn guard_root_contained(&self, path: &Path) -> bool {
-        if self.args.allow_symlink {
+        if self.args.external_symlinks {
             return false;
         }
         let mut check_path = path.to_path_buf();
@@ -1982,7 +1982,7 @@ impl Server {
         let (meta, meta2) = tokio::join!(fs::metadata(&path), fs::symlink_metadata(&path));
         let (meta, meta2) = (meta?, meta2?);
         let is_symlink = meta2.is_symlink();
-        if !self.args.allow_symlink && is_symlink && !self.is_root_contained(path).await {
+        if !self.args.external_symlinks && is_symlink && !self.is_root_contained(path).await {
             return Ok(None);
         }
         let is_dir = meta.is_dir();
@@ -2647,7 +2647,7 @@ where
                 {
                     // We walked outside the server's root. This could only have
                     // happened if we followed a symlink, and hence we only allow it
-                    // if allow_symlink is enabled, otherwise we skip this entry.
+                    // if external symlinks are enabled, otherwise we skip this entry.
                     if is_dir {
                         it.skip_current_dir();
                     }

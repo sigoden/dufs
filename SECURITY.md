@@ -24,7 +24,7 @@ communicate later to fill in any details we need after that first note is shared
 
 Authorization checks both the requested path and its canonical target, and the stricter result wins:
 a symlink never grants access its target lacks. Unresolvable targets, such as link loops, are denied.
-Out-of-root targets have no path rules and are governed by `--allow-symlink` (not served without it)
+Out-of-root targets have no path rules and are governed by `--external-symlinks` (not served without it)
 plus the requested path's permission.
 
 To grant write access to shared content, grant it on the target path explicitly; a link inside a
