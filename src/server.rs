@@ -2306,7 +2306,7 @@ async fn zip_dir<W: AsyncWrite + Unpin>(
     running: Arc<AtomicBool>,
 ) -> Result<()> {
     let hidden = Arc::new(hidden.to_vec());
-    let zip_paths = tokio::task::spawn(collect_dir_entries(
+    let entries = stream_dir_entries(
         access_paths,
         running,
         dir.to_path_buf(),
@@ -2324,10 +2324,10 @@ async fn zip_dir<W: AsyncWrite + Unpin>(
                 file_type.is_file() || file_type.is_dir()
             }
         },
-    ))
-    .await?;
+    );
+    pin_mut!(entries);
     let mut zip = ZipWriter::new(&mut *writer).with_compression_level(compression);
-    for zip_path in zip_paths.into_iter() {
+    while let Some(zip_path) = futures_util::StreamExt::next(&mut entries).await {
         let filename = match zip_path
             .strip_prefix(dir)
             .ok()
@@ -2582,6 +2582,89 @@ fn has_query_flag(query_params: &HashMap<String, String>, name: &str) -> bool {
         .unwrap_or_default()
 }
 
+fn stream_dir_entries<F>(
+    access_paths: AccessPaths,
+    running: Arc<AtomicBool>,
+    path: PathBuf,
+    hidden: Arc<Vec<String>>,
+    follow_symlinks: bool,
+    serve_path: PathBuf,
+    auth: AccessControl,
+    user: Option<String>,
+    include_entry: F,
+) -> impl futures_util::Stream<Item = PathBuf>
+where
+    F: Fn(&DirEntry) -> bool,
+{
+    async_stream::stream! {
+        for dir in access_paths.entry_paths(&path) {
+            let mut it = WalkDir::new(&dir).follow_links(true).into_iter();
+            it.next();
+            while let Some(entry) = it.next() {
+                if !running.load(atomic::Ordering::SeqCst) {
+                    break;
+                }
+                let entry = match entry {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                let entry_path = entry.path();
+                let base_name = get_file_name(entry_path);
+                let is_dir = entry.file_type().is_dir();
+                if is_hidden(&hidden, base_name, is_dir) {
+                    if is_dir {
+                        it.skip_current_dir();
+                    }
+                    continue;
+                }
+
+                if !follow_symlinks
+                    && !fs::canonicalize(entry_path)
+                        .await
+                        .ok()
+                        .map(|v| v.starts_with(&serve_path))
+                        .unwrap_or_default()
+                {
+                    // We walked outside the server's root. This could only have
+                    // happened if we followed a symlink, and hence we only allow it
+                    // if allow_symlink is enabled, otherwise we skip this entry.
+                    if is_dir {
+                        it.skip_current_dir();
+                    }
+                    continue;
+                }
+
+                // Check every entry, not only links: a junction or another
+                // filesystem alias may not report as a symlink, and a link below a
+                // symlinked directory changes the target of paths that are not
+                // links themselves. Without this, an archive or search could read
+                // through the alias and bypass path rules.
+                if auth.has_rules() {
+                    let rel_path = entry_path
+                        .strip_prefix(&serve_path)
+                        .ok()
+                        .map(normalize_path)
+                        .unwrap_or_default();
+                    if !auth
+                        .can_access(user.as_deref(), &rel_path, &Method::GET, &serve_path)
+                        .await
+                    {
+                        if is_dir {
+                            it.skip_current_dir();
+                        }
+                        continue;
+                    }
+                }
+
+                if !include_entry(&entry) {
+                    continue;
+                }
+                yield entry_path.to_path_buf();
+            }
+        }
+    }
+}
+
 async fn collect_dir_entries<F>(
     access_paths: AccessPaths,
     running: Arc<AtomicBool>,
@@ -2596,71 +2679,16 @@ async fn collect_dir_entries<F>(
 where
     F: Fn(&DirEntry) -> bool,
 {
-    let mut paths: Vec<PathBuf> = vec![];
-    for dir in access_paths.entry_paths(&path) {
-        let mut it = WalkDir::new(&dir).follow_links(true).into_iter();
-        it.next();
-        while let Some(entry) = it.next() {
-            if !running.load(atomic::Ordering::SeqCst) {
-                break;
-            }
-            let entry = match entry {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            let entry_path = entry.path();
-            let base_name = get_file_name(entry_path);
-            let is_dir = entry.file_type().is_dir();
-            if is_hidden(&hidden, base_name, is_dir) {
-                if is_dir {
-                    it.skip_current_dir();
-                }
-                continue;
-            }
-
-            if !follow_symlinks
-                && !fs::canonicalize(entry_path)
-                    .await
-                    .ok()
-                    .map(|v| v.starts_with(&serve_path))
-                    .unwrap_or_default()
-            {
-                // We walked outside the server's root. This could only have
-                // happened if we followed a symlink, and hence we only allow it
-                // if allow_symlink is enabled, otherwise we skip this entry.
-                if is_dir {
-                    it.skip_current_dir();
-                }
-                continue;
-            }
-
-            // Check every entry, not only links: a junction or another
-            // filesystem alias may not report as a symlink, and a link below a
-            // symlinked directory changes the target of paths that are not
-            // links themselves. Without this, an archive or search could read
-            // through the alias and bypass path rules.
-            if auth.has_rules() {
-                let rel_path = entry_path
-                    .strip_prefix(&serve_path)
-                    .ok()
-                    .map(normalize_path)
-                    .unwrap_or_default();
-                if !auth
-                    .can_access(user.as_deref(), &rel_path, &Method::GET, &serve_path)
-                    .await
-                {
-                    if is_dir {
-                        it.skip_current_dir();
-                    }
-                    continue;
-                }
-            }
-
-            if !include_entry(&entry) {
-                continue;
-            }
-            paths.push(entry_path.to_path_buf());
-        }
-    }
-    paths
+    futures_util::StreamExt::collect(stream_dir_entries(
+        access_paths,
+        running,
+        path,
+        hidden,
+        follow_symlinks,
+        serve_path,
+        auth,
+        user,
+        include_entry,
+    ))
+    .await
 }
