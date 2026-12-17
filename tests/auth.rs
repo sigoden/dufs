@@ -849,7 +849,7 @@ fn windows_tilde_file_names_are_allowed(
     assert_eq!(resp.bytes()?.as_ref(), b"tilde-ok");
 
     let url = format!("{}new~file.txt", server.url());
-    let resp = fetch!(b"PUT", &url).body(b"new-tilde").send()?;
+    let resp = fetch!(b"PUT", &url).body(&b"new-tilde"[..]).send()?;
     assert_eq!(resp.status(), 201);
     let resp = fetch!(b"GET", &url).send()?;
     assert_eq!(resp.status(), 200);
