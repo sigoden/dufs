@@ -76,6 +76,7 @@ Options:
       --log-format <format>  Customize http log format
       --log-file <file>      Specify the file to save logs to, other than stdout/stderr
       --compress <level>     Set zip compress level [default: low] [possible values: none, low, medium, high]
+      --set <key=value>      Set advanced options, e.g. --set sort=mtime --set order=desc (`--set help` to list)
       --completions <shell>  Print shell completion script for <shell> [possible values: bash, elvish, fish, powershell, zsh]
       --tls-cert <path>      Path to an SSL/TLS certificate to serve with HTTPS
       --tls-key <path>       Path to the SSL/TLS certificate's private key
@@ -367,6 +368,7 @@ All options can be set using environment variables prefixed with `DUFS_`.
     --log-format <format>   DUFS_LOG_FORMAT=""
     --log-file <file>       DUFS_LOG_FILE=./dufs.log
     --compress <compress>   DUFS_COMPRESS=low
+    --set <key=value>       DUFS_SET="sort=mtime,order=desc"
     --tls-cert <path>       DUFS_TLS_CERT=cert.pem
     --tls-key <path>        DUFS_TLS_KEY=key.pem
 ```
@@ -405,9 +407,48 @@ assets: ./assets/
 log-format: '$remote_addr "$request" $status $http_user_agent'
 log-file: ./dufs.log
 compress: low
+set:
+  sort: name
+  order: asc
+  token-expiration: 3d
+  digest-auth-timeout: 1h
+  upload-concurrency: 1
+  edit-max-size: 4m
+  resumable-upload-min-size: 20m
 tls-cert: tests/data/cert.pem
 tls-key: tests/data/key_pkcs1.pem
 ```
+
+### Advanced Settings
+
+Advanced settings can be set without adding dedicated CLI flags:
+
+- CLI: `--set key=value` (repeatable, or comma-separated)
+- Environment: `DUFS_SET="key=value,key2=value2"`
+- Configuration file: under the `set:` block
+
+```sh
+dufs -A --set sort=mtime --set order=desc --set token-expiration=7d --set upload-concurrency=4 /data
+dufs --set sort=size,order=desc /data
+dufs --set help  # list all advanced settings
+```
+
+| key | default | description |
+| --- | --- | --- |
+| `sort` | `name` | Default directory listing sort: `name`, `mtime`, `size` |
+| `order` | `asc` | Default directory listing order: `asc`, `desc` |
+| `token-expiration` | `3d` | Share token expiration time |
+| `digest-auth-timeout` | `1h` | Digest auth nonce timeout |
+| `upload-concurrency` | `1` | Max concurrent browser uploads |
+| `edit-max-size` | `4m` | Max editable text file size |
+| `resumable-upload-min-size` | `20m` | Min size to retain failed uploads for resuming |
+
+Durations use units `ms`/`s`/`m`/`h`/`d` and may be combined, e.g. `3d`, `8h`, `5m30s`.
+Sizes use units `b`/`k`/`m`/`g`/`t` (1024-based), e.g. `4m`, `20m`, `1g`.
+
+Advanced keys must be placed under `set:` in the configuration file; using them as top-level keys is reported as an error.
+
+Request query parameters such as `?sort=size&order=desc` still override the configured sort default for that request.
 
 ### Customize UI
 

@@ -33,3 +33,37 @@ fn print_completions() -> Result<(), Error> {
 
     Ok(())
 }
+
+#[test]
+/// Print advanced settings and exit.
+fn print_settings_help() -> Result<(), Error> {
+    let output = std::process::Command::new(assert_cmd::cargo::cargo_bin!())
+        .args(["--set", "help"])
+        .output()?;
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout)?;
+    for key in [
+        "sort",
+        "order",
+        "token-expiration",
+        "digest-auth-timeout",
+        "upload-concurrency",
+        "edit-max-size",
+        "resumable-upload-min-size",
+    ] {
+        assert!(text.contains(key), "missing setting `{key}` in help");
+    }
+    Ok(())
+}
+
+#[test]
+/// DUFS_SET is accepted as the environment form of --set.
+fn print_settings_help_from_env() -> Result<(), Error> {
+    let output = std::process::Command::new(assert_cmd::cargo::cargo_bin!())
+        .env("DUFS_SET", "help")
+        .output()?;
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout)?;
+    assert!(text.contains("token-expiration"));
+    Ok(())
+}

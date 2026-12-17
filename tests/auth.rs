@@ -895,6 +895,22 @@ fn token_auth(#[with(&["-a", "user:pass@/"])] server: TestServer) -> Result<(), 
 }
 
 #[rstest]
+fn token_auth_expiration(
+    #[with(&["-a", "user:pass@/", "--set", "token-expiration=1ms"])] server: TestServer,
+) -> Result<(), Error> {
+    let url = format!("{}index.html?tokengen", server.url());
+    let token = fetch!(b"GET", &url)
+        .basic_auth("user", Some("pass"))
+        .send()?
+        .text()?;
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let url = format!("{}index.html?token={token}", server.url());
+    let resp = fetch!(b"GET", &url).send()?;
+    assert_eq!(resp.status(), 401);
+    Ok(())
+}
+
+#[rstest]
 fn token_auth_cannot_renew(
     #[with(&["-a", "user:pass@/"])] server: TestServer,
 ) -> Result<(), Error> {

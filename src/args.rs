@@ -1,13 +1,14 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use async_deflate_zip::CompressionLevel;
 use clap::builder::{PossibleValue, PossibleValuesParser};
 use clap::{value_parser, Arg, ArgAction, ArgMatches, Command, ValueEnum};
 use clap_complete::{generate, Generator, Shell};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use smart_default::SmartDefault;
 use std::env;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::auth::AccessControl;
 use crate::http_logger::HttpLogger;
@@ -224,6 +225,16 @@ pub fn build_cli() -> Command {
                 .help("Set zip compress level [default: low]")
         )
         .arg(
+            Arg::new("set")
+                .env("DUFS_SET")
+                .hide_env(true)
+                .long("set")
+                .value_name("key=value")
+                .action(ArgAction::Append)
+                .value_delimiter(',')
+                .help("Set advanced options, e.g. --set sort=mtime --set order=desc (`--set help` to list)"),
+        )
+        .arg(
             Arg::new("completions")
                 .long("completions")
                 .value_name("shell")
@@ -257,6 +268,89 @@ pub fn build_cli() -> Command {
 
 pub fn print_completions<G: Generator>(gen: G, cmd: &mut Command) {
     generate(gen, cmd, cmd.get_name().to_string(), &mut std::io::stdout());
+}
+
+pub const DEFAULT_TOKEN_EXPIRATION: Duration = Duration::from_secs(60 * 60 * 24 * 3);
+pub const DEFAULT_DIGEST_AUTH_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+pub const DEFAULT_UPLOAD_CONCURRENCY: usize = 1;
+pub const DEFAULT_EDIT_MAX_SIZE: u64 = 4 * 1024 * 1024;
+pub const DEFAULT_RESUMABLE_UPLOAD_MIN_SIZE: u64 = 20 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SortBy {
+    #[default]
+    Name,
+    Mtime,
+    Size,
+}
+
+impl std::str::FromStr for SortBy {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "name" => Ok(Self::Name),
+            "mtime" => Ok(Self::Mtime),
+            "size" => Ok(Self::Size),
+            _ => bail!("Invalid sort `{s}`, expected one of: name, mtime, size"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SortOrder {
+    #[default]
+    Asc,
+    Desc,
+}
+
+impl std::str::FromStr for SortOrder {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "asc" => Ok(Self::Asc),
+            "desc" => Ok(Self::Desc),
+            _ => bail!("Invalid order `{s}`, expected one of: asc, desc"),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, SmartDefault, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+#[serde(rename_all = "kebab-case")]
+pub struct AdvancedSettings {
+    pub sort: SortBy,
+    pub order: SortOrder,
+    #[serde(
+        default = "default_token_expiration",
+        deserialize_with = "deserialize_duration"
+    )]
+    #[default(default_token_expiration())]
+    pub token_expiration: Duration,
+    #[serde(
+        default = "default_digest_auth_timeout",
+        deserialize_with = "deserialize_duration"
+    )]
+    #[default(default_digest_auth_timeout())]
+    pub digest_auth_timeout: Duration,
+    #[serde(default = "default_upload_concurrency")]
+    #[default(default_upload_concurrency())]
+    pub upload_concurrency: usize,
+    #[serde(
+        default = "default_edit_max_size",
+        deserialize_with = "deserialize_size"
+    )]
+    #[default(default_edit_max_size())]
+    pub edit_max_size: u64,
+    #[serde(
+        default = "default_resumable_upload_min_size",
+        deserialize_with = "deserialize_size"
+    )]
+    #[default(default_resumable_upload_min_size())]
+    pub resumable_upload_min_size: u64,
 }
 
 #[derive(Debug, Deserialize, SmartDefault, PartialEq)]
@@ -301,6 +395,8 @@ pub struct Args {
     pub http_logger: HttpLogger,
     pub log_file: Option<PathBuf>,
     pub compress: Compress,
+    #[serde(default)]
+    pub set: AdvancedSettings,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
 }
@@ -317,6 +413,8 @@ impl Args {
             let contents = std::fs::read_to_string(config_path)
                 .with_context(|| format!("Failed to read config at {}", config_path.display()))?;
             args = serde_saphyr::from_str(&contents)
+                .with_context(|| format!("Failed to load config at {}", config_path.display()))?;
+            check_legacy_advanced_keys(&contents)
                 .with_context(|| format!("Failed to load config at {}", config_path.display()))?;
         }
 
@@ -453,6 +551,16 @@ impl Args {
             args.tls_key = None;
         }
 
+        if let Some(settings) = matches.get_many::<String>("set") {
+            for setting in settings {
+                apply_setting(&mut args, setting)?;
+            }
+        }
+
+        if args.set.upload_concurrency == 0 {
+            bail!("Invalid upload-concurrency `0`, expected a positive integer");
+        }
+
         Ok(args)
     }
 
@@ -546,6 +654,257 @@ impl Compress {
             Compress::High => CompressionLevel::best(),
         }
     }
+}
+
+pub fn print_settings_help() {
+    println!(
+        "\
+Advanced settings can be set with `--set key=value` (repeatable or comma-separated),
+`DUFS_SET=key=value,key2=value2`, or under the `set:` block in config.yaml.
+
+Available settings:
+  sort=<name|mtime|size>              Default directory listing sort [default: name]
+  order=<asc|desc>                    Default directory listing order [default: asc]
+  token-expiration=<duration>         Share token expiration [default: 3d]
+  digest-auth-timeout=<duration>      Digest auth nonce timeout [default: 1h]
+  upload-concurrency=<n>              Max concurrent browser uploads [default: 1]
+  edit-max-size=<size>                Max editable text file size [default: 4m]
+  resumable-upload-min-size=<size>    Min size to retain failed uploads for resuming [default: 20m]
+
+Durations use units ms/s/m/h/d and may be combined, e.g. 3d, 8h, 5m30s.
+Sizes use units b/k/m/g/t (1024-based), e.g. 4m, 20m, 1g."
+    );
+}
+
+fn apply_setting(args: &mut Args, setting: &str) -> Result<()> {
+    let setting = setting.trim();
+    let (key, value) = setting
+        .split_once('=')
+        .ok_or_else(|| anyhow!("Invalid --set `{setting}`, expected key=value"))?;
+    let key = key.trim();
+    let value = value.trim();
+    if key.is_empty() || value.is_empty() {
+        bail!("Invalid --set `{setting}`, expected key=value");
+    }
+    match key {
+        "sort" => args.set.sort = value.parse()?,
+        "order" => args.set.order = value.parse()?,
+        "token-expiration" => args.set.token_expiration = parse_duration(value)?,
+        "digest-auth-timeout" => args.set.digest_auth_timeout = parse_duration(value)?,
+        "upload-concurrency" => {
+            let concurrency: usize = value
+                .parse()
+                .with_context(|| format!("Invalid upload-concurrency `{value}`"))?;
+            if concurrency == 0 {
+                bail!("Invalid upload-concurrency `0`, expected a positive integer");
+            }
+            args.set.upload_concurrency = concurrency;
+        }
+        "edit-max-size" => args.set.edit_max_size = parse_size(value)?,
+        "resumable-upload-min-size" => args.set.resumable_upload_min_size = parse_size(value)?,
+        _ => bail!("Unknown setting `{key}`. Run `dufs --set help` to list available settings"),
+    }
+    Ok(())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct LegacyAdvancedKeys {
+    sort: Option<serde::de::IgnoredAny>,
+    order: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "token-expiration")]
+    token_expiration: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "digest-auth-timeout")]
+    digest_auth_timeout: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "upload-concurrency")]
+    upload_concurrency: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "edit-max-size")]
+    edit_max_size: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "resumable-upload-min-size")]
+    resumable_upload_min_size: Option<serde::de::IgnoredAny>,
+}
+
+fn check_legacy_advanced_keys(contents: &str) -> Result<()> {
+    let legacy: LegacyAdvancedKeys = serde_saphyr::from_str(contents)?;
+    let mut keys = vec![];
+    if legacy.sort.is_some() {
+        keys.push("sort");
+    }
+    if legacy.order.is_some() {
+        keys.push("order");
+    }
+    if legacy.token_expiration.is_some() {
+        keys.push("token-expiration");
+    }
+    if legacy.digest_auth_timeout.is_some() {
+        keys.push("digest-auth-timeout");
+    }
+    if legacy.upload_concurrency.is_some() {
+        keys.push("upload-concurrency");
+    }
+    if legacy.edit_max_size.is_some() {
+        keys.push("edit-max-size");
+    }
+    if legacy.resumable_upload_min_size.is_some() {
+        keys.push("resumable-upload-min-size");
+    }
+    if !keys.is_empty() {
+        bail!(
+            "Advanced settings must be placed under `set:` in config.yaml, found top-level keys: {}",
+            keys.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn parse_duration(value: &str) -> Result<Duration> {
+    let value = value.trim();
+    if value.is_empty() {
+        bail!("Invalid duration, expected e.g. 3d, 8h, 5m30s");
+    }
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    let mut total = Duration::ZERO;
+    while i < bytes.len() {
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if start == i {
+            bail!("Invalid duration `{value}`, expected e.g. 3d, 8h, 5m30s");
+        }
+        let num: u64 = value[start..i]
+            .parse()
+            .with_context(|| format!("Invalid duration `{value}`"))?;
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let unit = value[unit_start..i].to_ascii_lowercase();
+        let component = match unit.as_str() {
+            "ms" => Duration::from_millis(num),
+            "s" => Duration::from_secs(num),
+            "m" => Duration::from_secs(
+                num.checked_mul(60)
+                    .ok_or_else(|| anyhow!("Invalid duration `{value}`, value is too large"))?,
+            ),
+            "h" => Duration::from_secs(
+                num.checked_mul(60 * 60)
+                    .ok_or_else(|| anyhow!("Invalid duration `{value}`, value is too large"))?,
+            ),
+            "d" => Duration::from_secs(
+                num.checked_mul(60 * 60 * 24)
+                    .ok_or_else(|| anyhow!("Invalid duration `{value}`, value is too large"))?,
+            ),
+            "" => bail!("Invalid duration `{value}`, missing unit (expected ms, s, m, h, d)"),
+            _ => {
+                bail!("Invalid duration `{value}`, unknown unit `{unit}` (expected ms, s, m, h, d)")
+            }
+        };
+        total = total
+            .checked_add(component)
+            .ok_or_else(|| anyhow!("Invalid duration `{value}`, value is too large"))?;
+    }
+    if total.is_zero() {
+        bail!("Invalid duration `{value}`, duration must be greater than zero");
+    }
+    Ok(total)
+}
+
+fn parse_size(value: &str) -> Result<u64> {
+    let value = value.trim();
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 {
+        bail!("Invalid size `{value}`, expected e.g. 4m, 20m, 1g");
+    }
+    let num: u64 = value[..i]
+        .parse()
+        .with_context(|| format!("Invalid size `{value}`"))?;
+    let unit = value[i..].to_ascii_lowercase();
+    let factor = match unit.as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1024,
+        "m" | "mb" | "mib" => 1024 * 1024,
+        "g" | "gb" | "gib" => 1024 * 1024 * 1024,
+        "t" | "tb" | "tib" => 1024 * 1024 * 1024 * 1024,
+        _ => bail!("Invalid size `{value}`, unknown unit `{unit}` (expected b, k, m, g, t)"),
+    };
+    num.checked_mul(factor)
+        .ok_or_else(|| anyhow!("Invalid size `{value}`, value is too large"))
+}
+
+fn deserialize_duration<'de, D>(deserializer: D) -> Result<Duration, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value: String = Deserialize::deserialize(deserializer)?;
+    parse_duration(&value).map_err(serde::de::Error::custom)
+}
+
+fn deserialize_size<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct SizeVisitor;
+
+    impl serde::de::Visitor<'_> for SizeVisitor {
+        type Value = u64;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a size string (e.g. 4m) or byte count")
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            parse_size(value).map_err(serde::de::Error::custom)
+        }
+
+        fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(value)
+        }
+
+        fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            if value < 0 {
+                Err(serde::de::Error::custom("size must not be negative"))
+            } else {
+                Ok(value as u64)
+            }
+        }
+    }
+
+    deserializer.deserialize_any(SizeVisitor)
+}
+
+fn default_token_expiration() -> Duration {
+    DEFAULT_TOKEN_EXPIRATION
+}
+
+fn default_digest_auth_timeout() -> Duration {
+    DEFAULT_DIGEST_AUTH_TIMEOUT
+}
+
+fn default_upload_concurrency() -> usize {
+    DEFAULT_UPLOAD_CONCURRENCY
+}
+
+fn default_edit_max_size() -> u64 {
+    DEFAULT_EDIT_MAX_SIZE
+}
+
+fn default_resumable_upload_min_size() -> u64 {
+    DEFAULT_RESUMABLE_UPLOAD_MIN_SIZE
 }
 
 fn deserialize_bind_addrs<'de, D>(deserializer: D) -> Result<Vec<BindAddr>, D::Error>
@@ -767,5 +1126,186 @@ hidden:
             ]
         );
         assert_eq!(args.hidden, ["tmp", "*.log", "*.lock"]);
+    }
+
+    #[test]
+    fn test_advanced_settings_from_cli() {
+        let cli = build_cli();
+        let matches = cli
+            .try_get_matches_from(vec![
+                "",
+                "--set",
+                "sort=mtime",
+                "--set",
+                "order=desc",
+                "--set",
+                "token-expiration=1d12h",
+                "--set",
+                "digest-auth-timeout=45m",
+                "--set",
+                "upload-concurrency=4",
+                "--set",
+                "edit-max-size=8m",
+                "--set",
+                "resumable-upload-min-size=1g",
+            ])
+            .unwrap();
+        let args = Args::parse(matches).unwrap();
+        assert_eq!(args.set.sort, SortBy::Mtime);
+        assert_eq!(args.set.order, SortOrder::Desc);
+        assert_eq!(args.set.token_expiration, Duration::from_secs(36 * 60 * 60));
+        assert_eq!(args.set.digest_auth_timeout, Duration::from_secs(45 * 60));
+        assert_eq!(args.set.upload_concurrency, 4);
+        assert_eq!(args.set.edit_max_size, 8 * 1024 * 1024);
+        assert_eq!(args.set.resumable_upload_min_size, 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn test_advanced_settings_comma_and_last_wins() {
+        let cli = build_cli();
+        let matches = cli
+            .try_get_matches_from(vec![
+                "",
+                "--set",
+                "sort=size,order=desc",
+                "--set",
+                "sort=name",
+            ])
+            .unwrap();
+        let args = Args::parse(matches).unwrap();
+        assert_eq!(args.set.sort, SortBy::Name);
+        assert_eq!(args.set.order, SortOrder::Desc);
+    }
+
+    #[test]
+    fn test_advanced_settings_from_config_file() {
+        let tmpdir = assert_fs::TempDir::new().unwrap();
+        let config_file = tmpdir.child("config.yaml");
+        config_file
+            .write_str(
+                r#"
+set:
+  sort: mtime
+  order: desc
+  token-expiration: 5m30s
+  digest-auth-timeout: 30m
+  upload-concurrency: 3
+  edit-max-size: 2m
+  resumable-upload-min-size: 1024
+"#,
+            )
+            .unwrap();
+
+        let cli = build_cli();
+        let matches = cli
+            .try_get_matches_from(vec!["", "-c", &config_file.to_string_lossy()])
+            .unwrap();
+        let args = Args::parse(matches).unwrap();
+        assert_eq!(args.set.sort, SortBy::Mtime);
+        assert_eq!(args.set.order, SortOrder::Desc);
+        assert_eq!(args.set.token_expiration, Duration::from_secs(330));
+        assert_eq!(args.set.digest_auth_timeout, Duration::from_secs(30 * 60));
+        assert_eq!(args.set.upload_concurrency, 3);
+        assert_eq!(args.set.edit_max_size, 2 * 1024 * 1024);
+        assert_eq!(args.set.resumable_upload_min_size, 1024);
+    }
+
+    #[test]
+    fn test_advanced_settings_override_config_file() {
+        let tmpdir = assert_fs::TempDir::new().unwrap();
+        let config_file = tmpdir.child("config.yaml");
+        config_file
+            .write_str(
+                r#"
+set:
+  sort: mtime
+  upload-concurrency: 3
+"#,
+            )
+            .unwrap();
+
+        let cli = build_cli();
+        let matches = cli
+            .try_get_matches_from(vec![
+                "",
+                "-c",
+                &config_file.to_string_lossy(),
+                "--set",
+                "sort=size",
+                "--set",
+                "upload-concurrency=5",
+            ])
+            .unwrap();
+        let args = Args::parse(matches).unwrap();
+        assert_eq!(args.set.sort, SortBy::Size);
+        assert_eq!(args.set.upload_concurrency, 5);
+    }
+
+    #[test]
+    fn test_advanced_settings_legacy_top_level_keys_rejected() {
+        let tmpdir = assert_fs::TempDir::new().unwrap();
+        let config_file = tmpdir.child("config.yaml");
+        config_file
+            .write_str(
+                r#"
+sort: mtime
+token-expiration: 1h
+"#,
+            )
+            .unwrap();
+        let cli = build_cli();
+        let matches = cli
+            .try_get_matches_from(vec!["", "-c", &config_file.to_string_lossy()])
+            .unwrap();
+        let err = Args::parse(matches).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("`set:`"), "{message}");
+        assert!(message.contains("sort"), "{message}");
+        assert!(message.contains("token-expiration"), "{message}");
+    }
+
+    #[test]
+    fn test_advanced_settings_unknown_key_in_config_rejected() {
+        let tmpdir = assert_fs::TempDir::new().unwrap();
+        let config_file = tmpdir.child("config.yaml");
+        config_file
+            .write_str(
+                r#"
+set:
+  unknown: 1
+"#,
+            )
+            .unwrap();
+        let cli = build_cli();
+        let matches = cli
+            .try_get_matches_from(vec!["", "-c", &config_file.to_string_lossy()])
+            .unwrap();
+        assert!(Args::parse(matches).is_err());
+    }
+
+    #[test]
+    fn test_advanced_settings_invalid() {
+        for setting in [
+            "sort=invalid",
+            "order=invalid",
+            "token-expiration=3",
+            "token-expiration=0s",
+            "token-expiration=3x",
+            "digest-auth-timeout=bad",
+            "upload-concurrency=0",
+            "edit-max-size=4x",
+            "resumable-upload-min-size=-1m",
+            "unknown=value",
+            "without-equals",
+        ] {
+            let cli = build_cli();
+            let matches = cli
+                .try_get_matches_from(vec!["", "--set", setting])
+                .unwrap();
+            assert!(
+                Args::parse(matches).is_err(),
+                "expected `{setting}` to be rejected"
+            );
+        }
     }
 }

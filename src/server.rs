@@ -1,5 +1,6 @@
 #![allow(clippy::too_many_arguments)]
 
+use crate::args::{SortBy, SortOrder};
 use crate::auth::{www_authenticate, AccessControl, AccessPaths, AccessPerm, EntryAccess};
 use crate::error::DufsErrorCode;
 use crate::http_utils::{body_full, drain_or_close_body, IncomingStream, LengthLimitedStream};
@@ -61,8 +62,6 @@ const INDEX_JS: &str = include_str!("../assets/index.js");
 const FAVICON_ICO: &[u8] = include_bytes!("../assets/favicon.ico");
 const INDEX_NAME: &str = "index.html";
 const BUF_SIZE: usize = 65536;
-const EDITABLE_TEXT_MAX_SIZE: u64 = 4194304; // 4M
-const RESUMABLE_UPLOAD_MIN_SIZE: u64 = 20971520; // 20M
 const HEALTH_CHECK_PATH: &str = "__dufs__/health";
 pub const MAX_SUBPATHS_COUNT: u64 = 1000;
 
@@ -230,6 +229,7 @@ impl Server {
                 query_params.get("token"),
                 is_microsoft_webdav,
                 &self.args.serve_path,
+                self.args.set.digest_auth_timeout,
             )
             .await;
 
@@ -657,7 +657,7 @@ impl Server {
             .map(|v| v.len())
             .unwrap_or_default();
         if ret.is_err() {
-            if upload_offset.is_none() && size < RESUMABLE_UPLOAD_MIN_SIZE {
+            if upload_offset.is_none() && size < self.args.set.resumable_upload_min_size {
                 let _ = tokio::fs::remove_file(&path).await;
             }
             ret?;
@@ -1279,8 +1279,8 @@ impl Server {
         );
         let mut buffer: Vec<u8> = vec![];
         file.take(1024).read_to_end(&mut buffer).await?;
-        let editable =
-            meta.len() <= EDITABLE_TEXT_MAX_SIZE && content_inspector::inspect(&buffer).is_text();
+        let editable = meta.len() <= self.args.set.edit_max_size
+            && content_inspector::inspect(&buffer).is_text();
         let readwrite =
             access_paths.perm().readwrite() && self.path_readwrite(path, user.as_deref()).await;
         let data = EditData {
@@ -1341,7 +1341,10 @@ impl Server {
                 return Ok(());
             }
         };
-        let output = self.args.auth.generate_token(relative_path, &user)?;
+        let output =
+            self.args
+                .auth
+                .generate_token(relative_path, &user, self.args.set.token_expiration)?;
         res.headers_mut()
             .typed_insert(ContentType::from(mime_guess::mime::TEXT_PLAIN_UTF_8));
         res.headers_mut()
@@ -1570,25 +1573,23 @@ impl Server {
         access_paths: AccessPaths,
         res: &mut Response,
     ) -> Result<()> {
-        if let Some(sort) = query_params.get("sort") {
-            if sort == "name" {
-                paths.sort_by(|v1, v2| v1.sort_by_name(v2))
-            } else if sort == "mtime" {
-                paths.sort_by(|v1, v2| v1.sort_by_mtime(v2))
-            } else if sort == "size" {
-                paths.sort_by(|v1, v2| v1.sort_by_size(v2))
-            }
-            if query_params
-                .get("order")
-                .map(|v| v == "desc")
-                .unwrap_or_default()
-            {
-                paths.reverse();
-                // keep directories grouped on top, in reverse order within the group
-                paths.sort_by_key(|v| !v.path_type.is_dir());
-            }
-        } else {
-            paths.sort_by(|v1, v2| v1.sort_by_name(v2))
+        let sort = query_params
+            .get("sort")
+            .and_then(|v| v.parse::<SortBy>().ok())
+            .unwrap_or(self.args.set.sort);
+        let order = query_params
+            .get("order")
+            .and_then(|v| v.parse::<SortOrder>().ok())
+            .unwrap_or(self.args.set.order);
+        match sort {
+            SortBy::Name => paths.sort_by(|v1, v2| v1.sort_by_name(v2)),
+            SortBy::Mtime => paths.sort_by(|v1, v2| v1.sort_by_mtime(v2)),
+            SortBy::Size => paths.sort_by(|v1, v2| v1.sort_by_size(v2)),
+        }
+        if order == SortOrder::Desc {
+            paths.reverse();
+            // keep directories grouped on top, in reverse order within the group
+            paths.sort_by_key(|v| !v.path_type.is_dir());
         }
         if has_query_flag(query_params, "simple") {
             let output = paths
@@ -1623,6 +1624,9 @@ impl Server {
             kind: DataKind::Index,
             href,
             uri_prefix: self.args.uri_prefix.clone(),
+            sort,
+            order,
+            upload_concurrency: self.args.set.upload_concurrency,
             allow_upload: self.args.allow_upload && readwrite,
             allow_delete: self.args.allow_delete && readwrite,
             allow_search: self.args.allow_search,
@@ -1723,6 +1727,7 @@ impl Server {
                 None,
                 false,
                 &self.args.serve_path,
+                self.args.set.digest_auth_timeout,
             )
             .await;
 
@@ -2046,6 +2051,9 @@ pub struct IndexData {
     pub href: String,
     pub kind: DataKind,
     pub uri_prefix: String,
+    pub sort: SortBy,
+    pub order: SortOrder,
+    pub upload_concurrency: usize,
     pub allow_upload: bool,
     pub allow_delete: bool,
     pub allow_search: bool,
