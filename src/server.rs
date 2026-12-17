@@ -1719,6 +1719,13 @@ impl Server {
             .await;
 
         match guard {
+            (_, Some(access_paths), _, _)
+                if req.method().as_str() == "MOVE"
+                    && Self::has_restricted_descendant(&access_paths) =>
+            {
+                DufsErrorCode::ReadonlyDescendant.respond(res);
+                return None;
+            }
             (_, Some(_), _, _) => {}
             _ => {
                 DufsErrorCode::Forbidden.respond(res);

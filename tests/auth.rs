@@ -921,6 +921,64 @@ fn move_ancestor_denied_with_restricted_nested_path(
     Ok(())
 }
 
+/// A `MOVE` destination whose subtree contains a `:ro` rule must be refused,
+/// even when the destination does not exist yet.
+#[rstest]
+fn move_destination_denied_with_restricted_descendant(
+    #[with(&["--auth", "user:pass@/:rw,/team/shared:ro", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir_all(server.path().join("stage/shared"))?;
+    std::fs::write(server.path().join("stage/shared/planted.txt"), "planted")?;
+
+    let resp = fetch!(b"MOVE", format!("{}stage", server.url()))
+        .basic_auth("user", Some("pass"))
+        .header("Destination", format!("{}team", server.url()))
+        .send()?;
+    assert_eq!(resp.status(), 403);
+    assert_eq!(error_code(&resp), Some("readonly-descendant"));
+    assert!(server.path().join("stage/shared/planted.txt").exists());
+    assert!(!server.path().join("team").exists());
+    Ok(())
+}
+
+/// The same destination check applies when the destination directory already
+/// exists and is empty.
+#[rstest]
+fn move_destination_denied_with_existing_empty_parent(
+    #[with(&["--auth", "user:pass@/:rw,/team/shared:ro", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir_all(server.path().join("stage/shared"))?;
+    std::fs::write(server.path().join("stage/shared/planted.txt"), "planted")?;
+    std::fs::create_dir_all(server.path().join("team"))?;
+
+    let resp = fetch!(b"MOVE", format!("{}stage", server.url()))
+        .basic_auth("user", Some("pass"))
+        .header("Destination", format!("{}team", server.url()))
+        .send()?;
+    assert_eq!(resp.status(), 403);
+    assert_eq!(error_code(&resp), Some("readonly-descendant"));
+    assert!(server.path().join("stage/shared/planted.txt").exists());
+    assert!(!server.path().join("team/shared").exists());
+    Ok(())
+}
+
+/// Moving to a sibling path outside the restricted subtree remains allowed.
+#[rstest]
+fn move_destination_allowed_without_restricted_descendant(
+    #[with(&["--auth", "user:pass@/:rw,/team/shared:ro", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir_all(server.path().join("stage/shared"))?;
+    std::fs::write(server.path().join("stage/shared/file.txt"), "ok")?;
+
+    let resp = fetch!(b"MOVE", format!("{}stage", server.url()))
+        .basic_auth("user", Some("pass"))
+        .header("Destination", format!("{}team/other", server.url()))
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    assert!(server.path().join("team/other/shared/file.txt").exists());
+    Ok(())
+}
+
 /// Recursive operations stay available when the subtree has no restricted
 /// descendant rule.
 #[rstest]
