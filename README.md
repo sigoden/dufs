@@ -65,7 +65,7 @@ Options:
       --allow-upload         Allow upload files/folders
       --allow-delete         Allow delete files/folders
       --allow-search         Allow search files/folders
-      --allow-symlink        Allow symlink to files/folders outside root directory
+      --external-symlinks    Follow symlinks to targets outside the serve root
       --allow-archive        Allow download folders as archive file
       --allow-hash           Allow ?hash query to get file sha256 hash
       --enable-cors          Enable CORS, sets `Access-Control-Allow-Origin: *`
@@ -357,7 +357,7 @@ All options can be set using environment variables prefixed with `DUFS_`.
     --allow-upload          DUFS_ALLOW_UPLOAD=true
     --allow-delete          DUFS_ALLOW_DELETE=true
     --allow-search          DUFS_ALLOW_SEARCH=true
-    --allow-symlink         DUFS_ALLOW_SYMLINK=true
+    --external-symlinks     DUFS_EXTERNAL_SYMLINKS=true
     --allow-archive         DUFS_ALLOW_ARCHIVE=true
     --allow-hash            DUFS_ALLOW_HASH=true
     --enable-cors           DUFS_ENABLE_CORS=true
@@ -396,7 +396,7 @@ allow-all: false
 allow-upload: true
 allow-delete: true
 allow-search: true
-allow-symlink: true
+external-symlinks: true
 allow-archive: true
 allow-hash: true
 enable-cors: true

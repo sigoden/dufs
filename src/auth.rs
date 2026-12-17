@@ -247,7 +247,7 @@ impl AccessControl {
     /// effective permission is the stricter of the two paths.
     ///
     /// The target check only applies inside the served root. Content outside
-    /// the root has no path rules and keeps being governed by `--allow-symlink`
+    /// the root has no path rules and keeps being governed by `--external-symlinks`
     /// and the requested path's permission. Targets that cannot be resolved are
     /// denied.
     async fn guard_with_target(

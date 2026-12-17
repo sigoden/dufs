@@ -134,12 +134,12 @@ pub fn build_cli() -> Command {
                 .help("Allow search files/folders"),
         )
         .arg(
-            Arg::new("allow-symlink")
-                .env("DUFS_ALLOW_SYMLINK")
+            Arg::new("external-symlinks")
+                .env("DUFS_EXTERNAL_SYMLINKS")
 				.hide_env(true)
-                .long("allow-symlink")
+                .long("external-symlinks")
                 .action(ArgAction::SetTrue)
-                .help("Allow symlink to files/folders outside root directory"),
+                .help("Follow symlinks to targets outside the serve root"),
         )
         .arg(
             Arg::new("allow-archive")
@@ -381,7 +381,7 @@ pub struct Args {
     pub allow_upload: bool,
     pub allow_delete: bool,
     pub allow_search: bool,
-    pub allow_symlink: bool,
+    pub external_symlinks: bool,
     pub allow_archive: bool,
     pub allow_hash: bool,
     pub render_index: bool,
@@ -415,6 +415,8 @@ impl Args {
             args = serde_saphyr::from_str(&contents)
                 .with_context(|| format!("Failed to load config at {}", config_path.display()))?;
             check_legacy_advanced_keys(&contents)
+                .with_context(|| format!("Failed to load config at {}", config_path.display()))?;
+            check_removed_keys(&contents)
                 .with_context(|| format!("Failed to load config at {}", config_path.display()))?;
         }
 
@@ -480,8 +482,8 @@ impl Args {
         if !args.allow_search {
             args.allow_search = allow_all || matches.get_flag("allow-search");
         }
-        if !args.allow_symlink {
-            args.allow_symlink = allow_all || matches.get_flag("allow-symlink");
+        if !args.external_symlinks {
+            args.external_symlinks = matches.get_flag("external-symlinks");
         }
         if !args.allow_hash {
             args.allow_hash = allow_all || matches.get_flag("allow-hash");
@@ -753,6 +755,21 @@ fn check_legacy_advanced_keys(contents: &str) -> Result<()> {
             "Advanced settings must be placed under `set:` in config.yaml, found top-level keys: {}",
             keys.join(", ")
         );
+    }
+    Ok(())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RemovedKeys {
+    #[serde(rename = "allow-symlink")]
+    allow_symlink: Option<serde::de::IgnoredAny>,
+}
+
+fn check_removed_keys(contents: &str) -> Result<()> {
+    let removed: RemovedKeys = serde_saphyr::from_str(contents)?;
+    if removed.allow_symlink.is_some() {
+        bail!("`allow-symlink` has been removed, use `external-symlinks` instead");
     }
     Ok(())
 }
@@ -1281,6 +1298,43 @@ set:
             .try_get_matches_from(vec!["", "-c", &config_file.to_string_lossy()])
             .unwrap();
         assert!(Args::parse(matches).is_err());
+    }
+
+    #[test]
+    fn test_external_symlinks_option() {
+        let cli = build_cli();
+        let matches = cli.try_get_matches_from(vec!["", "-A"]).unwrap();
+        let args = Args::parse(matches).unwrap();
+        assert!(!args.external_symlinks);
+
+        let cli = build_cli();
+        let matches = cli
+            .try_get_matches_from(vec!["", "--external-symlinks"])
+            .unwrap();
+        let args = Args::parse(matches).unwrap();
+        assert!(args.external_symlinks);
+    }
+
+    #[test]
+    fn test_external_symlinks_config() {
+        let tmpdir = assert_fs::TempDir::new().unwrap();
+        let config_file = tmpdir.child("config.yaml");
+        config_file.write_str("external-symlinks: true\n").unwrap();
+        let cli = build_cli();
+        let matches = cli
+            .try_get_matches_from(vec!["", "-c", &config_file.to_string_lossy()])
+            .unwrap();
+        let args = Args::parse(matches).unwrap();
+        assert!(args.external_symlinks);
+
+        config_file.write_str("allow-symlink: true\n").unwrap();
+        let cli = build_cli();
+        let matches = cli
+            .try_get_matches_from(vec!["", "-c", &config_file.to_string_lossy()])
+            .unwrap();
+        let err = Args::parse(matches).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("external-symlinks"), "{message}");
     }
 
     #[test]

@@ -111,7 +111,7 @@ fn head_dir_zip(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
 #[cfg(unix)]
 #[rstest]
 fn get_dir_zip_keeps_directories(
-    #[with(&["-A", "--allow-symlink"])] server: TestServer,
+    #[with(&["-A", "--external-symlinks"])] server: TestServer,
 ) -> Result<(), Error> {
     use std::os::unix::fs::{symlink, PermissionsExt};
 
