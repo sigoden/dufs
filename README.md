@@ -61,6 +61,8 @@ Options:
       --path-prefix <path>   Specify a path prefix
       --hidden <value>       Hide paths from directory listings, e.g. tmp,*.log,*.lock
   -a, --auth <rules>         Add auth roles, e.g. user:pass@/dir1:rw,/dir2
+      --tokengen-secret <secret>
+                             Secret used to sign share tokens; random per start if omitted
   -A, --allow-all            Allow all operations
       --allow-upload         Allow upload files/folders
       --allow-delete         Allow delete files/folders
@@ -275,6 +277,12 @@ Two important things for hashed passwords:
 1. Dufs only supports sha-512 hashed passwords, so ensure that the password string always starts with `$6$`.
 2. Digest authentication does not function properly with hashed passwords.
 
+#### Tokengen Secret
+
+Share tokens created with `?tokengen` are signed with a key derived from a dedicated secret, not from the account password. The secret can be configured with `--tokengen-secret`, `DUFS_TOKENGEN_SECRET`, or `tokengen-secret` in the configuration file.
+
+If no secret is configured, a random secret is generated at startup. Share tokens then remain valid until the process restarts, but cannot be verified by other instances. Configure the same long random secret on every instance when tokens need to survive restarts or work across multiple replicas. Changing the secret invalidates all existing share tokens, and changing an account password invalidates tokens issued for that account.
+
 
 ### Hide Paths
 
@@ -353,6 +361,8 @@ All options can be set using environment variables prefixed with `DUFS_`.
     --path-prefix <path>    DUFS_PATH_PREFIX=/dufs
     --hidden <value>        DUFS_HIDDEN=tmp,*.log,*.lock
 -a, --auth <rules>          DUFS_AUTH="admin:admin@/:rw|@/" 
+    --tokengen-secret <secret>
+                            DUFS_TOKENGEN_SECRET=...
 -A, --allow-all             DUFS_ALLOW_ALL=true
     --allow-upload          DUFS_ALLOW_UPLOAD=true
     --allow-delete          DUFS_ALLOW_DELETE=true
@@ -392,6 +402,7 @@ auth:
   - admin:admin@/:rw
   - user:pass@/src:rw,/share
   - '@/'  # According to the YAML spec, quoting is required.
+tokengen-secret: change-me-to-a-long-random-string
 allow-all: false
 allow-upload: true
 allow-delete: true

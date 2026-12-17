@@ -90,6 +90,14 @@ pub fn build_cli() -> Command {
                 .value_name("rules"),
         )
         .arg(
+            Arg::new("tokengen-secret")
+                .env("DUFS_TOKENGEN_SECRET")
+                .hide_env(true)
+                .long("tokengen-secret")
+                .help("Secret used to sign share tokens; random per start if omitted")
+                .value_name("secret"),
+        )
+        .arg(
             Arg::new("auth-method")
                 .hide(true)
                 .env("DUFS_AUTH_METHOD")
@@ -377,6 +385,7 @@ pub struct Args {
     pub hidden: Vec<String>,
     #[serde(deserialize_with = "deserialize_access_control")]
     pub auth: AccessControl,
+    pub tokengen_secret: Option<String>,
     pub allow_all: bool,
     pub allow_upload: bool,
     pub allow_delete: bool,
@@ -465,6 +474,13 @@ impl Args {
         if let Some(rules) = matches.get_many::<String>("auth") {
             let rules: Vec<_> = rules.map(|v| v.as_str()).collect();
             args.auth = AccessControl::new(&rules)?;
+        }
+
+        if let Some(secret) = matches.get_one::<String>("tokengen-secret") {
+            args.tokengen_secret = Some(secret.clone());
+        }
+        if let Some(secret) = args.tokengen_secret.as_deref() {
+            args.auth.set_tokengen_secret(secret)?;
         }
 
         if !args.allow_all {
@@ -1335,6 +1351,65 @@ set:
         let err = Args::parse(matches).unwrap_err();
         let message = format!("{err:#}");
         assert!(message.contains("external-symlinks"), "{message}");
+    }
+
+    #[test]
+    fn test_tokengen_secret_from_cli_and_config() {
+        let tmpdir = assert_fs::TempDir::new().unwrap();
+        let config_file = tmpdir.child("config.yaml");
+        config_file
+            .write_str("tokengen-secret: config-secret\n")
+            .unwrap();
+
+        let cli = build_cli();
+        let matches = cli
+            .try_get_matches_from(vec!["", "-c", &config_file.to_string_lossy()])
+            .unwrap();
+        let args = Args::parse(matches).unwrap();
+        assert_eq!(args.tokengen_secret.as_deref(), Some("config-secret"));
+
+        let cli = build_cli();
+        let matches = cli
+            .try_get_matches_from(vec![
+                "",
+                "-c",
+                &config_file.to_string_lossy(),
+                "--tokengen-secret",
+                "cli-secret",
+            ])
+            .unwrap();
+        let args = Args::parse(matches).unwrap();
+        assert_eq!(args.tokengen_secret.as_deref(), Some("cli-secret"));
+
+        let cli = build_cli();
+        let matches = cli
+            .try_get_matches_from(vec!["", "--tokengen-secret", "cli-secret"])
+            .unwrap();
+        let args = Args::parse(matches).unwrap();
+        assert_eq!(args.tokengen_secret.as_deref(), Some("cli-secret"));
+
+        let cli = build_cli();
+        let matches = cli.try_get_matches_from(vec![""]).unwrap();
+        let args = Args::parse(matches).unwrap();
+        assert_eq!(args.tokengen_secret, None);
+    }
+
+    #[test]
+    fn test_tokengen_secret_empty_rejected() {
+        let cli = build_cli();
+        let matches = cli
+            .try_get_matches_from(vec!["", "--tokengen-secret", ""])
+            .unwrap();
+        assert!(Args::parse(matches).is_err());
+
+        let tmpdir = assert_fs::TempDir::new().unwrap();
+        let config_file = tmpdir.child("config.yaml");
+        config_file.write_str("tokengen-secret: \"\"\n").unwrap();
+        let cli = build_cli();
+        let matches = cli
+            .try_get_matches_from(vec!["", "-c", &config_file.to_string_lossy()])
+            .unwrap();
+        assert!(Args::parse(matches).is_err());
     }
 
     #[test]
