@@ -2,7 +2,7 @@
 
 use crate::auth::{www_authenticate, AccessControl, AccessPaths, AccessPerm, EntryAccess};
 use crate::error::DufsErrorCode;
-use crate::http_utils::{body_full, IncomingStream, LengthLimitedStream};
+use crate::http_utils::{body_full, drain_or_close_body, IncomingStream, LengthLimitedStream};
 use crate::noscript::{detect_noscript, generate_noscript_html};
 use crate::utils::{
     decode_uri, encode_uri, get_file_name, glob, join_within, parse_range, to_last_modified,
@@ -27,7 +27,7 @@ use hyper::{
     body::Incoming,
     header::{
         HeaderValue, AUTHORIZATION, CONNECTION, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
-        CONTENT_TYPE, RANGE,
+        CONTENT_TYPE, EXPECT, RANGE,
     },
     Method, StatusCode, Uri,
 };
@@ -52,6 +52,7 @@ use walkdir::{DirEntry, WalkDir};
 use xml::escape::escape_str_pcdata;
 
 pub type Request = hyper::Request<Incoming>;
+type HeadRequest = hyper::Request<()>;
 pub type Response = hyper::Response<BoxBody<Bytes, anyhow::Error>>;
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
@@ -111,6 +112,12 @@ impl Server {
         addr: Option<SocketAddr>,
     ) -> Result<Response, hyper::Error> {
         let uri = req.uri().clone();
+        let req_version = req.version();
+        let expect_continue = req
+            .headers()
+            .get(EXPECT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("100-continue"));
         let assets_prefix = &self.assets_prefix;
         let enable_cors = self.args.enable_cors;
         let mut http_log_data = self.args.http_logger.data(&req);
@@ -118,7 +125,11 @@ impl Server {
             http_log_data.insert("remote_addr".to_string(), addr.ip().to_string());
         }
 
-        let mut res = match self.clone().handle(req).await {
+        let (parts, body) = req.into_parts();
+        let head_req = hyper::Request::from_parts(parts, ());
+        let mut body = Some(body);
+
+        let mut res = match self.clone().handle(head_req, &mut body).await {
             Ok(res) => {
                 http_log_data.insert("status".to_string(), res.status().as_u16().to_string());
                 if !uri.path().starts_with(assets_prefix) {
@@ -130,6 +141,13 @@ impl Server {
                 let mut res = Response::default();
                 let status = StatusCode::INTERNAL_SERVER_ERROR;
                 *res.status_mut() = status;
+                // The request body may have been taken and partially consumed
+                // before the error (e.g. a failed upload), so make sure the
+                // client does not reuse a connection that is about to close.
+                if body.is_none() && req_version == hyper::Version::HTTP_11 {
+                    res.headers_mut()
+                        .insert(CONNECTION, HeaderValue::from_static("close"));
+                }
                 http_log_data.insert("status".to_string(), status.as_u16().to_string());
                 self.args
                     .http_logger
@@ -138,13 +156,21 @@ impl Server {
             }
         };
 
+        if let Some(remaining) = body {
+            drain_or_close_body(remaining, req_version, expect_continue, &mut res).await;
+        }
+
         if enable_cors {
             add_cors(&mut res);
         }
         Ok(res)
     }
 
-    pub async fn handle(self: Arc<Self>, req: Request) -> Result<Response> {
+    pub async fn handle(
+        self: Arc<Self>,
+        req: HeadRequest,
+        body: &mut Option<Incoming>,
+    ) -> Result<Response> {
         let mut res = Response::default();
 
         let req_path = req.uri().path();
@@ -446,7 +472,10 @@ impl Server {
                 } else if !allow_delete && size > 0 {
                     DufsErrorCode::DeleteDisabled.respond(&mut res);
                 } else if check_preconditions_for_meta(headers, meta.as_ref(), &mut res) {
-                    self.handle_upload(path, None, size, req, &mut res).await?;
+                    let body = body
+                        .take()
+                        .ok_or_else(|| anyhow!("request body already consumed"))?;
+                    self.handle_upload(path, None, size, body, &mut res).await?;
                 }
             }
             Method::PATCH => {
@@ -472,7 +501,10 @@ impl Server {
                             if !check_preconditions_for_meta(headers, meta.as_ref(), &mut res) {
                                 return Ok(res);
                             }
-                            self.handle_upload(path, Some(offset), size, req, &mut res)
+                            let body = body
+                                .take()
+                                .ok_or_else(|| anyhow!("request body already consumed"))?;
+                            self.handle_upload(path, Some(offset), size, body, &mut res)
                                 .await?;
                         }
                         None => {
@@ -592,7 +624,7 @@ impl Server {
         path: &Path,
         upload_offset: Option<u64>,
         size: u64,
-        req: Request,
+        body: Incoming,
         res: &mut Response,
     ) -> Result<()> {
         ensure_path_parent(path).await?;
@@ -608,7 +640,7 @@ impl Server {
                 (file, StatusCode::NO_CONTENT)
             }
         };
-        let stream = IncomingStream::new(req.into_body());
+        let stream = IncomingStream::new(body);
 
         let body_with_io_error = stream.map_err(io::Error::other);
         let body_reader = StreamReader::new(body_with_io_error);
@@ -1391,7 +1423,7 @@ impl Server {
         Ok(())
     }
 
-    async fn handle_copy(&self, path: &Path, req: &Request, res: &mut Response) -> Result<()> {
+    async fn handle_copy(&self, path: &Path, req: &HeadRequest, res: &mut Response) -> Result<()> {
         let dest = match self.extract_dest(req, res).await {
             Some(dest) => dest,
             None => {
@@ -1434,7 +1466,7 @@ impl Server {
         Ok(())
     }
 
-    async fn handle_move(&self, path: &Path, req: &Request, res: &mut Response) -> Result<()> {
+    async fn handle_move(&self, path: &Path, req: &HeadRequest, res: &mut Response) -> Result<()> {
         let dest = match self.extract_dest(req, res).await {
             Some(dest) => dest,
             None => {
@@ -1657,7 +1689,7 @@ impl Server {
             .unwrap_or_default()
     }
 
-    async fn extract_dest(&self, req: &Request, res: &mut Response) -> Option<PathBuf> {
+    async fn extract_dest(&self, req: &HeadRequest, res: &mut Response) -> Option<PathBuf> {
         let headers = req.headers();
         let dest_path = match self
             .extract_destination_header(headers)

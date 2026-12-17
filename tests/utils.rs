@@ -55,6 +55,51 @@ pub fn retrieve_edit_file(content: &str) -> Option<bool> {
 }
 
 #[allow(dead_code)]
+pub type HttpHeaders = Vec<(String, String)>;
+
+#[allow(dead_code)]
+pub type HttpResponseHead = (u16, HttpHeaders);
+
+#[allow(dead_code)]
+pub fn read_http_response_head(
+    reader: &mut std::io::BufReader<std::net::TcpStream>,
+) -> Result<HttpResponseHead, Box<dyn std::error::Error>> {
+    use std::io::{BufRead, Read};
+
+    let mut status_line = String::new();
+    let n = reader.read_line(&mut status_line)?;
+    assert!(n > 0, "unexpected EOF reading HTTP status line");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or("missing HTTP status code")?
+        .parse()?;
+
+    let mut headers = Vec::new();
+    let mut content_length: usize = 0;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        if line == "\r\n" || line == "\n" || line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if key == "content-length" {
+                content_length = val.parse()?;
+            }
+            headers.push((key, val));
+        }
+    }
+    if content_length > 0 {
+        let mut body = vec![0u8; content_length];
+        reader.read_exact(&mut body)?;
+    }
+    Ok((status, headers))
+}
+
+#[allow(dead_code)]
 pub fn encode_uri(v: &str) -> String {
     let parts: Vec<_> = v.split('/').map(urlencoding::encode).collect();
     parts.join("/")
