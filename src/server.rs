@@ -5,7 +5,8 @@ use crate::error::DufsErrorCode;
 use crate::http_utils::{body_full, IncomingStream, LengthLimitedStream};
 use crate::noscript::{detect_noscript, generate_noscript_html};
 use crate::utils::{
-    decode_uri, encode_uri, get_file_name, glob, join_within, parse_range, try_get_file_name,
+    decode_uri, encode_uri, get_file_name, glob, join_within, parse_range, to_last_modified,
+    try_get_file_name,
 };
 use crate::Args;
 
@@ -2328,12 +2329,6 @@ fn extract_cache_headers(meta: &Metadata) -> Option<(ETag, LastModified)> {
     Some((etag, last_modified))
 }
 
-/// `LastModified::from` panics outside 1970..10000, so skip such times.
-fn to_last_modified(mtime: SystemTime) -> Option<LastModified> {
-    let secs = mtime.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs();
-    (secs < 253_402_300_800).then(|| LastModified::from(mtime))
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Precondition {
     Passed,
@@ -2636,24 +2631,4 @@ where
         }
     }
     paths
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-
-    #[test]
-    fn test_to_last_modified_out_of_range() {
-        assert!(to_last_modified(SystemTime::UNIX_EPOCH).is_some());
-        assert!(to_last_modified(SystemTime::UNIX_EPOCH - Duration::from_secs(1)).is_none());
-        assert!(
-            to_last_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(253_402_300_799))
-                .is_some()
-        );
-        assert!(
-            to_last_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(253_402_300_800))
-                .is_none()
-        );
-    }
 }
