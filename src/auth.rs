@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use sha_crypt::PasswordVerifier;
 use std::{
     collections::HashMap,
+    fmt,
     path::{Component, Path, PathBuf},
     sync::Mutex,
     time::Duration,
@@ -55,6 +56,7 @@ pub struct AccessControl {
     use_hashed_password: bool,
     users: IndexMap<String, (String, AccessPaths)>,
     anonymous: Option<AccessPaths>,
+    tokengen_secret: TokengenSecret,
 }
 
 impl Default for AccessControl {
@@ -64,6 +66,7 @@ impl Default for AccessControl {
             use_hashed_password: false,
             users: IndexMap::new(),
             anonymous: Some(AccessPaths::new(AccessPerm::ReadWrite)),
+            tokengen_secret: TokengenSecret::random(),
         }
     }
 }
@@ -126,7 +129,18 @@ impl AccessControl {
             use_hashed_password,
             users,
             anonymous,
+            tokengen_secret: TokengenSecret::random(),
         })
+    }
+
+    /// Configure the secret used to sign share tokens. When not configured,
+    /// each `AccessControl` instance starts with a random secret.
+    pub fn set_tokengen_secret(&mut self, secret: &str) -> Result<()> {
+        if secret.trim().is_empty() {
+            bail!("Invalid tokengen-secret, must not be empty");
+        }
+        self.tokengen_secret = TokengenSecret::from_str(secret);
+        Ok(())
     }
 
     pub fn has_users(&self) -> bool {
@@ -393,7 +407,7 @@ impl AccessControl {
         let expires_in = u64::try_from(token_expiration.as_millis()).unwrap_or(u64::MAX);
         let exp = (unix_now().as_millis() as u64).saturating_add(expires_in);
         let message = format!("{path}:{exp}");
-        let signing_key = derive_secret_key(user, pass);
+        let signing_key = derive_secret_key(&self.tokengen_secret, user, pass);
         let sig = signing_key.sign(message.as_bytes()).to_bytes();
 
         let mut raw = Vec::with_capacity(64 + 8 + user.len());
@@ -429,7 +443,7 @@ impl AccessControl {
         let sig = Signature::from_bytes(&<[u8; 64]>::try_from(sig_bytes)?);
 
         let message = format!("{path}:{exp}");
-        derive_secret_key(user, pass).verify(message.as_bytes(), &sig)?;
+        derive_secret_key(&self.tokengen_secret, user, pass).verify(message.as_bytes(), &sig)?;
         Ok((user.to_string(), ap))
     }
 }
@@ -1044,11 +1058,40 @@ fn record_nonce_count(nonce: &str, user: &str, nc: &[u8], digest_auth_timeout: D
     }
 }
 
-fn derive_secret_key(user: &str, pass: &str) -> SigningKey {
+#[derive(Clone, PartialEq, Eq)]
+struct TokengenSecret([u8; 32]);
+
+impl fmt::Debug for TokengenSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TokengenSecret(..)")
+    }
+}
+
+impl TokengenSecret {
+    fn random() -> Self {
+        let mut bytes = [0u8; 32];
+        bytes[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+        bytes[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+        Self(bytes)
+    }
+
+    fn from_str(secret: &str) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(b"dufs-tokengen-secret-v1\0");
+        hasher.update(secret.as_bytes());
+        Self(hasher.finalize().into())
+    }
+}
+
+fn derive_secret_key(secret: &TokengenSecret, user: &str, pass: &str) -> SigningKey {
     let mut hasher = Sha256::new();
-    hasher.update(format!("{user}:{pass}").as_bytes());
-    let hash = hasher.finalize();
-    SigningKey::from_bytes(&hash.into())
+    hasher.update(b"dufs-tokengen-key-v1\0");
+    hasher.update(secret.0);
+    hasher.update((user.len() as u64).to_be_bytes());
+    hasher.update(user.as_bytes());
+    hasher.update((pass.len() as u64).to_be_bytes());
+    hasher.update(pass.as_bytes());
+    SigningKey::from_bytes(&hasher.finalize().into())
 }
 
 /// Layout of a digest nonce: 8 hex digits of time, 16 hex digits of randomness
@@ -1368,6 +1411,49 @@ mod tests {
             split_account_paths("user:pass@1@/:rw"),
             Some(("user:pass@1", "/:rw"))
         );
+    }
+
+    #[test]
+    fn test_tokengen_secret() {
+        let mut auth = AccessControl::new(&["user:pass@/:rw"]).unwrap();
+        auth.set_tokengen_secret("instance-secret").unwrap();
+        let token = auth
+            .generate_token("index.html", "user", Duration::from_secs(60))
+            .unwrap();
+        assert!(auth.verify_token(&token, "index.html").is_ok());
+        assert!(auth.verify_token(&token, "other.html").is_err());
+
+        let mut same = AccessControl::new(&["user:pass@/:rw"]).unwrap();
+        same.set_tokengen_secret("instance-secret").unwrap();
+        assert!(same.verify_token(&token, "index.html").is_ok());
+
+        let mut different = AccessControl::new(&["user:pass@/:rw"]).unwrap();
+        different.set_tokengen_secret("another-secret").unwrap();
+        assert!(different.verify_token(&token, "index.html").is_err());
+
+        let mut changed_password = AccessControl::new(&["user:newpass@/:rw"]).unwrap();
+        changed_password
+            .set_tokengen_secret("instance-secret")
+            .unwrap();
+        assert!(changed_password.verify_token(&token, "index.html").is_err());
+    }
+
+    #[test]
+    fn test_tokengen_secret_default_is_random() {
+        let a = AccessControl::new(&["user:pass@/:rw"]).unwrap();
+        let b = AccessControl::new(&["user:pass@/:rw"]).unwrap();
+        let token = a
+            .generate_token("index.html", "user", Duration::from_secs(60))
+            .unwrap();
+        assert!(a.verify_token(&token, "index.html").is_ok());
+        assert!(b.verify_token(&token, "index.html").is_err());
+    }
+
+    #[test]
+    fn test_tokengen_secret_rejects_empty() {
+        let mut auth = AccessControl::new(&["user:pass@/:rw"]).unwrap();
+        assert!(auth.set_tokengen_secret("").is_err());
+        assert!(auth.set_tokengen_secret("   ").is_err());
     }
 
     #[test]
