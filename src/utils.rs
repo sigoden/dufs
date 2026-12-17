@@ -39,6 +39,59 @@ pub fn decode_uri(v: &str) -> Option<Cow<'_, str>> {
         .ok()
 }
 
+/// Whether `value` uses NTFS alternate data stream syntax.
+///
+/// On Windows `:` in a path component addresses an alternate data stream
+/// (`file:stream`, `file:stream:$DATA`, `file::$DATA`, ...). dufs does not
+/// support ADS paths: they are filesystem aliases of their base entry and must
+/// never bypass the base entry's path rules. Rejecting every component that
+/// contains `:` removes that alias surface before authorization. Other
+/// platforms allow `:` in ordinary file names and are unaffected.
+pub fn contains_ntfs_stream_syntax(value: &str) -> bool {
+    cfg!(windows) && value.contains(':')
+}
+
+/// Whether `relative_path` resolves through a Windows 8.3 short-name alias.
+///
+/// Windows generates 8.3 short names containing `~` for entries whose long name
+/// is not already 8.3-compatible. dufs rejects requests using such aliases
+/// instead of relying on filesystem canonicalization to map them back to the
+/// configured rule. A real long name containing `~` is still allowed: each
+/// existing component is checked against its parent directory's actual entry
+/// names, and only a path that exists under a different spelling is rejected.
+pub async fn uses_windows_short_name(root: &Path, relative_path: &str) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let mut path = root.to_path_buf();
+    for part in relative_path.split('/').filter(|part| !part.is_empty()) {
+        path.push(part);
+        if !part.contains('~') {
+            continue;
+        }
+        let Some(parent) = path.parent() else {
+            continue;
+        };
+        let mut matches_real_entry = false;
+        if let Ok(mut entries) = tokio::fs::read_dir(parent).await {
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                if let Some(name) = entry.file_name().to_str() {
+                    if name == part || name.eq_ignore_ascii_case(part) {
+                        matches_real_entry = true;
+                        break;
+                    }
+                }
+            }
+        }
+        // If the path exists but no directory entry has this name, the lookup
+        // reached it through a short-name alias (or another filesystem alias).
+        if !matches_real_entry && tokio::fs::symlink_metadata(&path).await.is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn get_file_name(path: &Path) -> &str {
     path.file_name()
         .and_then(|v| v.to_str())

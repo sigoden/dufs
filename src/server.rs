@@ -5,8 +5,8 @@ use crate::error::DufsErrorCode;
 use crate::http_utils::{body_full, drain_or_close_body, IncomingStream, LengthLimitedStream};
 use crate::noscript::{detect_noscript, generate_noscript_html};
 use crate::utils::{
-    decode_uri, encode_uri, get_file_name, glob, join_within, parse_range, to_last_modified,
-    try_get_file_name,
+    contains_ntfs_stream_syntax, decode_uri, encode_uri, get_file_name, glob, join_within,
+    parse_range, to_last_modified, try_get_file_name, uses_windows_short_name,
 };
 use crate::Args;
 
@@ -184,6 +184,10 @@ impl Server {
                 return Ok(res);
             }
         };
+        if uses_windows_short_name(&self.args.serve_path, &relative_path).await {
+            DufsErrorCode::InvalidPath.respond(&mut res);
+            return Ok(res);
+        }
 
         if (method == Method::GET || method == Method::HEAD)
             && self
@@ -1701,6 +1705,10 @@ impl Server {
                 return None;
             }
         };
+        if uses_windows_short_name(&self.args.serve_path, &dest_path).await {
+            DufsErrorCode::InvalidDestination.respond(res);
+            return None;
+        }
 
         let authorization = headers.get(AUTHORIZATION);
         let request_target = req.uri().to_string();
@@ -1757,11 +1765,8 @@ impl Server {
         for comp in Path::new(path).components() {
             if let Component::Normal(v) = comp {
                 let v = v.to_string_lossy();
-                if cfg!(windows) {
-                    let chars: Vec<char> = v.chars().collect();
-                    if chars.len() == 2 && chars[1] == ':' && chars[0].is_ascii_alphabetic() {
-                        return None;
-                    }
+                if contains_ntfs_stream_syntax(&v) {
+                    return None;
                 }
                 parts.push(v);
             } else {

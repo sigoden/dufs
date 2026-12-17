@@ -662,32 +662,116 @@ fn auth_alias_webdav_destination(
     Ok(())
 }
 
-/// On Windows an NTFS data stream suffix (`file.txt::$DATA`) names the same
-/// data as `file.txt`, and so must be authorized as it.
-///
-/// A trailing dot is *not* covered here: dufs canonicalizes the served path to
-/// a verbatim (`\\?\`) form, under which `file.txt.` is a distinct file rather
-/// than an alias of `file.txt` (matching the discovery report).
+/// On Windows NTFS alternate data stream spellings address streams of an
+/// entry (`file:stream`, `file::$DATA`, ...). dufs does not support ADS paths
+/// and must reject them before authorization instead of letting them inherit
+/// the parent directory's write permission.
 #[cfg(windows)]
 #[rstest]
 fn auth_alias_windows_stream(
-    #[with(&["--auth", "user:pass@/dir1:rw,/dir1/test.txt:ro", "-A"])] server: TestServer,
+    #[with(&[
+        "--auth",
+        "user:pass@/dir1:rw,/dir1/test.txt:ro",
+        "-A",
+        "--allow-upload",
+        "--allow-delete"
+    ])]
+    server: TestServer,
 ) -> Result<(), Error> {
-    for alias in ["dir1/test.txt::$DATA", "dir1/TEST.TXT::$DATA"] {
+    let base = server.path().join("dir1/test.txt");
+    std::fs::write(&base, b"ORIGINAL-CONTENT")?;
+    // Pre-plant a named stream as the data owner would out of band.
+    let seeded = server.path().join("dir1/test.txt:seedstream");
+    std::fs::write(&seeded, b"SEED-NOTE-BYTES")?;
+
+    for alias in [
+        "dir1/test.txt::$DATA",
+        "dir1/TEST.TXT::$DATA",
+        "dir1/test.txt:seedstream",
+        "dir1/test.txt:notestream",
+        "dir1/test.txt%3Aseedstream",
+    ] {
         let url = format!("{}{alias}", server.url());
+
+        let resp = send_with_digest_auth(fetch!(b"GET", &url), "user", "pass")?;
+        assert_eq!(resp.status(), 400, "GET alias `{alias}` was not rejected");
+        assert_eq!(error_code(&resp), Some("invalid-path"));
+
         let resp =
             send_with_digest_auth(fetch!(b"PUT", &url).body(b"abc".to_vec()), "user", "pass")?;
-        assert_eq!(resp.status(), 403, "alias `{alias}` was not guarded");
+        assert_eq!(resp.status(), 400, "PUT alias `{alias}` was not rejected");
+        assert_eq!(error_code(&resp), Some("invalid-path"));
+
+        let resp = send_with_digest_auth(fetch!(b"DELETE", &url), "user", "pass")?;
+        assert_eq!(
+            resp.status(),
+            400,
+            "DELETE alias `{alias}` was not rejected"
+        );
+        assert_eq!(error_code(&resp), Some("invalid-path"));
     }
+
+    assert_eq!(std::fs::read(&base)?, b"ORIGINAL-CONTENT");
+    assert_eq!(std::fs::read(&seeded)?, b"SEED-NOTE-BYTES");
+
     let resp = fetch!(b"GET", format!("{}dir1/test.txt", server.url()))
         .basic_auth("user", Some("pass"))
         .send()?;
     assert_eq!(resp.status(), 200);
+    let resp = send_with_digest_auth(
+        fetch!(b"PUT", format!("{}dir1/test.txt", server.url())).body(b"abc".to_vec()),
+        "user",
+        "pass",
+    )?;
+    assert_eq!(resp.status(), 403);
     Ok(())
 }
 
-/// On Windows a volume may also report an NTFS 8.3 short name for a long name;
-/// requests using it must be authorized as the configured long name.
+/// A WebDAV destination using NTFS stream syntax must be rejected rather than
+/// inherit the destination directory's permission.
+#[cfg(windows)]
+#[rstest]
+fn auth_alias_windows_stream_destination(
+    #[with(&["--auth", "user:pass@/:rw,/Protected:ro", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir_all(server.path().join("Protected"))?;
+    std::fs::write(server.path().join("test.txt"), b"origin")?;
+    let dest = format!("{}Protected/file.txt:stream", server.url());
+    let origin = format!("{}test.txt", server.url());
+
+    let resp = send_with_digest_auth(
+        fetch!(b"MOVE", &origin).header("Destination", &dest),
+        "user",
+        "pass",
+    )?;
+    assert_eq!(resp.status(), 400);
+    assert_eq!(error_code(&resp), Some("invalid-destination"));
+
+    let resp = send_with_digest_auth(
+        fetch!(b"COPY", &origin).header("Destination", &dest),
+        "user",
+        "pass",
+    )?;
+    assert_eq!(resp.status(), 400);
+    assert_eq!(error_code(&resp), Some("invalid-destination"));
+    Ok(())
+}
+
+/// Outside Windows a colon is a valid file name character and must keep work.
+#[cfg(not(windows))]
+#[rstest]
+fn colon_is_allowed_in_unix_file_names(server: TestServer) -> Result<(), Error> {
+    let path = server.path().join("colon:name.txt");
+    std::fs::write(&path, b"colon-ok")?;
+    let url = format!("{}colon:name.txt", server.url());
+    let resp = fetch!(b"GET", &url).send()?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.bytes()?.as_ref(), b"colon-ok");
+    Ok(())
+}
+
+/// On Windows requests using an NTFS 8.3 short-name alias are rejected before
+/// authorization instead of being resolved to the configured long name.
 #[cfg(windows)]
 #[rstest]
 fn auth_alias_windows_short_name(
@@ -704,8 +788,72 @@ fn auth_alias_windows_short_name(
 
     let url = format!("{}{short}/new.txt", server.url());
     let resp = send_with_digest_auth(fetch!(b"PUT", &url).body(b"abc".to_vec()), "user", "pass")?;
-    assert_eq!(resp.status(), 403);
+    assert_eq!(resp.status(), 400);
+    assert_eq!(error_code(&resp), Some("invalid-path"));
+    assert!(!dir.join("new.txt").exists());
 
+    let url = format!("{}{short}/file.txt", server.url());
+    let resp = send_with_digest_auth(fetch!(b"GET", &url), "user", "pass")?;
+    assert_eq!(resp.status(), 400);
+    assert_eq!(error_code(&resp), Some("invalid-path"));
+    Ok(())
+}
+
+/// A WebDAV destination using an NTFS 8.3 short-name alias must be rejected.
+#[cfg(windows)]
+#[rstest]
+fn auth_windows_short_name_destination(
+    #[with(&["--auth", "user:pass@/:rw,/supersecretstorage:ro", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let dir = server.path().join("supersecretstorage");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("file.txt"), "TOP SECRET")?;
+    std::fs::write(server.path().join("test.txt"), "origin")?;
+
+    let Some(short) = utils::short_name(&dir) else {
+        return Ok(());
+    };
+    let dest = format!("{}{short}/file.txt", server.url());
+    let origin = format!("{}test.txt", server.url());
+
+    let resp = send_with_digest_auth(
+        fetch!(b"MOVE", &origin).header("Destination", &dest),
+        "user",
+        "pass",
+    )?;
+    assert_eq!(resp.status(), 400);
+    assert_eq!(error_code(&resp), Some("invalid-destination"));
+
+    let resp = send_with_digest_auth(
+        fetch!(b"COPY", &origin).header("Destination", &dest),
+        "user",
+        "pass",
+    )?;
+    assert_eq!(resp.status(), 400);
+    assert_eq!(error_code(&resp), Some("invalid-destination"));
+    Ok(())
+}
+
+/// A real Windows file name containing `~` is not a short-name alias and must
+/// remain accessible, including newly uploaded names.
+#[cfg(windows)]
+#[rstest]
+fn windows_tilde_file_names_are_allowed(
+    #[with(&["--allow-upload"])] server: TestServer,
+) -> Result<(), Error> {
+    let path = server.path().join("backup~1.txt");
+    std::fs::write(&path, b"tilde-ok")?;
+    let url = format!("{}backup~1.txt", server.url());
+    let resp = fetch!(b"GET", &url).send()?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.bytes()?.as_ref(), b"tilde-ok");
+
+    let url = format!("{}new~file.txt", server.url());
+    let resp = fetch!(b"PUT", &url).body(b"new-tilde").send()?;
+    assert_eq!(resp.status(), 201);
+    let resp = fetch!(b"GET", &url).send()?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.bytes()?.as_ref(), b"new-tilde");
     Ok(())
 }
 
