@@ -2,7 +2,7 @@
 
 use crate::auth::{www_authenticate, AccessControl, AccessPaths, AccessPerm, EntryAccess};
 use crate::error::DufsErrorCode;
-use crate::http_utils::{body_full, IncomingStream, LengthLimitedStream};
+use crate::http_utils::{body_full, drain_or_close_body, IncomingStream, LengthLimitedStream};
 use crate::noscript::{detect_noscript, generate_noscript_html};
 use crate::utils::{
     decode_uri, encode_uri, get_file_name, glob, join_within, parse_range, try_get_file_name,
@@ -26,7 +26,7 @@ use hyper::{
     body::Incoming,
     header::{
         HeaderValue, AUTHORIZATION, CONNECTION, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
-        CONTENT_TYPE, RANGE,
+        CONTENT_TYPE, EXPECT, RANGE,
     },
     Method, StatusCode, Uri,
 };
@@ -112,6 +112,11 @@ impl Server {
     ) -> Result<Response, hyper::Error> {
         let uri = req.uri().clone();
         let req_version = req.version();
+        let expect_continue = req
+            .headers()
+            .get(EXPECT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("100-continue"));
         let assets_prefix = &self.assets_prefix;
         let enable_cors = self.args.enable_cors;
         let mut http_log_data = self.args.http_logger.data(&req);
@@ -135,6 +140,13 @@ impl Server {
                 let mut res = Response::default();
                 let status = StatusCode::INTERNAL_SERVER_ERROR;
                 *res.status_mut() = status;
+                // The request body may have been taken and partially consumed
+                // before the error (e.g. a failed upload), so make sure the
+                // client does not reuse a connection that is about to close.
+                if body.is_none() && req_version == hyper::Version::HTTP_11 {
+                    res.headers_mut()
+                        .insert(CONNECTION, HeaderValue::from_static("close"));
+                }
                 http_log_data.insert("status".to_string(), status.as_u16().to_string());
                 self.args
                     .http_logger
@@ -144,7 +156,7 @@ impl Server {
         };
 
         if let Some(remaining) = body {
-            drain_or_close_body(remaining, req_version, &mut res).await;
+            drain_or_close_body(remaining, req_version, expect_continue, &mut res).await;
         }
 
         if enable_cors {
@@ -459,9 +471,10 @@ impl Server {
                 } else if !allow_delete && size > 0 {
                     DufsErrorCode::DeleteDisabled.respond(&mut res);
                 } else if check_preconditions_for_meta(headers, meta.as_ref(), &mut res) {
-                    if let Some(body) = body.take() {
-                        self.handle_upload(path, None, size, body, &mut res).await?;
-                    }
+                    let body = body
+                        .take()
+                        .ok_or_else(|| anyhow!("request body already consumed"))?;
+                    self.handle_upload(path, None, size, body, &mut res).await?;
                 }
             }
             Method::PATCH => {
@@ -487,10 +500,11 @@ impl Server {
                             if !check_preconditions_for_meta(headers, meta.as_ref(), &mut res) {
                                 return Ok(res);
                             }
-                            if let Some(body) = body.take() {
-                                self.handle_upload(path, Some(offset), size, body, &mut res)
-                                    .await?;
-                            }
+                            let body = body
+                                .take()
+                                .ok_or_else(|| anyhow!("request body already consumed"))?;
+                            self.handle_upload(path, Some(offset), size, body, &mut res)
+                                .await?;
                         }
                         None => {
                             DufsErrorCode::MissingUploadOffset.respond(&mut res);
@@ -2648,51 +2662,4 @@ where
         }
     }
     paths
-}
-
-/// Drain small unread HTTP/1.1 request bodies (such as WebDAV `PROPFIND` XML or
-/// rejected `401` requests) before returning a response so `hyper` keeps the
-/// keep-alive connection open. If the unread body exceeds the cap or times out,
-/// explicitly send `Connection: close` so clients do not pool a closing socket.
-async fn drain_or_close_body(mut body: Incoming, req_version: hyper::Version, res: &mut Response) {
-    use hyper::body::Body as _;
-
-    if req_version != hyper::Version::HTTP_11 || body.is_end_stream() {
-        return;
-    }
-    if res
-        .headers()
-        .get(CONNECTION)
-        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"close"))
-    {
-        return;
-    }
-
-    const MAX_DRAIN_BYTES: usize = 64 * 1024;
-    const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-
-    let mut drained: usize = 0;
-    let ok = tokio::time::timeout(DRAIN_TIMEOUT, async {
-        while let Some(frame) = body.frame().await {
-            match frame {
-                Ok(frame) => {
-                    if let Some(data) = frame.data_ref() {
-                        drained = drained.saturating_add(data.len());
-                        if drained > MAX_DRAIN_BYTES {
-                            return false;
-                        }
-                    }
-                }
-                Err(_) => return false,
-            }
-        }
-        true
-    })
-    .await
-    .unwrap_or(false);
-
-    if !ok {
-        res.headers_mut()
-            .insert(CONNECTION, HeaderValue::from_static("close"));
-    }
 }
