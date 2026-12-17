@@ -338,6 +338,27 @@ fn get_file_edit_bin(server: TestServer) -> Result<(), Error> {
 }
 
 #[rstest]
+fn get_file_edit_max_size(
+    #[with(&["--set", "edit-max-size=10b"])] server: TestServer,
+) -> Result<(), Error> {
+    let resp = fetch!(b"GET", format!("{}index.html?edit", server.url())).send()?;
+    assert_eq!(resp.status(), 200);
+    let editable = retrieve_edit_file(&resp.text().unwrap()).unwrap();
+    assert!(!editable);
+    Ok(())
+}
+
+#[rstest]
+fn get_index_upload_concurrency(
+    #[with(&["--set", "upload-concurrency=3"])] server: TestServer,
+) -> Result<(), Error> {
+    let resp = reqwest::blocking::get(format!("{}?json", server.url()))?;
+    let json: Value = serde_json::from_str(&resp.text()?)?;
+    assert_eq!(json["upload_concurrency"], 3);
+    Ok(())
+}
+
+#[rstest]
 fn head_file_404(server: TestServer) -> Result<(), Error> {
     let resp = fetch!(b"HEAD", format!("{}404", server.url())).send()?;
     assert_eq!(resp.status(), 404);

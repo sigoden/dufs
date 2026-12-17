@@ -11,7 +11,7 @@ mod utils;
 #[macro_use]
 extern crate log;
 
-use crate::args::{build_cli, print_completions, Args};
+use crate::args::{build_cli, print_completions, print_settings_help, Args};
 use crate::server::Server;
 #[cfg(feature = "tls")]
 use crate::utils::{load_certs, load_private_key};
@@ -47,6 +47,14 @@ async fn main() -> Result<()> {
     if let Some(generator) = matches.get_one::<Shell>("completions") {
         let mut cmd = build_cli();
         print_completions(*generator, &mut cmd);
+        return Ok(());
+    }
+    if matches
+        .get_many::<String>("set")
+        .map(|values| values.into_iter().any(|value| value == "help"))
+        .unwrap_or(false)
+    {
+        print_settings_help();
         return Ok(());
     }
     let mut args = Args::parse(matches)?;

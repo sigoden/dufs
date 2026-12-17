@@ -1,3 +1,5 @@
+#[cfg(test)]
+use crate::args::DEFAULT_DIGEST_AUTH_TIMEOUT;
 use crate::{
     args::Args,
     server::Response,
@@ -18,18 +20,15 @@ use std::{
     collections::HashMap,
     path::{Component, Path, PathBuf},
     sync::Mutex,
+    time::Duration,
 };
 use uuid::Uuid;
 
 const REALM: &str = "DUFS";
-/// How long a Digest nonce is accepted. Expired nonces are answered with
-/// `stale=true` so clients can retry transparently with a fresh nonce.
-const DIGEST_AUTH_TIMEOUT: u32 = 60 * 60; // 1 hour
 /// Upper bound on the number of tracked `(nonce, user)` replay counters. Only
 /// authenticated clients can add entries, and expired entries are pruned, but
 /// the cap keeps a long-running server's memory use predictable.
 const MAX_NONCE_COUNTS: usize = 10_000;
-const TOKEN_EXPIRATION: u64 = 1000 * 60 * 60 * 24 * 3; // 3 days
 /// Upper bound on the depth of an auth rule path. The permission tree is built
 /// and traversed recursively, so an absurdly deep rule would otherwise risk a
 /// stack overflow (which aborts the process under `panic = "abort"`).
@@ -158,6 +157,7 @@ impl AccessControl {
         token: Option<&String>,
         guard_options: bool,
         root: &Path,
+        digest_auth_timeout: Duration,
     ) -> (Option<String>, Option<AccessPaths>, bool, bool) {
         if self.empty {
             return (
@@ -184,7 +184,14 @@ impl AccessControl {
         if let Some(authorization) = authorization {
             if let Some(user) = get_auth_user(authorization) {
                 if let Some((pass, ap)) = self.users.get(&user) {
-                    match check_auth(authorization, method.as_str(), request_target, &user, pass) {
+                    match check_auth_with_timeout(
+                        authorization,
+                        method.as_str(),
+                        request_target,
+                        &user,
+                        pass,
+                        digest_auth_timeout,
+                    ) {
                         AuthResult::Valid => {
                             if method == Method::OPTIONS {
                                 return (
@@ -373,12 +380,18 @@ impl AccessControl {
             .is_some_and(|access_paths| !access_paths.perm().indexonly())
     }
 
-    pub fn generate_token(&self, path: &str, user: &str) -> Result<String> {
+    pub fn generate_token(
+        &self,
+        path: &str,
+        user: &str,
+        token_expiration: Duration,
+    ) -> Result<String> {
         let (pass, _) = self
             .users
             .get(user)
             .ok_or_else(|| anyhow!("Not found user '{user}'"))?;
-        let exp = (unix_now().as_millis() as u64).saturating_add(TOKEN_EXPIRATION);
+        let expires_in = u64::try_from(token_expiration.as_millis()).unwrap_or(u64::MAX);
+        let exp = (unix_now().as_millis() as u64).saturating_add(expires_in);
         let message = format!("{path}:{exp}");
         let signing_key = derive_secret_key(user, pass);
         let sig = signing_key.sign(message.as_bytes()).to_bytes();
@@ -827,12 +840,31 @@ pub enum AuthResult {
     Invalid,
 }
 
+#[cfg(test)]
 pub fn check_auth(
     authorization: &HeaderValue,
     method: &str,
     request_target: &str,
     auth_user: &str,
     auth_pass: &str,
+) -> AuthResult {
+    check_auth_with_timeout(
+        authorization,
+        method,
+        request_target,
+        auth_user,
+        auth_pass,
+        DEFAULT_DIGEST_AUTH_TIMEOUT,
+    )
+}
+
+pub fn check_auth_with_timeout(
+    authorization: &HeaderValue,
+    method: &str,
+    request_target: &str,
+    auth_user: &str,
+    auth_pass: &str,
+    digest_auth_timeout: Duration,
 ) -> AuthResult {
     if let Some(value) = strip_prefix(authorization.as_bytes(), b"Basic ") {
         let Some(value) = STANDARD.decode(value).ok() else {
@@ -862,8 +894,15 @@ pub fn check_auth(
 
         AuthResult::Invalid
     } else if let Some(value) = strip_prefix(authorization.as_bytes(), b"Digest ") {
-        check_digest_auth(value, method, request_target, auth_user, auth_pass)
-            .unwrap_or(AuthResult::Invalid)
+        check_digest_auth(
+            value,
+            method,
+            request_target,
+            auth_user,
+            auth_pass,
+            digest_auth_timeout,
+        )
+        .unwrap_or(AuthResult::Invalid)
     } else {
         AuthResult::Invalid
     }
@@ -877,6 +916,7 @@ fn check_digest_auth(
     request_target: &str,
     auth_user: &str,
     auth_pass: &str,
+    digest_auth_timeout: Duration,
 ) -> Option<AuthResult> {
     let digest_map = to_headermap(value).ok()?;
     let username = digest_map
@@ -899,7 +939,7 @@ fn check_digest_auth(
     // `Ok(false)` means the nonce is authentic but expired. The response is
     // still verified below so an expired nonce can be answered with
     // `stale=true` instead of forcing the client to prompt the user again.
-    let nonce_valid = match validate_nonce(nonce) {
+    let nonce_valid = match validate_nonce(nonce, digest_auth_timeout) {
         Ok(v) => v,
         Err(_) => return Some(AuthResult::Invalid),
     };
@@ -950,7 +990,12 @@ fn check_digest_auth(
 
     // Only record the nonce count once the response has been verified, so
     // unauthenticated clients cannot grow the table.
-    if !record_nonce_count(std::str::from_utf8(nonce).ok()?, auth_user, nc) {
+    if !record_nonce_count(
+        std::str::from_utf8(nonce).ok()?,
+        auth_user,
+        nc,
+        digest_auth_timeout,
+    ) {
         return Some(AuthResult::Invalid);
     }
     Some(AuthResult::Valid)
@@ -961,7 +1006,7 @@ fn check_digest_auth(
 /// strictly increase for a given nonce; seeing the same value twice means the
 /// Authorization header was replayed (RFC 7616 §3.2.2). Returns `false` for
 /// malformed or replayed counts.
-fn record_nonce_count(nonce: &str, user: &str, nc: &[u8]) -> bool {
+fn record_nonce_count(nonce: &str, user: &str, nc: &[u8], digest_auth_timeout: Duration) -> bool {
     if nc.len() != 8 || !nc.iter().all(u8::is_ascii_hexdigit) {
         return false;
     }
@@ -973,7 +1018,7 @@ fn record_nonce_count(nonce: &str, user: &str, nc: &[u8]) -> bool {
     };
 
     let now = unix_now().as_secs();
-    let expires = now.saturating_add(DIGEST_AUTH_TIMEOUT as u64);
+    let expires = now.saturating_add(digest_auth_timeout.as_secs().max(1));
     let mut nonce_counts = NONCE_COUNTS.lock().unwrap();
     if nonce_counts.len() >= MAX_NONCE_COUNTS {
         nonce_counts.retain(|_, (_, expires)| *expires > now);
@@ -1018,7 +1063,7 @@ const NONCE_LEN: usize = NONCE_HASH_OFFSET + NONCE_HASH_LEN;
 
 /// Check if a nonce is still valid.
 /// Return an error if it was never valid
-fn validate_nonce(nonce: &[u8]) -> Result<bool> {
+fn validate_nonce(nonce: &[u8], digest_auth_timeout: Duration) -> Result<bool> {
     if nonce.len() != NONCE_LEN || !nonce.iter().all(u8::is_ascii_hexdigit) {
         bail!("invalid nonce");
     }
@@ -1040,7 +1085,7 @@ fn validate_nonce(nonce: &[u8]) -> Result<bool> {
             h.consume(random.to_be_bytes());
             let h = format!("{:x}", h.finalize());
             if h[..NONCE_HASH_LEN] == n[NONCE_HASH_OFFSET..] {
-                return Ok(dur < DIGEST_AUTH_TIMEOUT);
+                return Ok(Duration::from_secs(dur as u64) < digest_auth_timeout);
             }
         }
     }
@@ -1703,17 +1748,54 @@ mod tests {
         nonce.extend_from_slice("é".as_bytes());
         nonce.extend_from_slice(&[b'A'; NONCE_LEN - 9]);
         assert_eq!(nonce.len(), NONCE_LEN);
-        assert!(validate_nonce(&nonce).is_err());
+        assert!(validate_nonce(&nonce, DEFAULT_DIGEST_AUTH_TIMEOUT).is_err());
 
-        assert!(validate_nonce(b"short").is_err());
-        assert!(validate_nonce(&[0xff; NONCE_LEN]).is_err());
+        assert!(validate_nonce(b"short", DEFAULT_DIGEST_AUTH_TIMEOUT).is_err());
+        assert!(validate_nonce(&[0xff; NONCE_LEN], DEFAULT_DIGEST_AUTH_TIMEOUT).is_err());
 
         // a freshly created nonce still validates
         let nonce = create_nonce().unwrap();
-        assert!(matches!(validate_nonce(nonce.as_bytes()), Ok(true)));
+        assert!(matches!(
+            validate_nonce(nonce.as_bytes(), DEFAULT_DIGEST_AUTH_TIMEOUT),
+            Ok(true)
+        ));
 
         // nonces minted back to back must differ, even within the same second
         assert_ne!(nonce, create_nonce().unwrap());
+    }
+
+    #[test]
+    fn test_validate_nonce_custom_timeout() {
+        let nonce = nonce_with_offset(120);
+        assert!(!validate_nonce(nonce.as_bytes(), Duration::from_secs(60)).unwrap());
+        assert!(validate_nonce(nonce.as_bytes(), Duration::from_secs(300)).unwrap());
+
+        let user = "custom-timeout";
+        let auth = digest_authorization(user, "pass", &nonce, "/file.txt", "00000001");
+        assert_eq!(
+            check_auth_with_timeout(
+                &auth,
+                "GET",
+                "/file.txt",
+                user,
+                "pass",
+                Duration::from_secs(60)
+            ),
+            AuthResult::Stale
+        );
+        let valid_nonce = nonce_with_offset(121);
+        let auth = digest_authorization(user, "pass", &valid_nonce, "/file.txt", "00000001");
+        assert_eq!(
+            check_auth_with_timeout(
+                &auth,
+                "GET",
+                "/file.txt",
+                user,
+                "pass",
+                Duration::from_secs(300)
+            ),
+            AuthResult::Valid
+        );
     }
 
     /// Mint a valid nonce whose timestamp is `offset` seconds in the past.
@@ -1844,7 +1926,7 @@ mod tests {
     #[test]
     fn test_digest_expired_nonce_is_stale() {
         let user = "stale-user";
-        let nonce = nonce_with_offset(DIGEST_AUTH_TIMEOUT + 60);
+        let nonce = nonce_with_offset(DEFAULT_DIGEST_AUTH_TIMEOUT.as_secs() as u32 + 60);
         let auth = digest_authorization(user, "pass", &nonce, "/file.txt", "00000001");
         assert_eq!(
             check_auth(&auth, "GET", "/file.txt", user, "pass"),
