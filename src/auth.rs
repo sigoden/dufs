@@ -1,4 +1,8 @@
-use crate::{args::Args, server::Response, utils::unix_now};
+use crate::{
+    args::Args,
+    server::Response,
+    utils::{contains_ntfs_stream_syntax, unix_now, uses_windows_short_name},
+};
 
 use anyhow::{anyhow, bail, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -465,6 +469,18 @@ impl AccessPaths {
     /// [`Self::has_stricter_descendant`] to find rules the request path alone
     /// does not reveal.
     pub async fn guard(&self, path: &str, method: &Method, root: Option<&Path>) -> Option<Self> {
+        // NTFS alternate data stream paths are aliases of the base entry and
+        // must not bypass its rule. Reject them even when the caller supplies
+        // a path that did not come through the HTTP path resolver, such as a
+        // resolved symlink target.
+        if contains_ntfs_stream_syntax(path) {
+            return None;
+        }
+        if let Some(root) = root {
+            if uses_windows_short_name(root, path).await {
+                return None;
+            }
+        }
         let target = match self.resolve(path, root).await {
             Ok((node, perm)) => {
                 let mut target = node.clone();
@@ -549,9 +565,10 @@ impl AccessPaths {
     ///
     /// `root` is the on-disk directory the relative `path` resolves against. It
     /// is used to recognize filesystem aliases of configured names: the backing
-    /// filesystem may resolve several different spellings (case variants, NTFS
-    /// 8.3 short names, NTFS data streams, ...) to the same object. Matching such
-    /// a request against the canonical rule instead of falling back to the parent
+    /// filesystem may resolve several different spellings (case variants, ...)
+    /// to the same object. Entry points reject NTFS data stream and 8.3
+    /// short-name spellings on Windows outright; matching any remaining alias
+    /// against the canonical rule instead of falling back to the parent
     /// permission keeps a restrictive child rule enforceable. Pass `None` for
     /// pure string matching.
     #[cfg(test)]
@@ -688,6 +705,9 @@ impl AccessPaths {
         root: Option<&Path>,
     ) -> Option<&'a AccessPaths> {
         let root = root?;
+        if contains_ntfs_stream_syntax(name) {
+            return None;
+        }
         // Cheap pre-filter: without a plausible alias there is no need to touch
         // the filesystem at all, so precise requests stay on the fast path.
         if !self.children.keys().any(|key| could_alias(name, key)) {
@@ -1621,6 +1641,30 @@ mod tests {
         assert_eq!(paths.find("dir1/TEST.TXT", root).await, protected);
         assert_eq!(paths.find("DIR1/test.txt", root).await, protected);
         assert_eq!(paths.find("PROTECTED/file.txt", root).await, protected);
+    }
+
+    #[tokio::test]
+    async fn test_guard_rejects_ntfs_stream_paths_on_windows() {
+        let mut paths = AccessPaths::default();
+        paths.add("/", AccessPerm::ReadWrite);
+        paths.add("/dir1/test.txt", AccessPerm::ReadOnly);
+
+        for path in [
+            "dir1/test.txt:seedstream",
+            "dir1/test.txt:stream:$DATA",
+            "dir1/test.txt::$DATA",
+            "dir1/TEST.TXT:stream",
+        ] {
+            let guarded = paths.guard(path, &Method::PUT, None).await;
+            if cfg!(windows) {
+                assert!(guarded.is_none(), "stream path `{path}` was allowed");
+            } else {
+                assert!(
+                    guarded.is_some(),
+                    "colon is a valid Unix file name character"
+                );
+            }
+        }
     }
 
     #[test]
