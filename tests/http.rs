@@ -319,6 +319,28 @@ fn get_file_newline_path(server: TestServer) -> Result<(), Error> {
     Ok(())
 }
 
+#[cfg(not(target_os = "windows"))]
+#[rstest]
+fn get_file_content_disposition_escapes_quotes(server: TestServer) -> Result<(), Error> {
+    std::fs::write(server.path().join("a\"b.txt"), b"quote")?;
+    std::fs::write(server.path().join("a\\b.txt"), b"backslash")?;
+
+    let resp = reqwest::blocking::get(format!("{}a%22b.txt", server.url()))?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("content-disposition").unwrap(),
+        "inline; filename=\"a\\\"b.txt\""
+    );
+
+    let resp = reqwest::blocking::get(format!("{}a%5Cb.txt", server.url()))?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("content-disposition").unwrap(),
+        "inline; filename=\"a\\\\b.txt\""
+    );
+    Ok(())
+}
+
 #[rstest]
 fn get_file_edit(server: TestServer) -> Result<(), Error> {
     let resp = fetch!(b"GET", format!("{}index.html?edit", server.url())).send()?;
