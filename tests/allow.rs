@@ -52,6 +52,19 @@ fn allow_upload_no_override(#[with(&["--allow-upload"])] server: TestServer) -> 
 }
 
 #[rstest]
+fn allow_upload_rejects_existing_empty_file(
+    #[with(&["--allow-upload"])] server: TestServer,
+) -> Result<(), Error> {
+    let path = server.path().join("empty.txt");
+    std::fs::write(&path, b"")?;
+    let url = format!("{}empty.txt", server.url());
+    let resp = fetch!(b"PUT", &url).body(b"abc".to_vec()).send()?;
+    assert_eq!(resp.status(), 403);
+    assert_eq!(std::fs::read(&path)?, b"");
+    Ok(())
+}
+
+#[rstest]
 fn allow_delete_no_override(#[with(&["--allow-delete"])] server: TestServer) -> Result<(), Error> {
     let url = format!("{}index.html", server.url());
     let resp = fetch!(b"PUT", &url).body(b"abc".to_vec()).send()?;
