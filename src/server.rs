@@ -277,7 +277,10 @@ impl Server {
         if has_query_flag(&query_params, "tokengen") {
             // A share token must not be able to mint another token, otherwise a
             // short-lived link could be renewed forever regardless of expiry.
-            if via_token {
+            // Token generation is only meaningful for GET/HEAD; other methods
+            // must not reach the handler, especially OPTIONS whose auth path
+            // intentionally skips ACL resolution.
+            if via_token || (method != Method::GET && method != Method::HEAD) {
                 self.auth_reject(&mut res, false)?;
                 return Ok(res);
             }
@@ -612,7 +615,8 @@ impl Server {
                     } else if is_miss {
                         status_not_found(&mut res);
                     } else if check_preconditions_for_meta(headers, meta.as_ref(), &mut res) {
-                        self.handle_copy(path, &req, &mut res).await?
+                        self.handle_copy(path, &req, user.as_deref(), &mut res)
+                            .await?
                     }
                 }
                 "MOVE" => {
@@ -625,7 +629,8 @@ impl Server {
                     } else if is_dir && Self::has_restricted_descendant(&access_paths) {
                         DufsErrorCode::ReadonlyDescendant.respond(&mut res);
                     } else if check_preconditions_for_meta(headers, meta.as_ref(), &mut res) {
-                        self.handle_move(path, &req, &mut res).await?
+                        self.handle_move(path, &req, user.as_deref(), &mut res)
+                            .await?
                     }
                 }
                 "LOCK" => {
@@ -828,6 +833,9 @@ impl Server {
                 else {
                     continue;
                 };
+                if access.perm.indexonly() && !item.is_dir() {
+                    continue;
+                }
                 self.set_item_access(&mut item, access);
                 paths.push(item);
             }
@@ -1479,8 +1487,14 @@ impl Server {
         Ok(())
     }
 
-    async fn handle_copy(&self, path: &Path, req: &HeadRequest, res: &mut Response) -> Result<()> {
-        let dest = match self.extract_dest(req, res).await {
+    async fn handle_copy(
+        &self,
+        path: &Path,
+        req: &HeadRequest,
+        user: Option<&str>,
+        res: &mut Response,
+    ) -> Result<()> {
+        let dest = match self.extract_dest(req, user, res).await {
             Some(dest) => dest,
             None => {
                 return Ok(());
@@ -1537,8 +1551,14 @@ impl Server {
         Ok(())
     }
 
-    async fn handle_move(&self, path: &Path, req: &HeadRequest, res: &mut Response) -> Result<()> {
-        let dest = match self.extract_dest(req, res).await {
+    async fn handle_move(
+        &self,
+        path: &Path,
+        req: &HeadRequest,
+        user: Option<&str>,
+        res: &mut Response,
+    ) -> Result<()> {
+        let dest = match self.extract_dest(req, user, res).await {
             Some(dest) => dest,
             None => {
                 return Ok(());
@@ -1765,7 +1785,12 @@ impl Server {
             .unwrap_or_default()
     }
 
-    async fn extract_dest(&self, req: &HeadRequest, res: &mut Response) -> Option<PathBuf> {
+    async fn extract_dest(
+        &self,
+        req: &HeadRequest,
+        user: Option<&str>,
+        res: &mut Response,
+    ) -> Option<PathBuf> {
         let headers = req.headers();
         let dest_path = match self
             .extract_destination_header(headers)
@@ -1778,37 +1803,20 @@ impl Server {
             }
         };
 
-        let authorization = headers.get(AUTHORIZATION);
-        let request_target = req.uri().to_string();
         let guard = self
             .args
             .auth
-            .guard(
-                &dest_path,
-                req.method(),
-                &request_target,
-                authorization,
-                None,
-                false,
-                &self.args.serve_path,
-                self.args.set.digest_auth_timeout,
-            )
+            .guard_for(user, &dest_path, req.method(), &self.args.serve_path)
             .await;
 
-        match guard {
-            (_, Some(access_paths), _, _)
-                if req.method().as_str() == "MOVE"
-                    && Self::has_restricted_descendant(&access_paths) =>
-            {
-                DufsErrorCode::ReadonlyDescendant.respond(res);
-                return None;
-            }
-            (_, Some(_), _, _) => {}
-            _ => {
-                DufsErrorCode::Forbidden.respond(res);
-                return None;
-            }
+        let Some(access_paths) = guard else {
+            DufsErrorCode::Forbidden.respond(res);
+            return None;
         };
+        if req.method().as_str() == "MOVE" && Self::has_restricted_descendant(&access_paths) {
+            DufsErrorCode::ReadonlyDescendant.respond(res);
+            return None;
+        }
 
         let dest = match self.resolve_fs_path(&dest_path).await {
             FsPathResolution::Found(dest) => dest,
@@ -1995,6 +2003,12 @@ impl Server {
             else {
                 return;
             };
+            // An index-only regular file is only a traversal node for a
+            // configured descendant rule; direct requests to it are denied,
+            // so do not expose it or its metadata in listings either.
+            if access.perm.indexonly() && !item.is_dir() {
+                return;
+            }
             self.set_item_access(&mut item, access);
             paths.push(item);
         }
