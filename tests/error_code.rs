@@ -18,6 +18,33 @@ fn invalid_path(#[with(&["--path-prefix", "/foo"])] server: TestServer) -> Resul
     Ok(())
 }
 
+#[cfg(windows)]
+#[rstest]
+fn invalid_windows_normalized_path(
+    #[with(&["-A", "--allow-upload"])] server: TestServer,
+) -> Result<(), Error> {
+    for path in [
+        "secret.",
+        "secret%20",
+        "dir1/..%20/secret.txt",
+        "CON",
+        "nul.txt",
+        "COM1",
+        "LPT9.log",
+        "dir1/file:stream",
+    ] {
+        let url = format!("{}{path}", server.url());
+        let resp = fetch!(b"GET", &url).send()?;
+        assert_eq!(resp.status(), 400, "GET {path}");
+        assert_eq!(error_code(&resp), Some("invalid-path"), "GET {path}");
+
+        let resp = fetch!(b"PUT", &url).body("abc").send()?;
+        assert_eq!(resp.status(), 400, "PUT {path}");
+        assert_eq!(error_code(&resp), Some("invalid-path"), "PUT {path}");
+    }
+    Ok(())
+}
+
 #[rstest]
 fn invalid_destination(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     let resp = fetch!(b"MOVE", format!("{}test.txt", server.url())).send()?;

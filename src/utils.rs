@@ -51,6 +51,96 @@ pub fn contains_ntfs_stream_syntax(value: &str) -> bool {
     cfg!(windows) && value.contains(':')
 }
 
+/// How strictly a single path component is validated.
+///
+/// `Native` follows the semantics of the local filesystem: Windows rejects
+/// names the OS would normalize, treat as a DOS device, or interpret as an NTFS
+/// stream, while Unix keeps allowing those ordinary file name characters.
+/// `Portable` is stricter and independent of the host because generated
+/// artifacts such as ZIP entries may be extracted on Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamePolicy {
+    Native,
+    Portable,
+}
+
+impl NamePolicy {
+    pub fn accepts(self, name: &str) -> bool {
+        match self {
+            NamePolicy::Native => {
+                !cfg!(windows)
+                    || (!name.contains('\\')
+                        && !is_windows_normalized_name(name)
+                        && !contains_ntfs_stream_syntax(name))
+            }
+            NamePolicy::Portable => {
+                !name.is_empty()
+                    && name != "."
+                    && name != ".."
+                    && !name.contains(':')
+                    && !name.contains('\\')
+                    && !is_windows_normalized_name(name)
+            }
+        }
+    }
+}
+
+/// Whether Windows would normalize `name` or resolve it to a special device.
+///
+/// Win32 strips trailing spaces and dots from path components and maps DOS
+/// reserved device names (with or without an extension, and including the
+/// superscript digit variants) to devices instead of ordinary files.
+pub fn is_windows_normalized_name(name: &str) -> bool {
+    if name.ends_with(' ') || name.ends_with('.') {
+        return true;
+    }
+    let stem = name.split('.').next().unwrap_or_default();
+    let stem = stem.to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    for prefix in ["COM", "LPT"] {
+        if let Some(rest) = stem.strip_prefix(prefix) {
+            if matches!(
+                rest,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Normalize and validate a generated ZIP entry name.
+///
+/// Returns `None` when the path must be omitted from the archive: absolute
+/// paths, `..` components, drive-qualified paths, NTFS stream syntax, Windows
+/// reserved device names, and components with trailing spaces or dots are all
+/// rejected instead of rewritten, so names cannot collide with or turn into
+/// other paths. Backslashes are treated as separators for compatibility with
+/// archives extracted on Windows.
+pub fn sanitize_zip_entry_name(name: &str) -> Option<String> {
+    if name.starts_with('/') || name.starts_with('\\') {
+        return None;
+    }
+    let normalized = name.replace('\\', "/");
+    let mut parts = Vec::new();
+    for part in normalized.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if !NamePolicy::Portable.accepts(part) {
+            return None;
+        }
+        parts.push(part);
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
 /// Whether `relative_path` resolves through a Windows 8.3 short-name alias.
 ///
 /// Windows generates 8.3 short names containing `~` for entries whose long name
@@ -113,11 +203,16 @@ pub fn glob(pattern: &str, target: &str) -> bool {
 }
 
 pub fn join_within(base: &Path, relative: &str) -> Option<PathBuf> {
-    if Path::new(relative)
-        .components()
-        .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
-    {
-        return None;
+    for component in Path::new(relative).components() {
+        match component {
+            Component::Normal(name) => {
+                if !NamePolicy::Native.accepts(&name.to_string_lossy()) {
+                    return None;
+                }
+            }
+            Component::CurDir => {}
+            _ => return None,
+        }
     }
     let path = base.join(relative);
     path.starts_with(base).then_some(path)
@@ -269,6 +364,114 @@ mod tests {
         assert_eq!(join_within(base, ".."), None);
         assert_eq!(join_within(base, "a/../secret"), None);
         assert_eq!(join_within(base, "a/../../secret"), None);
+        if cfg!(windows) {
+            for name in [
+                ".. /.. /Windows/win.ini",
+                "secret.",
+                "secret ",
+                "CON",
+                "nul.txt",
+                "COM1",
+                "LPT9.log",
+                "file:stream",
+            ] {
+                assert_eq!(join_within(base, name), None, "{name}");
+            }
+            assert_eq!(
+                join_within(base, "console.txt"),
+                Some(base.join("console.txt"))
+            );
+        } else {
+            for name in [
+                "secret.",
+                "secret ",
+                "CON",
+                "nul.txt",
+                "COM1",
+                "file:stream",
+            ] {
+                assert_eq!(join_within(base, name), Some(base.join(name)), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_windows_normalized_name() {
+        for name in [
+            "name ",
+            "name.",
+            "name .",
+            "..",
+            ".. ",
+            ".",
+            "CON",
+            "con",
+            "PRN",
+            "AUX",
+            "NUL",
+            "nul.txt",
+            "CONIN$",
+            "CONOUT$",
+            "conout$.log",
+            "COM1",
+            "com9.txt",
+            "LPT1",
+            "LPT9.log",
+            "COM¹",
+            "com².txt",
+            "LPT³",
+        ] {
+            assert!(is_windows_normalized_name(name), "{name}");
+        }
+        for name in [
+            "console",
+            "combine",
+            "com10",
+            "lpt10",
+            "file.txt",
+            "CON1",
+            "COM0",
+            ".git",
+            "日本語.txt",
+        ] {
+            assert!(!is_windows_normalized_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn test_sanitize_zip_entry_name() {
+        assert_eq!(
+            sanitize_zip_entry_name("dir/file.txt").as_deref(),
+            Some("dir/file.txt")
+        );
+        assert_eq!(
+            sanitize_zip_entry_name("dir\\file.txt").as_deref(),
+            Some("dir/file.txt")
+        );
+        assert_eq!(
+            sanitize_zip_entry_name("./dir//file.txt").as_deref(),
+            Some("dir/file.txt")
+        );
+        assert_eq!(sanitize_zip_entry_name("dir/").as_deref(), Some("dir"));
+        for name in [
+            "/etc/passwd",
+            "\\Windows\\win.ini",
+            "../secret",
+            "dir/../../secret",
+            "..\\..\\evil.txt",
+            ".. /evil.txt",
+            ".. ./evil.txt",
+            "dir./file.txt",
+            "CON",
+            "nul.txt",
+            "C:\\evil.txt",
+            "C:evil.txt",
+            "file:stream",
+            "",
+            ".",
+        ] {
+            assert_eq!(sanitize_zip_entry_name(name), None, "{name}");
+        }
     }
 
     #[test]

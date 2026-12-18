@@ -1,13 +1,15 @@
 #![allow(clippy::too_many_arguments)]
 
 use crate::args::{SortBy, SortOrder};
-use crate::auth::{www_authenticate, AccessControl, AccessPaths, AccessPerm, EntryAccess};
+use crate::auth::{
+    www_authenticate, AccessControl, AccessPaths, AccessPerm, EntryAccess, GuardDecision,
+};
 use crate::error::DufsErrorCode;
 use crate::http_utils::{body_full, drain_or_close_body, IncomingStream, LengthLimitedStream};
 use crate::noscript::{detect_noscript, generate_noscript_html};
 use crate::utils::{
-    contains_ntfs_stream_syntax, decode_uri, encode_uri, get_file_name, glob, join_within,
-    parse_range, to_last_modified, try_get_file_name, uses_windows_short_name,
+    decode_uri, encode_uri, get_file_name, glob, join_within, parse_range, sanitize_zip_entry_name,
+    to_last_modified, try_get_file_name, uses_windows_short_name, NamePolicy,
 };
 use crate::Args;
 
@@ -36,11 +38,11 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::Metadata;
 use std::io::SeekFrom;
 use std::net::SocketAddr;
-use std::path::{Component, Path, PathBuf, MAIN_SEPARATOR};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{self, AtomicBool};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -183,11 +185,6 @@ impl Server {
                 return Ok(res);
             }
         };
-        if uses_windows_short_name(&self.args.serve_path, &relative_path).await {
-            DufsErrorCode::InvalidPath.respond(&mut res);
-            return Ok(res);
-        }
-
         if (method == Method::GET || method == Method::HEAD)
             && self
                 .handle_internal(&relative_path, method == Method::HEAD, headers, &mut res)
@@ -218,7 +215,7 @@ impl Server {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
 
-        let (user, access_paths, via_token, stale) = self
+        let (user, access_paths, via_token) = match self
             .args
             .auth
             .guard(
@@ -231,18 +228,25 @@ impl Server {
                 &self.args.serve_path,
                 self.args.set.digest_auth_timeout,
             )
-            .await;
-
-        let (user, access_paths) = match (user, access_paths) {
-            (None, None) => {
+            .await
+        {
+            GuardDecision::Authorized {
+                user,
+                access_paths,
+                via_token,
+            } => (user, access_paths, via_token),
+            GuardDecision::Unauthorized { stale } => {
                 self.auth_reject(&mut res, stale)?;
                 return Ok(res);
             }
-            (Some(_), None) => {
+            GuardDecision::Forbidden => {
                 DufsErrorCode::Forbidden.respond(&mut res);
                 return Ok(res);
             }
-            (x, Some(y)) => (x, y),
+            GuardDecision::InvalidPath => {
+                DufsErrorCode::InvalidPath.respond(&mut res);
+                return Ok(res);
+            }
         };
 
         if detect_noscript(&user_agent) {
@@ -1789,14 +1793,14 @@ impl Server {
             .await;
 
         match guard {
-            (_, Some(access_paths), _, _)
+            GuardDecision::Authorized { access_paths, .. }
                 if req.method().as_str() == "MOVE"
                     && Self::has_restricted_descendant(&access_paths) =>
             {
                 DufsErrorCode::ReadonlyDescendant.respond(res);
                 return None;
             }
-            (_, Some(_), _, _) => {}
+            GuardDecision::Authorized { .. } => {}
             _ => {
                 DufsErrorCode::Forbidden.respond(res);
                 return None;
@@ -1827,7 +1831,7 @@ impl Server {
         for comp in Path::new(path).components() {
             if let Component::Normal(v) = comp {
                 let v = v.to_string_lossy();
-                if contains_ntfs_stream_syntax(&v) {
+                if !NamePolicy::Native.accepts(&v) {
                     return None;
                 }
                 parts.push(v);
@@ -2424,17 +2428,24 @@ async fn zip_dir<W: AsyncWrite + Unpin>(
         },
     );
     pin_mut!(entries);
+    let mut seen_entries = HashSet::new();
     let mut zip = ZipWriter::new(&mut *writer).with_compression_level(compression);
     while let Some(zip_path) = futures_util::StreamExt::next(&mut entries).await {
         let filename = match zip_path
             .strip_prefix(dir)
             .ok()
             .and_then(|v| v.to_str())
-            .map(|v| v.replace(MAIN_SEPARATOR, "/"))
+            .and_then(sanitize_zip_entry_name)
         {
             Some(v) => v,
             None => continue,
         };
+        // Normalization can make different on-disk names (for example a file
+        // literally named `a\b.txt` and the path `a/b.txt`) collide; keep only
+        // the first entry so extraction cannot be ambiguous.
+        if !seen_entries.insert(filename.clone()) {
+            continue;
+        }
         // Follow symlinks so that a symlinked entry records the permissions
         // and modification time of its target.
         let meta = match tokio::fs::metadata(&zip_path).await {

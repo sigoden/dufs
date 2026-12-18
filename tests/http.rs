@@ -156,6 +156,70 @@ fn get_dir_zip_keeps_directories(
     Ok(())
 }
 
+#[cfg(unix)]
+#[rstest]
+fn get_dir_zip_sanitizes_entry_names(
+    #[with(&["-A", "--allow-archive"])] server: TestServer,
+) -> Result<(), Error> {
+    for name in [
+        "a\\b.txt",
+        "..\\..\\evil.txt",
+        ".. \\evil.txt",
+        "CON",
+        "C:\\evil.txt",
+        "nul.txt",
+    ] {
+        std::fs::write(server.path().join(name), b"payload")?;
+    }
+
+    let resp = reqwest::blocking::get(format!("{}?zip", server.url()))?;
+    assert_eq!(resp.status(), 200);
+    let bytes = resp.bytes()?;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
+    let mut names = Vec::new();
+    for i in 0..archive.len() {
+        names.push(archive.by_index(i)?.name()?.to_string());
+    }
+    assert!(names.iter().any(|v| v == "a/b.txt"), "{names:?}");
+    assert!(names.iter().all(|v| !v.contains('\\')), "{names:?}");
+    assert!(
+        names
+            .iter()
+            .all(|v| !v.split('/').any(|part| part == ".." || part == "CON")),
+        "{names:?}"
+    );
+    assert!(
+        names
+            .iter()
+            .all(|v| !v.contains("evil") && !v.contains("nul")),
+        "{names:?}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[rstest]
+fn get_dir_zip_skips_colliding_entry_names(
+    #[with(&["-A", "--allow-archive"])] server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir_all(server.path().join("a"))?;
+    std::fs::write(server.path().join("a/b.txt"), b"real")?;
+    std::fs::write(server.path().join("a\\b.txt"), b"aliased")?;
+
+    let resp = reqwest::blocking::get(format!("{}?zip", server.url()))?;
+    assert_eq!(resp.status(), 200);
+    let bytes = resp.bytes()?;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
+    let mut matches = 0;
+    for i in 0..archive.len() {
+        if archive.by_index(i)?.name()? == "a/b.txt" {
+            matches += 1;
+        }
+    }
+    assert_eq!(matches, 1, "colliding entries must be emitted once");
+    Ok(())
+}
+
 #[rstest]
 fn get_dir_search(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     let resp = reqwest::blocking::get(format!("{}?q={}", server.url(), "test.html"))?;

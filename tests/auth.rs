@@ -619,6 +619,40 @@ fn auth_alias_case_file(
 }
 
 #[rstest]
+fn auth_alias_case_symlink(
+    #[with(&[
+        "--auth",
+        "user:pass@/dir1:rw,/dir1/link:ro",
+        "-A",
+        "--external-symlinks"
+    ])]
+    server: TestServer,
+) -> Result<(), Error> {
+    if !utils::fs_folds_case(server.path()) {
+        return Ok(());
+    }
+    let target = server.path().join("dir1/target");
+    std::fs::create_dir_all(&target)?;
+    std::fs::write(target.join("keep.txt"), b"ORIGINAL")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, server.path().join("dir1/link"))?;
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&target, server.path().join("dir1/link"))?;
+
+    for alias in ["dir1/LINK", "dir1/Link"] {
+        let url = format!("{}{alias}", server.url());
+        let resp =
+            send_with_digest_auth(fetch!(b"PUT", &url).body(b"abc".to_vec()), "user", "pass")?;
+        assert_eq!(resp.status(), 403, "alias `{alias}` was not guarded");
+        let url = format!("{}{alias}/keep.txt", server.url());
+        let resp = send_with_digest_auth(fetch!(b"DELETE", &url), "user", "pass")?;
+        assert_eq!(resp.status(), 403, "alias `{alias}` was not guarded");
+    }
+    assert_eq!(std::fs::read(target.join("keep.txt"))?, b"ORIGINAL");
+    Ok(())
+}
+
+#[rstest]
 fn auth_alias_case_directory(
     #[with(&["--auth", "user:pass@/:rw,/Protected:ro", "-A"])] server: TestServer,
 ) -> Result<(), Error> {
@@ -650,6 +684,23 @@ fn auth_alias_case_directory(
         assert_eq!(resp.status(), 201);
     }
 
+    Ok(())
+}
+
+#[rstest]
+fn auth_alias_unicode_case(
+    #[with(&["--auth", "user:pass@/dir1:rw,/dir1/café.txt:ro", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let path = server.path().join("dir1/café.txt");
+    std::fs::write(&path, b"ORIGINAL")?;
+    if !server.path().join("dir1/CAFÉ.TXT").exists() {
+        return Ok(());
+    }
+
+    let url = format!("{}dir1/CAFÉ.TXT", server.url());
+    let resp = send_with_digest_auth(fetch!(b"PUT", &url).body(b"abc".to_vec()), "user", "pass")?;
+    assert_eq!(resp.status(), 403);
+    assert_eq!(std::fs::read(&path)?, b"ORIGINAL");
     Ok(())
 }
 
@@ -816,6 +867,24 @@ fn auth_alias_windows_short_name(
     let resp = send_with_digest_auth(fetch!(b"GET", &url), "user", "pass")?;
     assert_eq!(resp.status(), 400);
     assert_eq!(error_code(&resp), Some("invalid-path"));
+
+    // Unauthenticated access to an existing short-name alias must be
+    // indistinguishable from a missing path under authentication.
+    let resp = fetch!(b"GET", &url).send()?;
+    assert_eq!(resp.status(), 401);
+    let missing = format!("{}missing/file.txt", server.url());
+    let resp = fetch!(b"GET", &missing).send()?;
+    assert_eq!(resp.status(), 401);
+
+    // All methods reject the alias consistently once the request is allowed
+    // to proceed through the auth layer, including OPTIONS.
+    for resp in [
+        send_with_digest_auth(fetch!(b"OPTIONS", &url), "user", "pass")?,
+        fetch!(b"OPTIONS", &url).send()?,
+    ] {
+        assert_eq!(resp.status(), 400);
+        assert_eq!(error_code(&resp), Some("invalid-path"));
+    }
     Ok(())
 }
 

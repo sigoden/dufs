@@ -3,7 +3,7 @@ use crate::args::DEFAULT_DIGEST_AUTH_TIMEOUT;
 use crate::{
     args::Args,
     server::Response,
-    utils::{contains_ntfs_stream_syntax, unix_now, uses_windows_short_name},
+    utils::{contains_ntfs_stream_syntax, unix_now, uses_windows_short_name, NamePolicy},
 };
 
 use anyhow::{anyhow, bail, Result};
@@ -48,6 +48,50 @@ lazy_static! {
     /// but the same count must never be accepted twice.
     static ref NONCE_COUNTS: Mutex<HashMap<(String, String), (u32, u64)>> =
         Mutex::new(HashMap::new());
+}
+
+/// Result of authorizing a request path.
+#[derive(Debug)]
+pub enum GuardDecision {
+    Authorized {
+        user: Option<String>,
+        access_paths: AccessPaths,
+        via_token: bool,
+    },
+    /// Credentials are absent, invalid, expired, or anonymous access is denied.
+    Unauthorized { stale: bool },
+    /// The identity is known but its rules do not permit the operation.
+    Forbidden,
+    /// The path itself is invalid or uses a filesystem alias (short name,
+    /// NTFS stream, or a Windows-normalized component).
+    InvalidPath,
+}
+
+/// Why a path was rejected by the access-rule layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardFailure {
+    InvalidPath,
+    Forbidden,
+}
+
+/// Reject path spellings that alias another filesystem object.
+///
+/// The lexical check applies the platform-native name rules (ADS, trailing
+/// spaces/dots, DOS device names, and backslashes on Windows; no restrictions
+/// on Unix). The filesystem check catches Windows 8.3 short-name aliases when
+/// a root directory is available.
+async fn validate_path_aliases(path: &str, root: Option<&Path>) -> Result<(), GuardFailure> {
+    for part in path.split('/').filter(|part| !part.is_empty()) {
+        if part == "." || part == ".." || !NamePolicy::Native.accepts(part) {
+            return Err(GuardFailure::InvalidPath);
+        }
+    }
+    if let Some(root) = root {
+        if uses_windows_short_name(root, path).await {
+            return Err(GuardFailure::InvalidPath);
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -152,15 +196,24 @@ impl AccessControl {
         !self.empty
     }
 
-    /// Returns the guarded `(user, access_paths, via_token, stale)`. `via_token`
-    /// is true only when the identity was established by a share token rather
-    /// than primary credentials or anonymous access. `stale` is true when the
-    /// credentials were valid but the Digest nonce has expired, so the caller
-    /// should answer with a `stale=true` challenge instead of a plain 401.
-    /// `request_target` is the raw request target from the request line (path
-    /// and query), used to bind Digest credentials to the request they were
-    /// computed for. `root` is the served directory, used to resolve filesystem
-    /// aliases of configured names.
+    /// Authorize `path` for `method`.
+    ///
+    /// The decision separates authentication failures (`Unauthorized`),
+    /// permission failures (`Forbidden`), and invalid/aliased paths
+    /// (`InvalidPath`) so callers can map status codes without re-checking
+    /// path aliases themselves. Path validation happens only after the
+    /// credential branch has established an identity (or anonymous/OPTIONS
+    /// access is allowed), so an unauthenticated request cannot tell an
+    /// existing protected alias apart from a missing path.
+    ///
+    /// `via_token` is true only when the identity was established by a share
+    /// token rather than primary credentials or anonymous access. `stale` is
+    /// true when credentials were valid but the Digest nonce expired, so the
+    /// caller should answer with a `stale=true` challenge instead of a plain
+    /// 401. `request_target` is the raw request target from the request line
+    /// (path and query), used to bind Digest credentials to the request they
+    /// were computed for. `root` is the served directory, used to detect
+    /// filesystem aliases.
     #[allow(clippy::too_many_arguments)]
     pub async fn guard(
         &self,
@@ -172,24 +225,26 @@ impl AccessControl {
         guard_options: bool,
         root: &Path,
         digest_auth_timeout: Duration,
-    ) -> (Option<String>, Option<AccessPaths>, bool, bool) {
+    ) -> GuardDecision {
         if self.empty {
-            return (
-                None,
-                Some(AccessPaths::new(AccessPerm::ReadWrite)),
-                false,
-                false,
-            );
+            return match validate_path_aliases(path, Some(root)).await {
+                Ok(()) => GuardDecision::Authorized {
+                    user: None,
+                    access_paths: AccessPaths::new(AccessPerm::ReadWrite),
+                    via_token: false,
+                },
+                Err(GuardFailure::InvalidPath) => GuardDecision::InvalidPath,
+                Err(GuardFailure::Forbidden) => GuardDecision::Forbidden,
+            };
         }
 
         if method == Method::GET || method == Method::HEAD {
             if let Some(token) = token {
                 if let Ok((user, ap)) = self.verify_token(token, path) {
-                    return (
+                    return Self::decision(
                         Some(user),
                         self.guard_with_target(ap, path, method, root).await,
                         true,
-                        false,
                     );
                 }
             }
@@ -208,48 +263,77 @@ impl AccessControl {
                     ) {
                         AuthResult::Valid => {
                             if method == Method::OPTIONS {
-                                return (
-                                    Some(user),
-                                    Some(AccessPaths::new(AccessPerm::ReadOnly)),
-                                    false,
-                                    false,
-                                );
+                                return match validate_path_aliases(path, Some(root)).await {
+                                    Ok(()) => GuardDecision::Authorized {
+                                        user: Some(user),
+                                        access_paths: AccessPaths::new(AccessPerm::ReadOnly),
+                                        via_token: false,
+                                    },
+                                    Err(GuardFailure::InvalidPath) => GuardDecision::InvalidPath,
+                                    Err(GuardFailure::Forbidden) => GuardDecision::Forbidden,
+                                };
                             }
-                            return (
+                            return Self::decision(
                                 Some(user),
                                 self.guard_with_target(ap, path, method, root).await,
                                 false,
-                                false,
                             );
                         }
-                        AuthResult::Stale => return (None, None, false, true),
+                        AuthResult::Stale => return GuardDecision::Unauthorized { stale: true },
                         AuthResult::Invalid => {}
                     }
                 }
             }
 
-            return (None, None, false, false);
+            return GuardDecision::Unauthorized { stale: false };
         }
 
         if !guard_options && method == Method::OPTIONS {
-            return (
-                None,
-                Some(AccessPaths::new(AccessPerm::ReadOnly)),
-                false,
-                false,
-            );
+            return match validate_path_aliases(path, Some(root)).await {
+                Ok(()) => GuardDecision::Authorized {
+                    user: None,
+                    access_paths: AccessPaths::new(AccessPerm::ReadOnly),
+                    via_token: false,
+                },
+                Err(GuardFailure::InvalidPath) => GuardDecision::InvalidPath,
+                Err(GuardFailure::Forbidden) => GuardDecision::Forbidden,
+            };
         }
 
         if let Some(ap) = self.anonymous.as_ref() {
-            return (
+            return Self::decision(
                 None,
                 self.guard_with_target(ap, path, method, root).await,
-                false,
                 false,
             );
         }
 
-        (None, None, false, false)
+        GuardDecision::Unauthorized { stale: false }
+    }
+
+    fn decision(
+        user: Option<String>,
+        result: Result<AccessPaths, GuardFailure>,
+        via_token: bool,
+    ) -> GuardDecision {
+        match result {
+            Ok(access_paths) => GuardDecision::Authorized {
+                user,
+                access_paths,
+                via_token,
+            },
+            Err(GuardFailure::InvalidPath) => GuardDecision::InvalidPath,
+            Err(GuardFailure::Forbidden) => {
+                if user.is_some() {
+                    GuardDecision::Forbidden
+                } else {
+                    // Preserve the existing anonymous denial response: a
+                    // denied anonymous request is challenged with 401 rather
+                    // than reported as an authenticated 403.
+                    GuardDecision::Unauthorized { stale: false }
+                }
+            }
+        }
     }
 
     /// Resolve `path` against `access_paths` for `method`, and require the same
@@ -270,10 +354,10 @@ impl AccessControl {
         path: &str,
         method: &Method,
         root: &Path,
-    ) -> Option<AccessPaths> {
+    ) -> Result<AccessPaths, GuardFailure> {
         let target = access_paths.guard(path, method, Some(root)).await?;
         if self.empty || matches!(method.as_str(), "CHECKAUTH" | "LOGOUT") {
-            return Some(target);
+            return Ok(target);
         }
         match resolve_target_rel(path, root).await {
             ResolvedTarget::Inside(resolved) => {
@@ -289,14 +373,14 @@ impl AccessControl {
                         && !is_symlink_entry(path, root).await
                         && target_node.has_stricter_descendant(AccessPerm::ReadWrite)
                     {
-                        return None;
+                        return Err(GuardFailure::Forbidden);
                     }
                 }
             }
             ResolvedTarget::Outside => {}
-            ResolvedTarget::Unresolved => return None,
+            ResolvedTarget::Unresolved => return Err(GuardFailure::Forbidden),
         }
-        Some(target)
+        Ok(target)
     }
 
     /// Whether the canonical target of `path` contains a rule stricter than
@@ -309,6 +393,10 @@ impl AccessControl {
         path: &str,
         root: &Path,
     ) -> bool {
+        // Fail closed for aliased/invalid paths even when no rules exist.
+        if validate_path_aliases(path, Some(root)).await.is_err() {
+            return true;
+        }
         if self.empty {
             return false;
         }
@@ -334,9 +422,9 @@ impl AccessControl {
             .guard(&resolved, &Method::GET, Some(root))
             .await
         {
-            Some(target) => target.has_stricter_descendant(AccessPerm::ReadWrite),
+            Ok(target) => target.has_stricter_descendant(AccessPerm::ReadWrite),
             // The target itself has no effective permission; fail closed.
-            None => true,
+            Err(_) => true,
         }
     }
 
@@ -350,7 +438,7 @@ impl AccessControl {
         root: &Path,
     ) -> bool {
         if self.empty {
-            return true;
+            return validate_path_aliases(path, Some(root)).await.is_ok();
         }
         let access_paths = match user {
             Some(user) => match self.users.get(user) {
@@ -364,7 +452,7 @@ impl AccessControl {
         };
         self.guard_with_target(access_paths, path, method, root)
             .await
-            .is_some()
+            .is_ok()
     }
 
     /// Whether `user` may perform `method` on the regular file at `path`,
@@ -382,7 +470,7 @@ impl AccessControl {
         root: &Path,
     ) -> bool {
         if self.empty {
-            return true;
+            return validate_path_aliases(path, Some(root)).await.is_ok();
         }
         let access_paths = match user {
             Some(user) => match self.users.get(user) {
@@ -396,7 +484,7 @@ impl AccessControl {
         };
         self.guard_with_target(access_paths, path, method, root)
             .await
-            .is_some_and(|access_paths| !access_paths.perm().indexonly())
+            .is_ok_and(|access_paths| !access_paths.perm().indexonly())
     }
 
     /// Whether `user` may read `path` according to the complete rule tree.
@@ -512,19 +600,17 @@ impl AccessPaths {
     /// only its permission) so recursive operations can call
     /// [`Self::has_stricter_descendant`] to find rules the request path alone
     /// does not reveal.
-    pub async fn guard(&self, path: &str, method: &Method, root: Option<&Path>) -> Option<Self> {
-        // NTFS alternate data stream paths are aliases of the base entry and
-        // must not bypass its rule. Reject them even when the caller supplies
-        // a path that did not come through the HTTP path resolver, such as a
-        // resolved symlink target.
-        if contains_ntfs_stream_syntax(path) {
-            return None;
-        }
-        if let Some(root) = root {
-            if uses_windows_short_name(root, path).await {
-                return None;
-            }
-        }
+    pub async fn guard(
+        &self,
+        path: &str,
+        method: &Method,
+        root: Option<&Path>,
+    ) -> Result<Self, GuardFailure> {
+        // Path aliases (NTFS streams, Windows-normalized components, 8.3
+        // short names) must never resolve to a rule. Reject them here even
+        // when a caller supplies a path that did not come through the HTTP
+        // path resolver, such as a resolved symlink target.
+        validate_path_aliases(path, root).await?;
         let target = match self.resolve(path, root).await {
             Ok((node, perm)) => {
                 let mut target = node.clone();
@@ -537,15 +623,15 @@ impl AccessPaths {
             }
             Err(perm) => {
                 if perm.indexonly() {
-                    return None;
+                    return Err(GuardFailure::Forbidden);
                 }
                 AccessPaths::new(perm)
             }
         };
         if !is_readonly_method(method) && !target.perm().readwrite() {
-            return None;
+            return Err(GuardFailure::Forbidden);
         }
-        Some(target)
+        Ok(target)
     }
 
     fn add(&mut self, path: &str, perm: AccessPerm) {
@@ -758,12 +844,11 @@ impl AccessPaths {
             return None;
         }
         let name_ident = path_identity(root, prefix, name).await?;
-        // The identity exposes the on-disk spelling of `name`, so children that
-        // could not spell it can be skipped without a lookup of their own, which
-        // bounds the number of lookups however many children a rule has.
-        let real_name = name_ident.file_name().and_then(|v| v.to_str());
         for (key, child) in &self.children {
-            if real_name.is_some_and(|real| !could_alias(real, key)) {
+            // Compare against the request spelling, not the canonical target's
+            // basename: a configured symlink (`link:ro`) keeps its own name
+            // even though canonicalization resolves it to another file name.
+            if !could_alias(name, key) {
                 continue;
             }
             if path_identity(root, prefix, key)
@@ -1791,6 +1876,34 @@ mod tests {
         assert_eq!(paths.find("PROTECTED/file.txt", root).await, protected);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_find_alias_matches_configured_symlink_name() {
+        use assert_fs::prelude::*;
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("dir1/target").create_dir_all().unwrap();
+        std::os::unix::fs::symlink(dir.path().join("dir1/target"), dir.path().join("dir1/link"))
+            .unwrap();
+        // Simulate a case-insensitive alias of the configured symlink entry on
+        // a case-sensitive filesystem: both names resolve to the same target.
+        std::os::unix::fs::symlink(dir.path().join("dir1/target"), dir.path().join("dir1/LINK"))
+            .unwrap();
+
+        let mut paths = AccessPaths::default();
+        paths.add("/", AccessPerm::ReadWrite);
+        paths.add("/dir1/link", AccessPerm::ReadOnly);
+
+        let root = Some(dir.path());
+        assert_eq!(
+            paths.find("dir1/LINK", root).await,
+            Some(AccessPaths::new(AccessPerm::ReadOnly))
+        );
+        assert_eq!(
+            paths.find("dir1/link", root).await,
+            Some(AccessPaths::new(AccessPerm::ReadOnly))
+        );
+    }
+
     #[tokio::test]
     async fn test_guard_rejects_ntfs_stream_paths_on_windows() {
         let mut paths = AccessPaths::default();
@@ -1805,12 +1918,72 @@ mod tests {
         ] {
             let guarded = paths.guard(path, &Method::PUT, None).await;
             if cfg!(windows) {
-                assert!(guarded.is_none(), "stream path `{path}` was allowed");
+                assert_eq!(
+                    guarded,
+                    Err(GuardFailure::InvalidPath),
+                    "stream path `{path}` was allowed"
+                );
+            } else {
+                assert!(guarded.is_ok(), "colon is a valid Unix file name character");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_auth_methods_reject_windows_aliases() {
+        use assert_fs::prelude::*;
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("dir1/file.txt").write_str("x").unwrap();
+        let root = dir.path();
+
+        let mut paths = AccessPaths::default();
+        paths.add("/", AccessPerm::ReadWrite);
+        let empty = AccessControl::default();
+        let rules = AccessControl::new(&["user:pass@/:rw"]).unwrap();
+
+        for path in [
+            "secret.",
+            "secret ",
+            "dir1/.. /secret.txt",
+            "CON",
+            "nul.txt",
+            "COM1",
+            "LPT9.log",
+            "dir1/file:stream",
+            "dir1/file.txt::$DATA",
+        ] {
+            let lexical = paths.guard(path, &Method::GET, None).await;
+            if cfg!(windows) {
+                assert_eq!(
+                    lexical,
+                    Err(GuardFailure::InvalidPath),
+                    "path `{path}` was allowed"
+                );
+                assert!(!empty.can_access(None, path, &Method::GET, root).await);
+                assert!(!empty.can_access_file(None, path, &Method::GET, root).await);
+                assert!(!empty.can_read(None, path, root).await);
+                assert!(
+                    !rules
+                        .can_access(Some("user"), path, &Method::GET, root)
+                        .await
+                );
+                assert!(
+                    !rules
+                        .can_access_file(Some("user"), path, &Method::GET, root)
+                        .await
+                );
+                assert!(!rules.can_read(Some("user"), path, root).await);
+                assert!(
+                    rules
+                        .target_has_restricted_descendant(Some("user"), path, root)
+                        .await
+                );
             } else {
                 assert!(
-                    guarded.is_some(),
-                    "colon is a valid Unix file name character"
+                    lexical.is_ok(),
+                    "Unix path `{path}` should stay valid: {lexical:?}"
                 );
+                assert!(empty.can_access(None, path, &Method::GET, root).await);
             }
         }
     }
