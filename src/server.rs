@@ -654,7 +654,28 @@ impl Server {
     ) -> Result<()> {
         ensure_path_parent(path).await?;
         let (mut file, status) = match upload_offset {
-            None => (fs::File::create(path).await?, StatusCode::CREATED),
+            None => {
+                let file = if self.args.allow_delete {
+                    fs::File::create(path).await
+                } else {
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(path)
+                        .await
+                };
+                match file {
+                    Ok(file) => (file, StatusCode::CREATED),
+                    Err(err)
+                        if !self.args.allow_delete
+                            && err.kind() == io::ErrorKind::AlreadyExists =>
+                    {
+                        DufsErrorCode::DeleteDisabled.respond(res);
+                        return Ok(());
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
             Some(offset) if offset == size => (
                 fs::OpenOptions::new().append(true).open(path).await?,
                 StatusCode::NO_CONTENT,
@@ -1488,7 +1509,22 @@ impl Server {
 
         ensure_path_parent(&dest).await?;
 
-        fs::copy(path, &dest).await?;
+        if self.args.allow_delete && overwrite {
+            fs::copy(path, &dest).await?;
+        } else {
+            match copy_new_file(path, &dest).await {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    if overwrite {
+                        DufsErrorCode::DeleteDisabled.respond(res);
+                    } else {
+                        DufsErrorCode::DestinationExists.respond(res);
+                    }
+                    return Ok(());
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
 
         status_no_content(res);
         Ok(())
@@ -2332,6 +2368,27 @@ fn res_multistatus(res: &mut Response, content: &str) {
 {content}
 </D:multistatus>"#,
     ));
+}
+
+async fn copy_new_file(src: &Path, dest: &Path) -> std::io::Result<()> {
+    let mut src_file = fs::File::open(src).await?;
+    let permissions = src_file.metadata().await?.permissions();
+    let mut dest_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .await?;
+    if let Err(err) = io::copy(&mut src_file, &mut dest_file).await {
+        drop(dest_file);
+        let _ = fs::remove_file(dest).await;
+        return Err(err);
+    }
+    drop(dest_file);
+    if let Err(err) = fs::set_permissions(dest, permissions).await {
+        let _ = fs::remove_file(dest).await;
+        return Err(err);
+    }
+    Ok(())
 }
 
 async fn zip_dir<W: AsyncWrite + Unpin>(
