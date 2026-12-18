@@ -424,6 +424,32 @@ fn auth_webdav_copy(
 }
 
 #[rstest]
+fn auth_webdav_digest_move_and_copy_allowed(
+    #[with(&["--auth", "user:pass@/:rw", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let origin_url = format!("{}dir1/test.html", server.url());
+    let dest_url = format!("{}dir1/moved.html", server.url());
+    let resp = send_with_digest_auth(
+        fetch!(b"MOVE", &origin_url).header("Destination", &dest_url),
+        "user",
+        "pass",
+    )?;
+    assert_eq!(resp.status(), 204);
+    assert!(server.path().join("dir1/moved.html").exists());
+
+    let origin_url = format!("{}test.html", server.url());
+    let dest_url = format!("{}test-copy.html", server.url());
+    let resp = send_with_digest_auth(
+        fetch!(b"COPY", &origin_url).header("Destination", &dest_url),
+        "user",
+        "pass",
+    )?;
+    assert_eq!(resp.status(), 204);
+    assert!(server.path().join("test-copy.html").exists());
+    Ok(())
+}
+
+#[rstest]
 fn auth_path_prefix(
     #[with(&["--auth", "user:pass@/:rw", "--path-prefix", "xyz", "-A"])] server: TestServer,
 ) -> Result<(), Error> {

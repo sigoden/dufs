@@ -366,6 +366,31 @@ impl AccessControl {
         }
     }
 
+    /// Authorize an additional path for a principal that has already been
+    /// authenticated for the current request.
+    ///
+    /// This is used for secondary request targets such as WebDAV `Destination`
+    /// headers. It must not validate the credentials again: digest replay
+    /// protection records the request's nonce count once, so a second check
+    /// with the same `Authorization` header would reject the request.
+    pub async fn guard_for(
+        &self,
+        user: Option<&str>,
+        path: &str,
+        method: &Method,
+        root: &Path,
+    ) -> Option<GuardedAccess> {
+        if self.empty {
+            return Some(GuardedAccess::new(AccessPerm::ReadWrite));
+        }
+        let access_paths = match user {
+            Some(user) => self.users.get(user).map(|(_, access_paths)| access_paths)?,
+            None => self.anonymous.as_ref()?,
+        };
+        self.guard_with_target(access_paths, path, method, root)
+            .await
+    }
+
     /// Whether `user` may perform `method` on `path`, including the canonical
     /// target of a symbolic link when that target is inside the served root.
     pub async fn can_access(
