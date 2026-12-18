@@ -24,6 +24,8 @@
  * @property {string} user
  * @property {boolean} dir_exists
  * @property {string} editable
+ * @property {boolean} [search_truncated]
+ * @property {"max_results" | "max_entries" | "timeout"} [search_truncated_reason]
  */
 
 var DUFS_MAX_UPLOADINGS = 1;
@@ -96,6 +98,10 @@ let $emptyFolder;
 /**
  * @type Element
  */
+let $searchNotice;
+/**
+ * @type Element
+ */
 let $editor;
 /**
  * @type Element
@@ -149,6 +155,7 @@ async function ready() {
   $pathsTableBody = document.querySelector(".paths-table tbody");
   $uploadersTable = document.querySelector(".uploaders-table");
   $emptyFolder = document.querySelector(".empty-folder");
+  $searchNotice = document.querySelector(".search-notice");
   $editor = document.querySelector(".editor");
   $loginBtn = document.querySelector(".login-btn");
   $logoutBtn = document.querySelector(".logout-btn");
@@ -464,12 +471,42 @@ async function setupIndexPage() {
     setupSearch();
   }
 
+  renderSearchNotice();
   renderPathsTableHead();
   renderPathsTableBody();
 
   if (DATA.user) {
     setupDownloadWithToken();
   }
+}
+
+/**
+ * Show an explicit warning when a configured server search limit truncated
+ * the result set.
+ */
+function renderSearchNotice() {
+  if (!$searchNotice) return;
+  if (!DATA.search_truncated) {
+    $searchNotice.classList.add("hidden");
+    return;
+  }
+  let message;
+  switch (DATA.search_truncated_reason) {
+    case "max_results":
+      message = "Search results may be incomplete because the result limit was reached.";
+      break;
+    case "max_entries":
+      message = "Search results may be incomplete because the directory traversal limit was reached.";
+      break;
+    case "timeout":
+      message = "Search results may be incomplete because the search timed out.";
+      break;
+    default:
+      message = "Search results may be incomplete because a server search limit was reached.";
+      break;
+  }
+  $searchNotice.textContent = `${message} Narrow the query or adjust the server search limits.`;
+  $searchNotice.classList.remove("hidden");
 }
 
 /**
