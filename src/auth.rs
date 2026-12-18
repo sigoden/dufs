@@ -5,7 +5,7 @@ use crate::{
     server::Response,
     utils::{
         contains_ntfs_stream_syntax, is_valid_new_component, name_collision_key, names_conflict,
-        unix_now, uses_windows_short_name,
+        unix_now,
     },
 };
 
@@ -29,10 +29,11 @@ use std::{
 use uuid::Uuid;
 
 const REALM: &str = "DUFS";
-/// Upper bound on the number of tracked `(nonce, user)` replay counters. Only
-/// authenticated clients can add entries, and expired entries are pruned, but
-/// the cap keeps a long-running server's memory use predictable.
-const MAX_NONCE_COUNTS: usize = 10_000;
+/// Upper bound on replay counters kept for a single user. Reaching it evicts
+/// entries belonging to that same user only, so one authenticated client can
+/// never clear another user's replay state. Expired entries are pruned on
+/// access, and the number of configured accounts bounds the total table size.
+const MAX_NONCE_COUNTS_PER_USER: usize = 1024;
 /// Upper bound on the depth of an auth rule path. The permission tree is built
 /// and traversed recursively, so an absurdly deep rule would otherwise risk a
 /// stack overflow (which aborts the process under `panic = "abort"`).
@@ -181,11 +182,11 @@ impl AccessControl {
         guard_options: bool,
         root: &Path,
         digest_auth_timeout: Duration,
-    ) -> (Option<String>, Option<AccessPaths>, bool, bool) {
+    ) -> (Option<String>, Option<GuardedAccess>, bool, bool) {
         if self.empty {
             return (
                 None,
-                Some(AccessPaths::new(AccessPerm::ReadWrite)),
+                Some(GuardedAccess::new(AccessPerm::ReadWrite)),
                 false,
                 false,
             );
@@ -219,7 +220,7 @@ impl AccessControl {
                             if method == Method::OPTIONS {
                                 return (
                                     Some(user),
-                                    Some(AccessPaths::new(AccessPerm::ReadOnly)),
+                                    Some(GuardedAccess::new(AccessPerm::ReadOnly)),
                                     false,
                                     false,
                                 );
@@ -243,7 +244,7 @@ impl AccessControl {
         if !guard_options && method == Method::OPTIONS {
             return (
                 None,
-                Some(AccessPaths::new(AccessPerm::ReadOnly)),
+                Some(GuardedAccess::new(AccessPerm::ReadOnly)),
                 false,
                 false,
             );
@@ -279,33 +280,49 @@ impl AccessControl {
         path: &str,
         method: &Method,
         root: &Path,
-    ) -> Option<AccessPaths> {
-        let target = access_paths.guard(path, method, Some(root)).await?;
+    ) -> Option<GuardedAccess> {
+        let mut target = access_paths.guard(path, method, Some(root)).await?;
         if self.empty || matches!(method.as_str(), "CHECKAUTH" | "LOGOUT") {
-            return Some(target);
+            return Some(GuardedAccess::from_paths(target));
         }
         match resolve_target_rel(path, root).await {
             ResolvedTarget::Inside(resolved) => {
                 if resolved != path.trim_matches('/') {
                     let target_node = access_paths.guard(&resolved, method, Some(root)).await?;
+                    // An index-only target is only a traversal node. If the
+                    // resolved object is a regular file, deny it just as a
+                    // direct request to that file would be denied.
+                    if target_node.perm().indexonly()
+                        && tokio::fs::metadata(root.join(&resolved))
+                            .await
+                            .is_ok_and(|meta| !meta.is_dir())
+                    {
+                        return None;
+                    }
                     // `DELETE` and `MOVE` act on a whole directory. A symlink
                     // parent can make the request path look unrestricted while
                     // the real target contains a stricter rule, so recursive
                     // methods must also inspect the resolved target's subtree.
-                    // A symlink as the final component is only the link entry
-                    // itself, not its target subtree.
+                    // Removing a final symlink only unlinks the link entry
+                    // itself, but moving it can make the link available under a
+                    // new name, so `MOVE` also checks its target subtree.
+                    let skip_target_subtree =
+                        method == Method::DELETE && is_symlink_entry(path, root).await;
                     if is_recursive_write(method)
-                        && !is_symlink_entry(path, root).await
+                        && !skip_target_subtree
                         && target_node.has_stricter_descendant(AccessPerm::ReadWrite)
                     {
                         return None;
+                    }
+                    if !skip_target_subtree {
+                        target = intersect_access_trees(&target, &target_node);
                     }
                 }
             }
             ResolvedTarget::Outside => {}
             ResolvedTarget::Unresolved => return None,
         }
-        Some(target)
+        Some(GuardedAccess::from_paths(target))
     }
 
     /// Whether the canonical target of `path` contains a rule stricter than
@@ -474,6 +491,56 @@ impl AccessControl {
     }
 }
 
+/// Effective permission tree for one guarded request.
+///
+/// When the request path resolves to a different canonical target, the tree
+/// is the intersection of the rules for the requested path and for the target.
+/// The stricter rule applies at the path itself and throughout its configured
+/// descendants, so rules attached to the requested path cannot re-widen access
+/// to a restricted target. Without an alias the request's own tree is kept and
+/// ordinary child overrides keep working.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardedAccess {
+    paths: AccessPaths,
+}
+
+impl GuardedAccess {
+    pub fn new(perm: AccessPerm) -> Self {
+        Self {
+            paths: AccessPaths::new(perm),
+        }
+    }
+
+    fn from_paths(paths: AccessPaths) -> Self {
+        Self { paths }
+    }
+
+    pub fn perm(&self) -> AccessPerm {
+        self.paths.perm()
+    }
+
+    pub async fn entry_access(
+        &self,
+        path: &str,
+        prefix: &[&str],
+        root: Option<&Path>,
+    ) -> EntryAccess {
+        self.paths.entry_access(path, prefix, root).await
+    }
+
+    pub fn has_stricter_descendant(&self, required: AccessPerm) -> bool {
+        self.paths.has_stricter_descendant(required)
+    }
+
+    pub fn child_names(&self) -> Vec<&String> {
+        self.paths.child_names()
+    }
+
+    pub fn entry_paths(&self, base: &Path) -> Vec<PathBuf> {
+        self.paths.entry_paths(base)
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct AccessPaths {
     perm: AccessPerm,
@@ -541,11 +608,6 @@ impl AccessPaths {
         // resolved symlink target.
         if contains_ntfs_stream_syntax(path) {
             return None;
-        }
-        if let Some(root) = root {
-            if uses_windows_short_name(root, path).await {
-                return None;
-            }
         }
         let target = match self.resolve(path, root).await {
             Ok((node, perm)) => {
@@ -752,8 +814,9 @@ impl AccessPaths {
             let child = match paths.children.get(name) {
                 Some(child) => child,
                 None => match paths.find_alias(name, &base, root).await {
-                    Some(child) => child,
-                    None => return Err(perm),
+                    AliasMatch::Matched(child) => child,
+                    AliasMatch::None => return Err(perm),
+                    AliasMatch::Ambiguous => return Err(AccessPerm::IndexOnly),
                 },
             };
             paths = child;
@@ -788,56 +851,48 @@ impl AccessPaths {
         })
     }
 
-    /// Find a configured child whose name the backing filesystem resolves to
-    /// the same object as `name` under `prefix` (a path relative to `root`).
+    /// Find a configured child that the backing filesystem resolves to the
+    /// same existing directory entry as `name` under `prefix` (a path relative
+    /// to `root`).
+    ///
+    /// Only existing entries can be matched, by directory-entry identity. A
+    /// name that does not exist yet has no identity to compare, so it is left
+    /// to exact path matching. Filesystem name folding on not-yet-created
+    /// names is a documented deployment limitation rather than something dufs
+    /// tries to predict.
     async fn find_alias<'a>(
         &'a self,
         name: &str,
         prefix: &[&str],
         root: Option<&Path>,
-    ) -> Option<&'a AccessPaths> {
-        let root = root?;
-        if contains_ntfs_stream_syntax(name) {
-            return None;
-        }
-        // Cheap pre-filter: without a plausible alias there is no need to touch
-        // the filesystem at all, so precise requests stay on the fast path.
-        if !self.children.keys().any(|key| could_alias(name, key)) {
-            return None;
-        }
-        let name_ident = match path_identity(root, prefix, name).await {
-            Some(ident) => ident,
-            None => {
-                // Neither the requested name nor (possibly) the configured name
-                // exists yet. On a folding filesystem a newly created entry can
-                // still become an alias of a configured rule, so fail closed by
-                // matching the rule conservatively.
-                if fs_folds_case(root) {
-                    return self
-                        .children
-                        .iter()
-                        .find(|(key, _)| names_conflict(name, key))
-                        .map(|(_, child)| child);
-                }
-                return None;
-            }
+    ) -> AliasMatch<'a> {
+        let Some(root) = root else {
+            return AliasMatch::None;
         };
-        // The identity exposes the on-disk spelling of `name`, so children that
-        // could not spell it can be skipped without a lookup of their own, which
-        // bounds the number of lookups however many children a rule has.
-        let real_name = name_ident.file_name().and_then(|v| v.to_str());
+        if contains_ntfs_stream_syntax(name) {
+            return AliasMatch::None;
+        }
+        let Some(name_ident) = path_identity(root, prefix, name).await else {
+            return AliasMatch::None;
+        };
+        let mut matched = None;
         for (key, child) in &self.children {
-            if real_name.is_some_and(|real| !could_alias(real, key)) {
-                continue;
-            }
             if path_identity(root, prefix, key)
                 .await
                 .is_some_and(|v| v == name_ident)
             {
-                return Some(child);
+                if matched.is_some() {
+                    // Ambiguous aliases between configured rules must not
+                    // silently pick whichever rule happens to come first.
+                    return AliasMatch::Ambiguous;
+                }
+                matched = Some(child);
             }
         }
-        None
+        match matched {
+            Some(child) => AliasMatch::Matched(child),
+            None => AliasMatch::None,
+        }
     }
 
     pub fn child_names(&self) -> Vec<&String> {
@@ -862,6 +917,91 @@ impl AccessPaths {
                 output.push(base)
             }
         }
+    }
+}
+
+/// Intersect the permissions of two rule subtrees at the same filesystem
+/// location. A path may only be accessed when both the request path and its
+/// canonical target allow it, so each permission is the stricter of the two.
+fn intersect_access_trees(a: &AccessPaths, b: &AccessPaths) -> AccessPaths {
+    intersect_access_nodes(
+        Some(a),
+        AccessPerm::IndexOnly,
+        Some(b),
+        AccessPerm::IndexOnly,
+    )
+}
+
+fn intersect_access_nodes(
+    a: Option<&AccessPaths>,
+    a_inherited: AccessPerm,
+    b: Option<&AccessPaths>,
+    b_inherited: AccessPerm,
+) -> AccessPaths {
+    let a_nodes: Vec<&AccessPaths> = a.into_iter().collect();
+    let b_nodes: Vec<&AccessPaths> = b.into_iter().collect();
+    intersect_access_node_groups(&a_nodes, a_inherited, &b_nodes, b_inherited)
+}
+
+/// Intersect nodes at the same filesystem location by exact child key.
+///
+/// Child keys that merely alias on a folding filesystem are not grouped here;
+/// configuration collisions are a documented deployment limitation.
+fn intersect_access_node_groups(
+    a_nodes: &[&AccessPaths],
+    a_inherited: AccessPerm,
+    b_nodes: &[&AccessPaths],
+    b_inherited: AccessPerm,
+) -> AccessPaths {
+    let effective_perm = |nodes: &[&AccessPaths], inherited: AccessPerm| {
+        nodes
+            .iter()
+            .map(|node| {
+                if node.perm.indexonly() {
+                    inherited
+                } else {
+                    node.perm
+                }
+            })
+            .min()
+            .unwrap_or(inherited)
+    };
+    let a_perm = effective_perm(a_nodes, a_inherited);
+    let b_perm = effective_perm(b_nodes, b_inherited);
+
+    let mut names: Vec<&str> = vec![];
+    for node in a_nodes.iter().chain(b_nodes.iter()) {
+        for name in node.children.keys() {
+            if !names.contains(&name.as_str()) {
+                names.push(name);
+            }
+        }
+    }
+
+    let mut children = IndexMap::with_capacity(names.len());
+    for name in names {
+        let mut child_a_nodes: Vec<&AccessPaths> = vec![];
+        let mut child_b_nodes: Vec<&AccessPaths> = vec![];
+        for node in a_nodes {
+            if let Some(child) = node.children.get(name) {
+                if !child_a_nodes.iter().any(|v| std::ptr::eq(*v, child)) {
+                    child_a_nodes.push(child);
+                }
+            }
+        }
+        for node in b_nodes {
+            if let Some(child) = node.children.get(name) {
+                if !child_b_nodes.iter().any(|v| std::ptr::eq(*v, child)) {
+                    child_b_nodes.push(child);
+                }
+            }
+        }
+        let merged = intersect_access_node_groups(&child_a_nodes, a_perm, &child_b_nodes, b_perm);
+        children.insert(name.to_string(), merged);
+    }
+    AccessPaths {
+        perm: a_perm.min(b_perm),
+        children,
     }
 }
 
@@ -989,6 +1129,11 @@ pub fn check_auth_with_timeout(
 
         AuthResult::Invalid
     } else if let Some(value) = strip_prefix(authorization.as_bytes(), b"Digest ") {
+        // A stored password hash is not a password. In particular it must not
+        // be usable as the HA1 secret for Digest authentication.
+        if auth_pass.starts_with("$6$") {
+            return AuthResult::Invalid;
+        }
         check_digest_auth(
             value,
             method,
@@ -1050,7 +1195,7 @@ fn check_digest_auth(
     let ha = format!("{:x}", ha.finalize());
 
     let qop = *digest_map.get(b"qop".as_ref())?;
-    if qop != b"auth" && qop != b"auth-int" {
+    if qop != b"auth" {
         return Some(AuthResult::Invalid);
     }
     // `nc` and `cnonce` are mandatory for qop=auth (RFC 7616 §3.4.1) and are
@@ -1115,28 +1260,36 @@ fn record_nonce_count(nonce: &str, user: &str, nc: &[u8], digest_auth_timeout: D
     let now = unix_now().as_secs();
     let expires = now.saturating_add(digest_auth_timeout.as_secs().max(1));
     let mut nonce_counts = NONCE_COUNTS.lock().unwrap();
-    if nonce_counts.len() >= MAX_NONCE_COUNTS {
-        nonce_counts.retain(|_, (_, expires)| *expires > now);
-        // `retain` cannot make room if every tracked nonce is still fresh;
-        // dropping all state is preferable to unbounded memory growth.
-        if nonce_counts.len() >= MAX_NONCE_COUNTS {
-            nonce_counts.clear();
-        }
-    }
+    nonce_counts.retain(|_, (_, expires)| *expires > now);
     let key = (nonce.to_string(), user.to_string());
-    match nonce_counts.get_mut(&key) {
-        Some((count, _)) => {
-            if nc <= *count {
-                return false;
-            }
-            *count = nc;
-            true
+    if let Some((count, _)) = nonce_counts.get_mut(&key) {
+        if nc <= *count {
+            return false;
         }
-        None => {
-            nonce_counts.insert(key, (nc, expires));
-            true
+        *count = nc;
+        return true;
+    }
+    let user_entries = nonce_counts
+        .keys()
+        .filter(|(_, entry_user)| entry_user == user)
+        .count();
+    if user_entries >= MAX_NONCE_COUNTS_PER_USER {
+        // Evict only state owned by this user. Never clear or evict other
+        // users' counters: one authenticated client must not be able to reset
+        // replay protection for another account.
+        let evict = nonce_counts
+            .keys()
+            .find(|(_, entry_user)| entry_user == user)
+            .cloned();
+        match evict {
+            Some(evict) => {
+                nonce_counts.remove(&evict);
+            }
+            None => return false,
         }
     }
+    nonce_counts.insert(key, (nc, expires));
+    true
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1339,70 +1492,78 @@ fn path_to_rel(path: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
-/// Resolve the on-disk identity of `root/<prefix...>/<name>`.
-async fn path_identity(root: &Path, prefix: &[&str], name: &str) -> Option<PathBuf> {
+/// Identity of a directory entry itself. Unlike `canonicalize`, this does not
+/// follow a symbolic link in the final component, so a rule configured for a
+/// link cannot be matched to the link's target (or vice versa).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EntryIdentity {
+    #[cfg(unix)]
+    Unix { dev: u64, ino: u64 },
+    #[cfg(windows)]
+    Windows { volume: u32, index: u64 },
+    #[cfg(not(any(unix, windows)))]
+    Unsupported,
+}
+
+#[cfg(unix)]
+fn entry_identity(path: &Path) -> Option<EntryIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some(EntryIdentity::Unix {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
+}
+
+#[cfg(windows)]
+fn entry_identity(path: &Path) -> Option<EntryIdentity> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    // Open the entry itself rather than a symlink target. `access_mode(0)` is
+    // enough to query metadata, while the flags let directories and reparse
+    // points be opened without following them.
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        return None;
+    }
+    Some(EntryIdentity::Windows {
+        volume: info.dwVolumeSerialNumber,
+        index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn entry_identity(_path: &Path) -> Option<EntryIdentity> {
+    None
+}
+
+/// Resolve the on-disk entry identity of `root/<prefix...>/<name>`.
+async fn path_identity(root: &Path, prefix: &[&str], name: &str) -> Option<EntryIdentity> {
     let mut path = root.to_path_buf();
     for part in prefix {
         path.push(part);
     }
     path.push(name);
-    tokio::fs::canonicalize(path).await.ok()
+    tokio::task::spawn_blocking(move || entry_identity(&path))
+        .await
+        .ok()
+        .flatten()
 }
 
-/// Whether the filesystem containing `root` folds ASCII case. This is only
-/// used to protect not-yet-existing names; existing aliases are resolved by
-/// object identity. Windows is always treated as folding.
-fn fs_folds_case(root: &Path) -> bool {
-    if cfg!(windows) {
-        return true;
-    }
-    lazy_static! {
-        static ref FOLD_CACHE: Mutex<HashMap<PathBuf, bool>> = Mutex::new(HashMap::new());
-    }
-    if let Ok(cache) = FOLD_CACHE.lock() {
-        if let Some(value) = cache.get(root) {
-            return *value;
-        }
-    }
-    let folded = probe_case_fold(root);
-    if let Ok(mut cache) = FOLD_CACHE.lock() {
-        cache.insert(root.to_path_buf(), folded);
-    }
-    folded
-}
-
-fn probe_case_fold(root: &Path) -> bool {
-    let Some(name) = root.file_name().and_then(|v| v.to_str()) else {
-        return false;
-    };
-    let Some(parent) = root.parent() else {
-        return false;
-    };
-    let mut toggled = String::with_capacity(name.len());
-    let mut changed = false;
-    for c in name.chars() {
-        if !changed && c.is_ascii_alphabetic() {
-            toggled.push(if c.is_ascii_lowercase() {
-                c.to_ascii_uppercase()
-            } else {
-                c.to_ascii_lowercase()
-            });
-            changed = true;
-        } else {
-            toggled.push(c);
-        }
-    }
-    if !changed {
-        return false;
-    }
-    let candidate = parent.join(toggled);
-    match (
-        std::fs::canonicalize(root),
-        std::fs::canonicalize(candidate),
-    ) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
+enum AliasMatch<'a> {
+    None,
+    Matched(&'a AccessPaths),
+    Ambiguous,
 }
 
 fn is_valid_access_path(path: &str) -> bool {
@@ -1421,22 +1582,6 @@ fn is_valid_access_path(path: &str) -> bool {
         }
     }
     true
-}
-
-/// Whether `name` could be a filesystem alias of the configured child `key`.
-fn could_alias(name: &str, key: &str) -> bool {
-    if !is_plain_name(name) || !is_plain_name(key) {
-        return true;
-    }
-    name.eq_ignore_ascii_case(key)
-}
-
-fn is_plain_name(name: &str) -> bool {
-    name.is_ascii()
-        && !name.contains(':')
-        && !name.contains('~')
-        && !name.ends_with('.')
-        && !name.ends_with(' ')
 }
 
 fn is_readonly_method(method: &Method) -> bool {
@@ -1579,6 +1724,9 @@ mod tests {
         for rule in [
             "user:pass@/:rw,/Foo:ro,/foo:rw",
             "user:pass@/:rw,/café:ro,/cafe\u{301}:rw",
+            "user:pass@/:rw,/Σ:ro,/ς:rw",
+            "user:pass@/:rw,/s:ro,/ſ:rw",
+            "user:pass@/:rw,/µ:ro,/μ:rw",
             "user:pass@/:rw,/dir/../secret:ro",
             "user:pass@/:rw,/dir//secret:ro",
             "user:pass@/:rw,/dir\\secret:ro",
@@ -1896,20 +2044,32 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_could_alias() {
-        // case variants and alias-shaped names need the filesystem to decide
-        assert!(could_alias("TEST.TXT", "test.txt"));
-        assert!(could_alias("Dir1", "dir1"));
-        assert!(could_alias("test.txt::$DATA", "test.txt"));
-        assert!(could_alias("test.txt.", "test.txt"));
-        assert!(could_alias("test.txt ", "test.txt"));
-        assert!(could_alias("SUPERS~1", "supersecretstorage"));
-        assert!(could_alias("supersecretstorage", "SUPERS~1"));
-        assert!(could_alias("café", "cafe\u{301}"));
-        // plain ASCII names that differ by more than case never alias
-        assert!(!could_alias("other.txt", "test.txt"));
-        assert!(!could_alias("test.txt.bak", "test.txt"));
+    #[tokio::test]
+    async fn test_missing_names_use_exact_lexical_matching() {
+        use assert_fs::prelude::*;
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("public/file.txt").write_str("x").unwrap();
+        dir.child("123").create_dir_all().unwrap();
+
+        // Missing names have no directory-entry identity. They inherit the
+        // parent permission instead of being predicted to alias a rule.
+        let mut paths = AccessPaths::default();
+        paths.add("/", AccessPerm::ReadOnly);
+        paths.add("/public", AccessPerm::ReadWrite);
+        paths.add("/Café", AccessPerm::ReadWrite);
+        let root = Some(dir.path());
+        for path in ["x~", "秘密", "PUBLIC", "Cafe\u{301}"] {
+            assert_eq!(
+                paths.find(path, root).await,
+                Some(AccessPaths::new(AccessPerm::ReadOnly)),
+                "{path}"
+            );
+        }
+        // Existing entries still match their exact rules.
+        assert_eq!(
+            paths.find("public", root).await,
+            Some(AccessPaths::new(AccessPerm::ReadWrite))
+        );
     }
 
     #[tokio::test]
@@ -1937,17 +2097,259 @@ mod tests {
             Some(AccessPaths::new(AccessPerm::ReadWrite))
         );
 
-        // an alias of a configured name resolves to the configured rule when the
-        // backing filesystem itself folds the names together
-        let folds_case = dir.path().join("DIR1").is_dir();
-        let protected = if folds_case {
-            Some(AccessPaths::new(AccessPerm::ReadOnly))
-        } else {
+        // Missing alias spellings are not predicted; they inherit the parent
+        // permission.
+        assert_eq!(
+            paths.find("dir1/TEST.TXT", root).await,
             Some(AccessPaths::new(AccessPerm::ReadWrite))
-        };
-        assert_eq!(paths.find("dir1/TEST.TXT", root).await, protected);
-        assert_eq!(paths.find("DIR1/test.txt", root).await, protected);
-        assert_eq!(paths.find("PROTECTED/file.txt", root).await, protected);
+        );
+        assert_eq!(
+            paths.find("PROTECTED/file.txt", root).await,
+            Some(AccessPaths::new(AccessPerm::ReadWrite))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_find_alias_matches_existing_entry_identity() {
+        let dir = assert_fs::TempDir::new().unwrap();
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, "SECRET").unwrap();
+        // A second existing directory entry with the same inode proves an
+        // alias without dufs having to model filesystem name folding.
+        std::fs::hard_link(&secret, dir.path().join("alias.txt")).unwrap();
+
+        let mut paths = AccessPaths::default();
+        paths.add("/", AccessPerm::ReadWrite);
+        paths.add("/secret.txt", AccessPerm::ReadOnly);
+
+        assert_eq!(
+            paths.find("alias.txt", Some(dir.path())).await,
+            Some(AccessPaths::new(AccessPerm::ReadOnly))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_find_alias_does_not_match_symlink_target() {
+        use assert_fs::prelude::*;
+        use std::os::unix::fs::symlink;
+
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("data/file.txt").write_str("DATA").unwrap();
+        symlink("data", dir.path().join("Data")).unwrap();
+        dir.child("target/file.txt").write_str("TARGET").unwrap();
+        dir.child("资料").create_dir_all().unwrap();
+        symlink("target", dir.path().join("链接")).unwrap();
+
+        let mut paths = AccessPaths::default();
+        paths.add("/", AccessPerm::ReadOnly);
+        paths.add("/Data", AccessPerm::ReadWrite);
+        paths.add("/链接", AccessPerm::ReadWrite);
+
+        let root = Some(dir.path());
+        // A rule for a symlink must not authorize its target through entry
+        // identity matching, even when the names are alias-shaped.
+        assert_eq!(
+            paths.find("data/file.txt", root).await,
+            Some(AccessPaths::new(AccessPerm::ReadOnly))
+        );
+        assert_eq!(
+            paths.find("target/file.txt", root).await,
+            Some(AccessPaths::new(AccessPerm::ReadOnly))
+        );
+        // The link itself still matches its exact rule.
+        assert_eq!(
+            paths.find("Data/file.txt", root).await,
+            Some(AccessPaths::new(AccessPerm::ReadWrite))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_intersect_access_merges_exact_child_keys() {
+        let mut request = AccessPaths::default();
+        request.add("/", AccessPerm::ReadWrite);
+        request.add("/public/link/Foo", AccessPerm::ReadWrite);
+        let mut target = AccessPaths::default();
+        target.add("/", AccessPerm::ReadWrite);
+        target.add("/secret/Foo", AccessPerm::ReadOnly);
+        target.add("/secret/baz", AccessPerm::ReadOnly);
+
+        let request_node = request
+            .guard("public/link", &Method::GET, None)
+            .await
+            .unwrap();
+        let target_node = target.guard("secret", &Method::GET, None).await.unwrap();
+        let merged = intersect_access_trees(&request_node, &target_node);
+
+        assert_eq!(
+            merged.entry_access("Foo", &[], None).await.perm,
+            AccessPerm::ReadOnly
+        );
+        assert_eq!(
+            merged.entry_access("baz", &[], None).await.perm,
+            AccessPerm::ReadOnly
+        );
+
+        // Unrelated siblings keep their own permissions.
+        let mut other = AccessPaths::default();
+        other.add("/", AccessPerm::ReadWrite);
+        other.add("/secret/bar", AccessPerm::ReadOnly);
+        let other_node = other.guard("secret", &Method::GET, None).await.unwrap();
+        let merged = intersect_access_trees(&request_node, &other_node);
+        assert_eq!(
+            merged.entry_access("Foo", &[], None).await.perm,
+            AccessPerm::ReadWrite
+        );
+        assert_eq!(
+            merged.entry_access("bar", &[], None).await.perm,
+            AccessPerm::ReadOnly
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_guard_caps_request_permission_by_canonical_target() {
+        use assert_fs::prelude::*;
+        use std::os::unix::fs::symlink;
+
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("public").create_dir_all().unwrap();
+        dir.child("locked/secret").write_str("SECRET").unwrap();
+        symlink("../locked", dir.path().join("public/link")).unwrap();
+
+        let auth =
+            AccessControl::new(&["alice:pass@/:ro,/public:rw,/public/link/child:rw,/locked:ro"])
+                .unwrap();
+        let (_, paths) = auth.users.get("alice").unwrap();
+
+        let guarded = auth
+            .guard_with_target(paths, "public/link", &Method::GET, dir.path())
+            .await
+            .unwrap();
+        assert_eq!(guarded.perm(), AccessPerm::ReadOnly);
+        assert_eq!(
+            guarded
+                .entry_access("secret", &["public", "link"], Some(dir.path()))
+                .await
+                .perm,
+            AccessPerm::ReadOnly
+        );
+        // A writable rule below the requested path cannot override the
+        // read-only rule inherited from the canonical target.
+        assert_eq!(
+            guarded
+                .entry_access("child", &["public", "link"], Some(dir.path()))
+                .await
+                .perm,
+            AccessPerm::ReadOnly
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_guard_rejects_indexonly_file_target_through_symlink() {
+        use assert_fs::prelude::*;
+        use std::os::unix::fs::symlink;
+
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("public").create_dir_all().unwrap();
+        dir.child("locked/secret").write_str("SECRET").unwrap();
+        symlink("../locked/secret", dir.path().join("public/link")).unwrap();
+
+        let auth = AccessControl::new(&["alice:pass@/public:rw,/locked/secret/inner:ro"]).unwrap();
+        let root = tokio::fs::canonicalize(dir.path()).await.unwrap();
+        assert!(
+            !auth
+                .can_access_file(Some("alice"), "public/link", &Method::GET, &root)
+                .await
+        );
+    }
+
+    #[test]
+    fn test_digest_rejects_hashed_password_and_auth_int() {
+        let user = "hashed-user";
+        let hash = "$6$salt$hash";
+        let nonce = nonce_with_offset(50);
+        let auth = digest_authorization(user, hash, &nonce, "/file.txt", "00000001");
+        assert_eq!(
+            check_auth(&auth, "GET", "/file.txt", user, hash),
+            AuthResult::Invalid
+        );
+
+        let user = "auth-int-user";
+        let nonce = nonce_with_offset(51);
+        let mut ha1 = Context::new();
+        ha1.consume(format!("{user}:{REALM}:pass").as_bytes());
+        let ha1 = format!("{:x}", ha1.finalize());
+        let mut ha2 = Context::new();
+        ha2.consume(b"GET:/file.txt");
+        let ha2 = format!("{:x}", ha2.finalize());
+        let mut resp = Context::new();
+        resp.consume(ha1.as_bytes());
+        resp.consume(b":");
+        resp.consume(nonce.as_bytes());
+        resp.consume(b":00000001:0123456789abcdef:auth-int:");
+        resp.consume(ha2.as_bytes());
+        let response = format!("{:x}", resp.finalize());
+        let auth = HeaderValue::from_str(&format!(
+            "Digest username=\"{user}\", realm=\"{REALM}\", nonce=\"{nonce}\", uri=\"/file.txt\", response=\"{response}\", qop=auth-int, nc=00000001, cnonce=\"0123456789abcdef\""
+        ))
+        .unwrap();
+        assert_eq!(
+            check_auth(&auth, "GET", "/file.txt", user, "pass"),
+            AuthResult::Invalid
+        );
+    }
+
+    #[test]
+    fn test_nonce_table_does_not_clear_other_users() {
+        let victim = "nonce-victim";
+        let attacker = "nonce-attacker";
+        assert!(record_nonce_count(
+            "victim-nonce",
+            victim,
+            b"00000001",
+            Duration::from_secs(3600)
+        ));
+        for i in 0..MAX_NONCE_COUNTS_PER_USER + 8 {
+            assert!(record_nonce_count(
+                &format!("attacker-{i}"),
+                attacker,
+                b"00000001",
+                Duration::from_secs(3600)
+            ));
+        }
+        assert!(!record_nonce_count(
+            "victim-nonce",
+            victim,
+            b"00000001",
+            Duration::from_secs(3600)
+        ));
+    }
+
+    #[test]
+    fn test_nonce_table_is_not_rejected_when_many_users_are_active() {
+        let prefix = "full-table-";
+        {
+            let mut nonce_counts = NONCE_COUNTS.lock().unwrap();
+            for i in 0..10_000 {
+                nonce_counts.insert(
+                    (format!("{prefix}{i}"), format!("{prefix}user")),
+                    (1, u64::MAX),
+                );
+            }
+        }
+        assert!(record_nonce_count(
+            "fresh-nonce",
+            "fresh-user",
+            b"00000001",
+            Duration::from_secs(3600)
+        ));
+        {
+            let mut nonce_counts = NONCE_COUNTS.lock().unwrap();
+            nonce_counts.retain(|(nonce, _), _| !nonce.starts_with(prefix));
+        }
     }
 
     #[tokio::test]
