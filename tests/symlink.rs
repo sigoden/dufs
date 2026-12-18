@@ -258,17 +258,17 @@ fn symlink_target_permissions(
 #[cfg(unix)]
 #[rstest]
 fn symlink_rule_does_not_authorize_target(
-    #[with(&["--auth", "alice:alice@/:ro,/Data:rw", "-A"])] server: TestServer,
+    #[with(&["--auth", "alice:alice@/:ro,/Link:rw", "-A"])] server: TestServer,
 ) -> Result<(), Error> {
-    std::fs::create_dir_all(server.path().join("data"))?;
-    symlink_file("data", server.path().join("Data"))?;
+    std::fs::create_dir_all(server.path().join("actual"))?;
+    symlink_file("actual", server.path().join("Link"))?;
 
-    let resp = fetch!(b"PUT", format!("{}data/new.txt", server.url()))
+    let resp = fetch!(b"PUT", format!("{}actual/new.txt", server.url()))
         .basic_auth("alice", Some("alice"))
         .body("hacked")
         .send()?;
     assert_eq!(resp.status(), 403);
-    assert!(!server.path().join("data/new.txt").exists());
+    assert!(!server.path().join("actual/new.txt").exists());
     Ok(())
 }
 

@@ -2058,11 +2058,19 @@ mod tests {
         paths.add("/public", AccessPerm::ReadWrite);
         paths.add("/Café", AccessPerm::ReadWrite);
         let root = Some(dir.path());
-        for path in ["x~", "秘密", "PUBLIC", "Cafe\u{301}"] {
+        for path in ["x~", "秘密", "Cafe\u{301}"] {
             assert_eq!(
                 paths.find(path, root).await,
                 Some(AccessPaths::new(AccessPerm::ReadOnly)),
                 "{path}"
+            );
+        }
+        // On a case-insensitive filesystem `PUBLIC` is not a missing name but
+        // an existing alias of `public`, so it legitimately matches that rule.
+        if std::fs::symlink_metadata(dir.path().join("PUBLIC")).is_err() {
+            assert_eq!(
+                paths.find("PUBLIC", root).await,
+                Some(AccessPaths::new(AccessPerm::ReadOnly))
             );
         }
         // Existing entries still match their exact rules.
@@ -2098,15 +2106,20 @@ mod tests {
         );
 
         // Missing alias spellings are not predicted; they inherit the parent
-        // permission.
-        assert_eq!(
-            paths.find("dir1/TEST.TXT", root).await,
-            Some(AccessPaths::new(AccessPerm::ReadWrite))
-        );
-        assert_eq!(
-            paths.find("PROTECTED/file.txt", root).await,
-            Some(AccessPaths::new(AccessPerm::ReadWrite))
-        );
+        // permission. On case-insensitive filesystems these spellings name
+        // existing entries and are matched by entry identity instead.
+        if std::fs::symlink_metadata(dir.path().join("dir1/TEST.TXT")).is_err() {
+            assert_eq!(
+                paths.find("dir1/TEST.TXT", root).await,
+                Some(AccessPaths::new(AccessPerm::ReadWrite))
+            );
+        }
+        if std::fs::symlink_metadata(dir.path().join("PROTECTED/file.txt")).is_err() {
+            assert_eq!(
+                paths.find("PROTECTED/file.txt", root).await,
+                Some(AccessPaths::new(AccessPerm::ReadWrite))
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -2136,22 +2149,22 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let dir = assert_fs::TempDir::new().unwrap();
-        dir.child("data/file.txt").write_str("DATA").unwrap();
-        symlink("data", dir.path().join("Data")).unwrap();
+        dir.child("actual/file.txt").write_str("ACTUAL").unwrap();
+        symlink("actual", dir.path().join("Link")).unwrap();
         dir.child("target/file.txt").write_str("TARGET").unwrap();
         dir.child("资料").create_dir_all().unwrap();
         symlink("target", dir.path().join("链接")).unwrap();
 
         let mut paths = AccessPaths::default();
         paths.add("/", AccessPerm::ReadOnly);
-        paths.add("/Data", AccessPerm::ReadWrite);
+        paths.add("/Link", AccessPerm::ReadWrite);
         paths.add("/链接", AccessPerm::ReadWrite);
 
         let root = Some(dir.path());
         // A rule for a symlink must not authorize its target through entry
-        // identity matching, even when the names are alias-shaped.
+        // identity matching.
         assert_eq!(
-            paths.find("data/file.txt", root).await,
+            paths.find("actual/file.txt", root).await,
             Some(AccessPaths::new(AccessPerm::ReadOnly))
         );
         assert_eq!(
@@ -2160,7 +2173,7 @@ mod tests {
         );
         // The link itself still matches its exact rule.
         assert_eq!(
-            paths.find("Data/file.txt", root).await,
+            paths.find("Link/file.txt", root).await,
             Some(AccessPaths::new(AccessPerm::ReadWrite))
         );
     }
@@ -2222,15 +2235,16 @@ mod tests {
             AccessControl::new(&["alice:pass@/:ro,/public:rw,/public/link/child:rw,/locked:ro"])
                 .unwrap();
         let (_, paths) = auth.users.get("alice").unwrap();
+        let root = tokio::fs::canonicalize(dir.path()).await.unwrap();
 
         let guarded = auth
-            .guard_with_target(paths, "public/link", &Method::GET, dir.path())
+            .guard_with_target(paths, "public/link", &Method::GET, &root)
             .await
             .unwrap();
         assert_eq!(guarded.perm(), AccessPerm::ReadOnly);
         assert_eq!(
             guarded
-                .entry_access("secret", &["public", "link"], Some(dir.path()))
+                .entry_access("secret", &["public", "link"], Some(&root))
                 .await
                 .perm,
             AccessPerm::ReadOnly
@@ -2239,7 +2253,7 @@ mod tests {
         // read-only rule inherited from the canonical target.
         assert_eq!(
             guarded
-                .entry_access("child", &["public", "link"], Some(dir.path()))
+                .entry_access("child", &["public", "link"], Some(&root))
                 .await
                 .perm,
             AccessPerm::ReadOnly
