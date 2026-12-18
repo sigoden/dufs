@@ -359,6 +359,16 @@ pub struct AdvancedSettings {
     )]
     #[default(default_resumable_upload_min_size())]
     pub resumable_upload_min_size: u64,
+    #[serde(default)]
+    pub search_max_results: usize,
+    #[serde(default)]
+    pub search_max_entries: usize,
+    #[serde(
+        default = "default_search_timeout",
+        deserialize_with = "deserialize_search_timeout"
+    )]
+    #[default(default_search_timeout())]
+    pub search_timeout: Duration,
 }
 
 #[derive(Debug, Deserialize, SmartDefault, PartialEq)]
@@ -688,9 +698,14 @@ Available settings:
   upload-concurrency=<n>              Max concurrent browser uploads [default: 1]
   edit-max-size=<size>                Max editable text file size [default: 4m]
   resumable-upload-min-size=<size>    Min size to retain failed uploads for resuming [default: 20m]
+  search-max-results=<n>              Max search results returned; 0 for unlimited [default: 0]
+  search-max-entries=<n>              Max directory entries visited by a search; 0 for unlimited [default: 0]
+  search-timeout=<duration>           Max duration of a search; 0 for unlimited [default: 0]
 
 Durations use units ms/s/m/h/d and may be combined, e.g. 3d, 8h, 5m30s.
-Sizes use units b/k/m/g/t (1024-based), e.g. 4m, 20m, 1g."
+Sizes use units b/k/m/g/t (1024-based), e.g. 4m, 20m, 1g.
+Set search-max-results, search-max-entries, or search-timeout to 0 to disable that limit.
+When a configured search limit is reached, the search stops immediately and may return incomplete results."
     );
 }
 
@@ -720,6 +735,17 @@ fn apply_setting(args: &mut Args, setting: &str) -> Result<()> {
         }
         "edit-max-size" => args.set.edit_max_size = parse_size(value)?,
         "resumable-upload-min-size" => args.set.resumable_upload_min_size = parse_size(value)?,
+        "search-max-results" => {
+            args.set.search_max_results = value
+                .parse()
+                .with_context(|| format!("Invalid search-max-results `{value}`"))?;
+        }
+        "search-max-entries" => {
+            args.set.search_max_entries = value
+                .parse()
+                .with_context(|| format!("Invalid search-max-entries `{value}`"))?;
+        }
+        "search-timeout" => args.set.search_timeout = parse_duration_allow_zero(value)?,
         _ => bail!("Unknown setting `{key}`. Run `dufs --set help` to list available settings"),
     }
     Ok(())
@@ -740,6 +766,12 @@ struct LegacyAdvancedKeys {
     edit_max_size: Option<serde::de::IgnoredAny>,
     #[serde(rename = "resumable-upload-min-size")]
     resumable_upload_min_size: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "search-max-results")]
+    search_max_results: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "search-max-entries")]
+    search_max_entries: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "search-timeout")]
+    search_timeout: Option<serde::de::IgnoredAny>,
 }
 
 fn check_legacy_advanced_keys(contents: &str) -> Result<()> {
@@ -766,6 +798,15 @@ fn check_legacy_advanced_keys(contents: &str) -> Result<()> {
     if legacy.resumable_upload_min_size.is_some() {
         keys.push("resumable-upload-min-size");
     }
+    if legacy.search_max_results.is_some() {
+        keys.push("search-max-results");
+    }
+    if legacy.search_max_entries.is_some() {
+        keys.push("search-max-entries");
+    }
+    if legacy.search_timeout.is_some() {
+        keys.push("search-timeout");
+    }
     if !keys.is_empty() {
         bail!(
             "Advanced settings must be placed under `set:` in config.yaml, found top-level keys: {}",
@@ -791,6 +832,24 @@ fn check_removed_keys(contents: &str) -> Result<()> {
 }
 
 fn parse_duration(value: &str) -> Result<Duration> {
+    let total = parse_duration_parts(value)?;
+    if total.is_zero() {
+        bail!(
+            "Invalid duration `{}`, duration must be greater than zero",
+            value.trim()
+        );
+    }
+    Ok(total)
+}
+
+fn parse_duration_allow_zero(value: &str) -> Result<Duration> {
+    if value.trim() == "0" {
+        return Ok(Duration::ZERO);
+    }
+    parse_duration_parts(value)
+}
+
+fn parse_duration_parts(value: &str) -> Result<Duration> {
     let value = value.trim();
     if value.is_empty() {
         bail!("Invalid duration, expected e.g. 3d, 8h, 5m30s");
@@ -838,9 +897,6 @@ fn parse_duration(value: &str) -> Result<Duration> {
             .checked_add(component)
             .ok_or_else(|| anyhow!("Invalid duration `{value}`, value is too large"))?;
     }
-    if total.is_zero() {
-        bail!("Invalid duration `{value}`, duration must be greater than zero");
-    }
     Ok(total)
 }
 
@@ -876,6 +932,56 @@ where
 {
     let value: String = Deserialize::deserialize(deserializer)?;
     parse_duration(&value).map_err(serde::de::Error::custom)
+}
+
+fn deserialize_search_timeout<'de, D>(deserializer: D) -> Result<Duration, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct DurationVisitor;
+
+    impl serde::de::Visitor<'_> for DurationVisitor {
+        type Value = Duration;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a duration string (e.g. 30s) or 0")
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            parse_duration_allow_zero(value).map_err(serde::de::Error::custom)
+        }
+
+        fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            if value == 0 {
+                Ok(Duration::ZERO)
+            } else {
+                Err(serde::de::Error::custom(
+                    "duration must be a string with a unit (e.g. 30s), or 0",
+                ))
+            }
+        }
+
+        fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            if value == 0 {
+                Ok(Duration::ZERO)
+            } else {
+                Err(serde::de::Error::custom(
+                    "duration must be a string with a unit (e.g. 30s), or 0",
+                ))
+            }
+        }
+    }
+
+    deserializer.deserialize_any(DurationVisitor)
 }
 
 fn deserialize_size<'de, D>(deserializer: D) -> Result<u64, D::Error>
@@ -938,6 +1044,10 @@ fn default_edit_max_size() -> u64 {
 
 fn default_resumable_upload_min_size() -> u64 {
     DEFAULT_RESUMABLE_UPLOAD_MIN_SIZE
+}
+
+fn default_search_timeout() -> Duration {
+    Duration::ZERO
 }
 
 fn deserialize_bind_addrs<'de, D>(deserializer: D) -> Result<Vec<BindAddr>, D::Error>
@@ -1052,6 +1162,9 @@ mod tests {
         assert_eq!(args.serve_path, cwd);
         assert_eq!(args.port, default_port());
         assert_eq!(args.addrs, default_addrs());
+        assert_eq!(args.set.search_max_results, 0);
+        assert_eq!(args.set.search_max_entries, 0);
+        assert_eq!(args.set.search_timeout, Duration::ZERO);
     }
 
     #[test]
@@ -1181,6 +1294,12 @@ hidden:
                 "edit-max-size=8m",
                 "--set",
                 "resumable-upload-min-size=1g",
+                "--set",
+                "search-max-results=1000",
+                "--set",
+                "search-max-entries=100000",
+                "--set",
+                "search-timeout=30s",
             ])
             .unwrap();
         let args = Args::parse(matches).unwrap();
@@ -1191,6 +1310,9 @@ hidden:
         assert_eq!(args.set.upload_concurrency, 4);
         assert_eq!(args.set.edit_max_size, 8 * 1024 * 1024);
         assert_eq!(args.set.resumable_upload_min_size, 1024 * 1024 * 1024);
+        assert_eq!(args.set.search_max_results, 1000);
+        assert_eq!(args.set.search_max_entries, 100000);
+        assert_eq!(args.set.search_timeout, Duration::from_secs(30));
     }
 
     #[test]
@@ -1225,6 +1347,9 @@ set:
   upload-concurrency: 3
   edit-max-size: 2m
   resumable-upload-min-size: 1024
+  search-max-results: 1500
+  search-max-entries: 50000
+  search-timeout: 10s
 "#,
             )
             .unwrap();
@@ -1241,6 +1366,9 @@ set:
         assert_eq!(args.set.upload_concurrency, 3);
         assert_eq!(args.set.edit_max_size, 2 * 1024 * 1024);
         assert_eq!(args.set.resumable_upload_min_size, 1024);
+        assert_eq!(args.set.search_max_results, 1500);
+        assert_eq!(args.set.search_max_entries, 50000);
+        assert_eq!(args.set.search_timeout, Duration::from_secs(10));
     }
 
     #[test]
@@ -1253,6 +1381,8 @@ set:
 set:
   sort: mtime
   upload-concurrency: 3
+  search-max-results: 100
+  search-timeout: 5s
 "#,
             )
             .unwrap();
@@ -1267,11 +1397,17 @@ set:
                 "sort=size",
                 "--set",
                 "upload-concurrency=5",
+                "--set",
+                "search-max-results=0",
+                "--set",
+                "search-timeout=0",
             ])
             .unwrap();
         let args = Args::parse(matches).unwrap();
         assert_eq!(args.set.sort, SortBy::Size);
         assert_eq!(args.set.upload_concurrency, 5);
+        assert_eq!(args.set.search_max_results, 0);
+        assert_eq!(args.set.search_timeout, Duration::ZERO);
     }
 
     #[test]
@@ -1283,6 +1419,7 @@ set:
                 r#"
 sort: mtime
 token-expiration: 1h
+search-max-results: 100
 "#,
             )
             .unwrap();
@@ -1295,6 +1432,7 @@ token-expiration: 1h
         assert!(message.contains("`set:`"), "{message}");
         assert!(message.contains("sort"), "{message}");
         assert!(message.contains("token-expiration"), "{message}");
+        assert!(message.contains("search-max-results"), "{message}");
     }
 
     #[test]
@@ -1424,6 +1562,11 @@ set:
             "upload-concurrency=0",
             "edit-max-size=4x",
             "resumable-upload-min-size=-1m",
+            "search-max-results=-1",
+            "search-max-results=abc",
+            "search-max-entries=abc",
+            "search-timeout=3",
+            "search-timeout=bad",
             "unknown=value",
             "without-equals",
         ] {

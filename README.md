@@ -426,6 +426,9 @@ set:
   upload-concurrency: 1
   edit-max-size: 4m
   resumable-upload-min-size: 20m
+  search-max-results: 0
+  search-max-entries: 0
+  search-timeout: 0
 tls-cert: tests/data/cert.pem
 tls-key: tests/data/key_pkcs1.pem
 ```
@@ -453,9 +456,13 @@ dufs --set help  # list all advanced settings
 | `upload-concurrency` | `1` | Max concurrent browser uploads |
 | `edit-max-size` | `4m` | Max editable text file size |
 | `resumable-upload-min-size` | `20m` | Min size to retain failed uploads for resuming |
+| `search-max-results` | `0` | Max search results returned; `0` for unlimited |
+| `search-max-entries` | `0` | Max directory entries visited by a search; `0` for unlimited |
+| `search-timeout` | `0` | Max search duration; `0` for unlimited |
 
 Durations use units `ms`/`s`/`m`/`h`/`d` and may be combined, e.g. `3d`, `8h`, `5m30s`.
 Sizes use units `b`/`k`/`m`/`g`/`t` (1024-based), e.g. `4m`, `20m`, `1g`.
+Search limits are disabled by default. When a configured limit is reached, the search stops immediately and responses mark the result as possibly incomplete (`search_truncated` / `search_truncated_reason` in JSON and embedded page data, `X-Dufs-Search-Truncated` header, and a notice in the UI). This marker means the search stopped at a configured limit, not that an omitted match is known to exist; for example, reaching `search-max-results` marks the response even if the directory contains exactly that many matches.
 
 Advanced keys must be placed under `set:` in the configuration file; using them as top-level keys is reported as an error.
 
