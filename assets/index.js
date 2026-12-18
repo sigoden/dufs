@@ -554,14 +554,11 @@ function disabledAction(icon, title) {
 /**
  * Explain why an entry cannot be modified by the current account.
  * @param {PathItem} file
- * @param {"move" | "delete" | "edit"} action
+ * @param {"move" | "delete"} action
  */
 function deniedReason(file, action) {
   if (file.readonly_descendant) {
     return "the directory contains read-only entries";
-  }
-  if (action === "edit") {
-    return "the file is read-only";
   }
   return "the entry is read-only";
 }
@@ -579,8 +576,7 @@ function addPath(file, index, showMove, showDelete) {
   let actionDelete = "";
   let actionDownload = "";
   let actionMove = "";
-  let actionEdit = "";
-  let actionView = "";
+  let actionEditOrView = "";
   let isDir = file.path_type.endsWith("Dir");
   if (isDir) {
     url += "/";
@@ -604,13 +600,6 @@ function addPath(file, index, showMove, showDelete) {
     } else {
       actionMove = disabledAction(ICONS.move, `Cannot move: ${deniedReason(file, "move")}`);
     }
-    if (!isDir) {
-      if (canEdit) {
-        actionEdit = `<a class="action-btn" title="Edit file" target="_blank" href="${url}?edit">${ICONS.edit}</a>`;
-      } else {
-        actionEdit = disabledAction(ICONS.edit, `Cannot edit: ${deniedReason(file, "edit")}`);
-      }
-    }
   }
   if (showDelete) {
     if (file.allow_delete) {
@@ -620,16 +609,19 @@ function addPath(file, index, showMove, showDelete) {
       actionDelete = disabledAction(ICONS.delete, `Cannot delete: ${deniedReason(file, "delete")}`);
     }
   }
-  if (!canEdit && !isDir) {
-    actionView = `<a class="action-btn" title="View file" target="_blank" href="${url}?view">${ICONS.view}</a>`;
+  if (!isDir) {
+    if (canEdit) {
+      actionEditOrView = `<a class="action-btn" title="Edit file" target="_blank" href="${url}?edit">${ICONS.edit}</a>`;
+    } else {
+      actionEditOrView = `<a class="action-btn" title="View file" target="_blank" href="${url}?view">${ICONS.view}</a>`;
+    }
   }
   let actionCell = `
   <td class="cell-actions">
     ${actionDownload}
-    ${actionView}
     ${actionMove}
     ${actionDelete}
-    ${actionEdit}
+    ${actionEditOrView}
   </td>`;
 
   let sizeDisplay = isDir ? formatDirSize(file.size) : formatFileSize(file.size).join(" ");
