@@ -156,6 +156,48 @@ fn get_dir_zip_keeps_directories(
     Ok(())
 }
 
+#[cfg(unix)]
+#[rstest]
+fn get_dir_zip_sanitizes_portable_names(
+    #[with(&["-A", "--allow-archive"])] server: TestServer,
+) -> Result<(), Error> {
+    use std::collections::HashSet;
+
+    for (name, content) in [
+        ("normal.txt", "normal"),
+        ("a\\b.txt", "backslash"),
+        ("a:b", "colon"),
+        ("trail.", "dot"),
+        ("CON", "device"),
+        ("foo", "lower"),
+        ("FOO", "upper"),
+        ("café", "nfc"),
+        ("cafe\u{301}", "nfd"),
+    ] {
+        std::fs::write(server.path().join(name), content)?;
+    }
+
+    let resp = reqwest::blocking::get(format!("{}?zip", server.url()))?;
+    assert_eq!(resp.status(), 200);
+    let bytes = resp.bytes()?;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
+    let mut keys = HashSet::new();
+    for index in 0..archive.len() {
+        let name = archive.by_index(index)?.name()?.to_string();
+        let name = name.trim_end_matches('/');
+        assert!(!name.contains('\\'), "raw backslash in `{name}`");
+        assert!(!name.contains(':'), "colon in `{name}`");
+        assert!(!name.ends_with('.'), "trailing dot in `{name}`");
+        let upper = name.to_ascii_uppercase();
+        assert!(
+            !matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL"),
+            "reserved device name `{name}`"
+        );
+        assert!(keys.insert(name.to_lowercase()), "duplicate name `{name}`");
+    }
+    Ok(())
+}
+
 #[rstest]
 fn get_dir_search(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     let resp = reqwest::blocking::get(format!("{}?q={}", server.url(), "test.html"))?;

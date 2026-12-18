@@ -3,7 +3,10 @@ use crate::args::DEFAULT_DIGEST_AUTH_TIMEOUT;
 use crate::{
     args::Args,
     server::Response,
-    utils::{contains_ntfs_stream_syntax, unix_now, uses_windows_short_name},
+    utils::{
+        contains_ntfs_stream_syntax, is_valid_new_component, name_collision_key, names_conflict,
+        unix_now, uses_windows_short_name,
+    },
 };
 
 use anyhow::{anyhow, bail, Result};
@@ -101,6 +104,9 @@ impl AccessControl {
             access_paths
                 .merge(paths)
                 .ok_or_else(|| anyhow!("Invalid auth value `@{paths}"))?;
+            if access_paths.has_conflicting_names() {
+                bail!("Ambiguous auth paths `@{paths}`: names may alias on some filesystems");
+            }
             anonymous = Some(access_paths);
         }
         let mut users = IndexMap::new();
@@ -117,6 +123,9 @@ impl AccessControl {
                     AccessPerm::IndexOnly,
                     AccessPerm::IndexOnly,
                 );
+            }
+            if access_paths.has_conflicting_names() {
+                bail!("Ambiguous auth paths for `{user}`: names may alias on some filesystems");
             }
             if pass.starts_with("$6$") {
                 use_hashed_password = true;
@@ -483,12 +492,6 @@ impl AccessPaths {
         self.perm
     }
 
-    pub fn set_perm(&mut self, perm: AccessPerm) {
-        if !perm.indexonly() {
-            self.perm = perm;
-        }
-    }
-
     pub fn merge(&mut self, paths: &str) -> Option<()> {
         for item in paths.trim_matches(',').split(',') {
             let (path, perm) = match item.split_once(':') {
@@ -501,9 +504,28 @@ impl AccessPaths {
             if !trimmed.is_empty() && trimmed.split('/').count() > MAX_ACCESS_PATH_DEPTH {
                 return None;
             }
-            self.add(path, perm);
+            if !is_valid_access_path(trimmed) {
+                return None;
+            }
+            self.try_add(path, perm).ok()?;
         }
         Some(())
+    }
+
+    /// Whether two sibling rule names could refer to the same entry on a
+    /// case-insensitive or normalization-insensitive filesystem.
+    pub fn has_conflicting_names(&self) -> bool {
+        let keys: Vec<&String> = self.children.keys().collect();
+        for (i, a) in keys.iter().enumerate() {
+            for b in keys.iter().skip(i + 1) {
+                if names_conflict(a, b) {
+                    return true;
+                }
+            }
+        }
+        self.children
+            .values()
+            .any(|child| child.has_conflicting_names())
     }
 
     /// Guard `path` for `method` and return the resolved permission subtree.
@@ -548,23 +570,49 @@ impl AccessPaths {
         Some(target)
     }
 
+    #[cfg(test)]
     fn add(&mut self, path: &str, perm: AccessPerm) {
-        let path = path.trim_matches('/');
-        if path.is_empty() {
-            self.set_perm(perm);
-        } else {
-            let parts: Vec<&str> = path.split('/').collect();
-            self.add_impl(&parts, perm);
-        }
+        let _ = self.try_add(path, perm);
     }
 
-    fn add_impl(&mut self, parts: &[&str], perm: AccessPerm) {
-        if parts.is_empty() {
+    fn try_add(&mut self, path: &str, perm: AccessPerm) -> Result<(), ()> {
+        let path = path.trim_matches('/');
+        if path.is_empty() {
+            if self.perm != AccessPerm::IndexOnly && self.perm != perm {
+                return Err(());
+            }
             self.perm = perm;
-            return;
+            return Ok(());
         }
-        let child = self.children.entry(parts[0].to_string()).or_default();
-        child.add_impl(&parts[1..], perm)
+        let parts: Vec<&str> = path.split('/').collect();
+        self.try_add_impl(&parts, perm)
+    }
+
+    fn try_add_impl(&mut self, parts: &[&str], perm: AccessPerm) -> Result<(), ()> {
+        if parts.is_empty() {
+            if self.perm != AccessPerm::IndexOnly && self.perm != perm {
+                return Err(());
+            }
+            self.perm = perm;
+            return Ok(());
+        }
+        let name = parts[0];
+        if name.is_empty() || name == "." || name == ".." {
+            return Err(());
+        }
+        let key = if self.children.contains_key(name) {
+            name.to_string()
+        } else if self
+            .children
+            .keys()
+            .any(|key| name_collision_key(key) == name_collision_key(name))
+        {
+            return Err(());
+        } else {
+            name.to_string()
+        };
+        let child = self.children.entry(key).or_default();
+        child.try_add_impl(&parts[1..], perm)
     }
 
     /// Merge anonymous `AccessPaths` into `self` (a user's paths) with "higher perm wins" semantics.
@@ -757,7 +805,23 @@ impl AccessPaths {
         if !self.children.keys().any(|key| could_alias(name, key)) {
             return None;
         }
-        let name_ident = path_identity(root, prefix, name).await?;
+        let name_ident = match path_identity(root, prefix, name).await {
+            Some(ident) => ident,
+            None => {
+                // Neither the requested name nor (possibly) the configured name
+                // exists yet. On a folding filesystem a newly created entry can
+                // still become an alias of a configured rule, so fail closed by
+                // matching the rule conservatively.
+                if fs_folds_case(root) {
+                    return self
+                        .children
+                        .iter()
+                        .find(|(key, _)| names_conflict(name, key))
+                        .map(|(_, child)| child);
+                }
+                return None;
+            }
+        };
         // The identity exposes the on-disk spelling of `name`, so children that
         // could not spell it can be skipped without a lookup of their own, which
         // bounds the number of lookups however many children a rule has.
@@ -1184,7 +1248,10 @@ async fn resolve_target_rel(path: &str, root: &Path) -> ResolvedTarget {
     let abs = root.join(path);
     if let Ok(target) = tokio::fs::canonicalize(&abs).await {
         return match target.strip_prefix(root) {
-            Ok(rel) => ResolvedTarget::Inside(path_to_rel(rel)),
+            Ok(rel) => match path_to_rel(rel) {
+                Some(rel) => ResolvedTarget::Inside(rel),
+                None => ResolvedTarget::Unresolved,
+            },
             Err(_) => ResolvedTarget::Outside,
         };
     }
@@ -1256,17 +1323,20 @@ async fn resolve_missing_rel(abs: &Path, root: &Path) -> ResolvedTarget {
     for name in missing.into_iter().rev() {
         target.push(name);
     }
-    ResolvedTarget::Inside(path_to_rel(&target))
+    match path_to_rel(&target) {
+        Some(rel) => ResolvedTarget::Inside(rel),
+        None => ResolvedTarget::Unresolved,
+    }
 }
 
-fn path_to_rel(path: &Path) -> String {
-    path.components()
-        .filter_map(|component| match component {
-            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("/")
+fn path_to_rel(path: &Path) -> Option<String> {
+    let mut parts = vec![];
+    for component in path.components() {
+        if let Component::Normal(name) = component {
+            parts.push(name.to_str()?.to_string());
+        }
+    }
+    Some(parts.join("/"))
 }
 
 /// Resolve the on-disk identity of `root/<prefix...>/<name>`.
@@ -1277,6 +1347,80 @@ async fn path_identity(root: &Path, prefix: &[&str], name: &str) -> Option<PathB
     }
     path.push(name);
     tokio::fs::canonicalize(path).await.ok()
+}
+
+/// Whether the filesystem containing `root` folds ASCII case. This is only
+/// used to protect not-yet-existing names; existing aliases are resolved by
+/// object identity. Windows is always treated as folding.
+fn fs_folds_case(root: &Path) -> bool {
+    if cfg!(windows) {
+        return true;
+    }
+    lazy_static! {
+        static ref FOLD_CACHE: Mutex<HashMap<PathBuf, bool>> = Mutex::new(HashMap::new());
+    }
+    if let Ok(cache) = FOLD_CACHE.lock() {
+        if let Some(value) = cache.get(root) {
+            return *value;
+        }
+    }
+    let folded = probe_case_fold(root);
+    if let Ok(mut cache) = FOLD_CACHE.lock() {
+        cache.insert(root.to_path_buf(), folded);
+    }
+    folded
+}
+
+fn probe_case_fold(root: &Path) -> bool {
+    let Some(name) = root.file_name().and_then(|v| v.to_str()) else {
+        return false;
+    };
+    let Some(parent) = root.parent() else {
+        return false;
+    };
+    let mut toggled = String::with_capacity(name.len());
+    let mut changed = false;
+    for c in name.chars() {
+        if !changed && c.is_ascii_alphabetic() {
+            toggled.push(if c.is_ascii_lowercase() {
+                c.to_ascii_uppercase()
+            } else {
+                c.to_ascii_lowercase()
+            });
+            changed = true;
+        } else {
+            toggled.push(c);
+        }
+    }
+    if !changed {
+        return false;
+    }
+    let candidate = parent.join(toggled);
+    match (
+        std::fs::canonicalize(root),
+        std::fs::canonicalize(candidate),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn is_valid_access_path(path: &str) -> bool {
+    if path.is_empty() {
+        return true;
+    }
+    for part in path.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return false;
+        }
+        if part.contains(['\\', '\0']) {
+            return false;
+        }
+        if cfg!(windows) && !is_valid_new_component(part) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether `name` could be a filesystem alias of the configured child `key`.
@@ -1428,6 +1572,21 @@ mod tests {
             split_account_paths("user:pass@1@/:rw"),
             Some(("user:pass@1", "/:rw"))
         );
+    }
+
+    #[test]
+    fn test_reject_ambiguous_and_invalid_auth_paths() {
+        for rule in [
+            "user:pass@/:rw,/Foo:ro,/foo:rw",
+            "user:pass@/:rw,/café:ro,/cafe\u{301}:rw",
+            "user:pass@/:rw,/dir/../secret:ro",
+            "user:pass@/:rw,/dir//secret:ro",
+            "user:pass@/:rw,/dir\\secret:ro",
+            "user:pass@/:rw,/dir:ro,/dir:rw",
+        ] {
+            assert!(AccessControl::new(&[rule]).is_err(), "{rule}");
+        }
+        assert!(AccessControl::new(&["user:pass@/:rw,/dir:ro,/dir/sub:rw"]).is_ok());
     }
 
     #[test]
