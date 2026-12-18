@@ -1,14 +1,14 @@
 #![allow(clippy::too_many_arguments)]
 
 use crate::args::{SortBy, SortOrder};
-use crate::auth::{www_authenticate, AccessControl, AccessPaths, AccessPerm, EntryAccess};
+use crate::auth::{www_authenticate, AccessControl, AccessPerm, EntryAccess, GuardedAccess};
 use crate::error::DufsErrorCode;
 use crate::http_utils::{body_full, drain_or_close_body, IncomingStream, LengthLimitedStream};
 use crate::noscript::{detect_noscript, generate_noscript_html};
 use crate::utils::{
     contains_ntfs_stream_syntax, decode_uri, encode_uri, get_file_name, glob,
     is_valid_new_component, join_within, parse_range, to_last_modified, try_get_file_name,
-    uses_windows_short_name, ArchivePathMapper,
+    ArchivePathMapper,
 };
 use crate::Args;
 
@@ -191,10 +191,6 @@ impl Server {
                 return Ok(res);
             }
         };
-        if uses_windows_short_name(&self.args.serve_path, &relative_path).await {
-            DufsErrorCode::InvalidPath.respond(&mut res);
-            return Ok(res);
-        }
 
         if (method == Method::GET || method == Method::HEAD)
             && self
@@ -564,7 +560,7 @@ impl Server {
                         let access_paths =
                             if access_paths.perm().indexonly() && authorization.is_none() {
                                 // see https://github.com/sigoden/dufs/issues/229
-                                AccessPaths::new(AccessPerm::ReadOnly)
+                                GuardedAccess::new(AccessPerm::ReadOnly)
                             } else {
                                 access_paths
                             };
@@ -727,7 +723,7 @@ impl Server {
     /// Recursive operations must be rejected then: `remove_dir_all` and
     /// `rename` act on the whole subtree, so they would remove or relocate a
     /// child that a direct request to that child is not allowed to touch.
-    fn has_restricted_descendant(access_paths: &AccessPaths) -> bool {
+    fn has_restricted_descendant(access_paths: &GuardedAccess) -> bool {
         access_paths.has_stricter_descendant(AccessPerm::ReadWrite)
     }
 
@@ -748,7 +744,7 @@ impl Server {
         query_params: &HashMap<String, String>,
         head_only: bool,
         user: Option<String>,
-        access_paths: AccessPaths,
+        access_paths: GuardedAccess,
         res: &mut Response,
     ) -> Result<()> {
         let mut paths = vec![];
@@ -783,7 +779,7 @@ impl Server {
         query_params: &HashMap<String, String>,
         head_only: bool,
         user: Option<String>,
-        access_paths: AccessPaths,
+        access_paths: GuardedAccess,
         res: &mut Response,
     ) -> Result<()> {
         let mut paths: Vec<PathItem> = vec![];
@@ -854,7 +850,7 @@ impl Server {
         path: &Path,
         head_only: bool,
         user: Option<String>,
-        access_paths: AccessPaths,
+        access_paths: GuardedAccess,
         res: &mut Response,
     ) -> Result<()> {
         let (mut writer, reader) = tokio::io::duplex(BUF_SIZE);
@@ -908,7 +904,7 @@ impl Server {
         headers: &HeaderMap<HeaderValue>,
         head_only: bool,
         user: Option<String>,
-        access_paths: AccessPaths,
+        access_paths: GuardedAccess,
         res: &mut Response,
     ) -> Result<()> {
         let index_path = path.join(INDEX_NAME);
@@ -954,7 +950,7 @@ impl Server {
         &self,
         path: &Path,
         head_only: bool,
-        access_paths: &AccessPaths,
+        access_paths: &GuardedAccess,
         user: Option<&str>,
         res: &mut Response,
     ) -> Result<()> {
@@ -1321,7 +1317,7 @@ impl Server {
         kind: DataKind,
         head_only: bool,
         user: Option<String>,
-        access_paths: &AccessPaths,
+        access_paths: &GuardedAccess,
         res: &mut Response,
     ) -> Result<()> {
         let (file, meta) = tokio::join!(fs::File::open(path), fs::metadata(path),);
@@ -1413,7 +1409,7 @@ impl Server {
         path: &Path,
         headers: &HeaderMap<HeaderValue>,
         user: Option<String>,
-        access_paths: AccessPaths,
+        access_paths: GuardedAccess,
         res: &mut Response,
     ) -> Result<()> {
         let depth: u32 = match headers.get("depth") {
@@ -1553,18 +1549,22 @@ impl Server {
         // it to a different parent changes what it points at without changing the
         // request path. The target check below would catch the new target, but
         // refusing the move as well closes the race between that check and the
-        // following filesystem operation. Renaming within the same parent
-        // preserves every relative target, so only the target permission check
-        // applies to it.
-        if self.args.auth.has_rules()
-            && path.parent() != dest.parent()
-            && contains_symlink(path).await
-        {
-            DufsErrorCode::Forbidden.respond_with(
-                res,
-                "Forbidden: cannot move symlinks when access rules are enabled",
-            );
-            return Ok(());
+        // following filesystem operation. Renaming a symlink within the same
+        // parent preserves its target, but moving a directory that contains a
+        // symlink can still expose the link under a new path while another
+        // request is being authorized, so those moves are refused as well.
+        if self.args.auth.has_rules() && contains_symlink(path).await {
+            let is_final_symlink = fs::symlink_metadata(path)
+                .await
+                .map(|meta| meta.file_type().is_symlink())
+                .unwrap_or(false);
+            if path.parent() != dest.parent() || !is_final_symlink {
+                DufsErrorCode::Forbidden.respond_with(
+                    res,
+                    "Forbidden: cannot move symlinks when access rules are enabled",
+                );
+                return Ok(());
+            }
         }
 
         if self.guard_root_contained(&dest).await {
@@ -1638,7 +1638,7 @@ impl Server {
         query_params: &HashMap<String, String>,
         head_only: bool,
         user: Option<String>,
-        access_paths: AccessPaths,
+        access_paths: GuardedAccess,
         res: &mut Response,
     ) -> Result<()> {
         let sort = query_params
@@ -1777,10 +1777,6 @@ impl Server {
                 return None;
             }
         };
-        if uses_windows_short_name(&self.args.serve_path, &dest_path).await {
-            DufsErrorCode::InvalidDestination.respond(res);
-            return None;
-        }
 
         let authorization = headers.get(AUTHORIZATION);
         let request_target = req.uri().to_string();
@@ -1943,7 +1939,7 @@ impl Server {
         &self,
         entry_path: &Path,
         base_path: &Path,
-        access_paths: &AccessPaths,
+        access_paths: &GuardedAccess,
         user: Option<&str>,
     ) -> Result<Vec<PathItem>> {
         let mut paths: Vec<PathItem> = vec![];
@@ -1984,7 +1980,7 @@ impl Server {
         paths: &mut Vec<PathItem>,
         base_path: &Path,
         entry_path: &Path,
-        access_paths: &AccessPaths,
+        access_paths: &GuardedAccess,
         prefix: &[&str],
         user: Option<&str>,
     ) {
@@ -2011,7 +2007,7 @@ impl Server {
     /// results hide the same entries.
     async fn entry_access(
         &self,
-        access_paths: &AccessPaths,
+        access_paths: &GuardedAccess,
         entry_path: &Path,
         entry_name: &str,
         prefix: &[&str],
@@ -2455,7 +2451,7 @@ async fn copy_new_file(src: &Path, dest: &Path) -> std::io::Result<()> {
 async fn zip_dir<W: AsyncWrite + Unpin>(
     writer: &mut W,
     dir: &Path,
-    access_paths: AccessPaths,
+    access_paths: GuardedAccess,
     hidden: &[String],
     compression: CompressionLevel,
     follow_symlinks: bool,
@@ -2748,7 +2744,7 @@ fn has_query_flag(query_params: &HashMap<String, String>, name: &str) -> bool {
 }
 
 fn stream_dir_entries<F>(
-    access_paths: AccessPaths,
+    access_paths: GuardedAccess,
     running: Arc<AtomicBool>,
     path: PathBuf,
     hidden: Arc<Vec<String>>,
@@ -2843,7 +2839,7 @@ where
 }
 
 async fn collect_dir_entries<F>(
-    access_paths: AccessPaths,
+    access_paths: GuardedAccess,
     running: Arc<AtomicBool>,
     path: PathBuf,
     hidden: Arc<Vec<String>>,

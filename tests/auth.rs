@@ -135,6 +135,105 @@ fn auth_and_public(
     Ok(())
 }
 
+/// Missing names inherit their parent permission lexically; only existing
+/// directory entries can be matched by filesystem identity.
+#[rstest]
+fn auth_missing_alias_name_does_not_escalate(
+    #[with(&["--auth", "alice:alice@/:ro,/public:rw", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir_all(server.path().join("public"))?;
+    for path in ["evil~", "%E7%A7%98%E5%AF%86"] {
+        let resp = fetch!(b"PUT", format!("{}{}", server.url(), path))
+            .basic_auth("alice", Some("alice"))
+            .body("hacked")
+            .send()?;
+        assert_eq!(resp.status(), 403, "{path}");
+    }
+    assert!(!server.path().join("evil~").exists());
+    assert!(!server.path().join("秘密").exists());
+
+    #[cfg(not(windows))]
+    for path in ["public.", "public:stream"] {
+        let resp = fetch!(b"PUT", format!("{}{}", server.url(), path))
+            .basic_auth("alice", Some("alice"))
+            .body("hacked")
+            .send()?;
+        assert_eq!(resp.status(), 403, "{path}");
+        assert!(!server.path().join(path).exists());
+    }
+
+    let resp = fetch!(b"PUT", format!("{}public/new~", server.url()))
+        .basic_auth("alice", Some("alice"))
+        .body("ok")
+        .send()?;
+    assert_eq!(resp.status(), 201);
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("public/new~"))?,
+        "ok"
+    );
+    Ok(())
+}
+
+/// A missing name that does not exactly match a rule follows the permission
+/// inherited from its parent and cannot gain a sibling rule.
+#[rstest]
+fn auth_unmatched_name_does_not_gain_sibling_rule(
+    #[with(&["--auth", "alice:alice@/:ro,/Café:rw,/Upload:rw", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    for path in ["Cafe%CC%81/pwn", "upload/pwn"] {
+        let resp = fetch!(b"PUT", format!("{}{}", server.url(), path))
+            .basic_auth("alice", Some("alice"))
+            .body("hacked")
+            .send()?;
+        assert_eq!(resp.status(), 403, "{path}");
+    }
+    assert!(!server.path().join("Café/pwn").exists());
+    assert!(!server.path().join("Cafe\u{301}/pwn").exists());
+    assert!(!server.path().join("Upload/pwn").exists());
+    assert!(!server.path().join("upload/pwn").exists());
+    Ok(())
+}
+
+/// Unrelated non-ASCII names must not be treated as aliases of another
+/// configured child rule in a writable parent directory.
+#[rstest]
+fn auth_new_non_ascii_name_in_writable_parent(
+    #[with(&["--auth", "alice:alice@/:rw,/secret:ro", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let resp = fetch!(
+        b"PUT",
+        format!("{}%E6%96%B0%E6%96%87%E4%BB%B6.txt", server.url())
+    )
+    .basic_auth("alice", Some("alice"))
+    .body("ok")
+    .send()?;
+    assert_eq!(resp.status(), 201);
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("新文件.txt"))?,
+        "ok"
+    );
+    Ok(())
+}
+
+#[rstest]
+fn auth_new_non_ascii_name_with_multiple_child_rules(
+    #[with(&["--auth", "alice:alice@/:rw,/a:ro,/b:rw", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let resp = fetch!(
+        b"PUT",
+        format!("{}%E6%96%B0%E6%96%87%E4%BB%B6.txt", server.url())
+    )
+    .basic_auth("alice", Some("alice"))
+    .body("ok")
+    .send()?;
+    assert_eq!(resp.status(), 201);
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("新文件.txt"))?,
+        "ok"
+    );
+    Ok(())
+}
+
 #[rstest]
 fn auth_skip(#[with(&["--auth", "@/"])] server: TestServer) -> Result<(), Error> {
     let resp = reqwest::blocking::get(server.url())?;
@@ -629,26 +728,22 @@ fn auth_alias_case_directory(
     let resp = send_with_digest_auth(fetch!(b"PUT", &url).body(b"abc".to_vec()), "user", "pass")?;
     assert_eq!(resp.status(), 403);
 
-    if utils::fs_folds_case(server.path()) {
-        for alias in [
-            "protected/new.txt",
-            "PROTECTED/new.txt",
-            "pRoTeCtEd/new.txt",
-        ] {
-            let url = format!("{}{alias}", server.url());
-            let resp =
-                send_with_digest_auth(fetch!(b"PUT", &url).body(b"abc".to_vec()), "user", "pass")?;
-            assert_eq!(resp.status(), 403, "alias `{alias}` was not guarded");
-        }
-        let url = format!("{}PROTECTED/file.txt", server.url());
-        let resp = send_with_digest_auth(fetch!(b"DELETE", &url), "user", "pass")?;
-        assert_eq!(resp.status(), 403);
-    } else {
-        let url = format!("{}protected/new.txt", server.url());
+    if !utils::fs_folds_case(server.path()) {
+        return Ok(());
+    }
+    for alias in [
+        "protected/new.txt",
+        "PROTECTED/new.txt",
+        "pRoTeCtEd/new.txt",
+    ] {
+        let url = format!("{}{alias}", server.url());
         let resp =
             send_with_digest_auth(fetch!(b"PUT", &url).body(b"abc".to_vec()), "user", "pass")?;
-        assert_eq!(resp.status(), 201);
+        assert_eq!(resp.status(), 403, "alias `{alias}` was not guarded");
     }
+    let url = format!("{}PROTECTED/file.txt", server.url());
+    let resp = send_with_digest_auth(fetch!(b"DELETE", &url), "user", "pass")?;
+    assert_eq!(resp.status(), 403);
 
     Ok(())
 }
@@ -787,70 +882,6 @@ fn colon_is_allowed_in_unix_file_names(server: TestServer) -> Result<(), Error> 
     let resp = fetch!(b"GET", &url).send()?;
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.bytes()?.as_ref(), b"colon-ok");
-    Ok(())
-}
-
-/// On Windows requests using an NTFS 8.3 short-name alias are rejected before
-/// authorization instead of being resolved to the configured long name.
-#[cfg(windows)]
-#[rstest]
-fn auth_alias_windows_short_name(
-    #[with(&["--auth", "user:pass@/:rw,/supersecretstorage:ro", "-A"])] server: TestServer,
-) -> Result<(), Error> {
-    let dir = server.path().join("supersecretstorage");
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join("file.txt"), "TOP SECRET")?;
-
-    let Some(short) = utils::short_name(&dir) else {
-        // 8.3 name generation is disabled for this volume
-        return Ok(());
-    };
-
-    let url = format!("{}{short}/new.txt", server.url());
-    let resp = send_with_digest_auth(fetch!(b"PUT", &url).body(b"abc".to_vec()), "user", "pass")?;
-    assert_eq!(resp.status(), 400);
-    assert_eq!(error_code(&resp), Some("invalid-path"));
-    assert!(!dir.join("new.txt").exists());
-
-    let url = format!("{}{short}/file.txt", server.url());
-    let resp = send_with_digest_auth(fetch!(b"GET", &url), "user", "pass")?;
-    assert_eq!(resp.status(), 400);
-    assert_eq!(error_code(&resp), Some("invalid-path"));
-    Ok(())
-}
-
-/// A WebDAV destination using an NTFS 8.3 short-name alias must be rejected.
-#[cfg(windows)]
-#[rstest]
-fn auth_windows_short_name_destination(
-    #[with(&["--auth", "user:pass@/:rw,/supersecretstorage:ro", "-A"])] server: TestServer,
-) -> Result<(), Error> {
-    let dir = server.path().join("supersecretstorage");
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join("file.txt"), "TOP SECRET")?;
-    std::fs::write(server.path().join("test.txt"), "origin")?;
-
-    let Some(short) = utils::short_name(&dir) else {
-        return Ok(());
-    };
-    let dest = format!("{}{short}/file.txt", server.url());
-    let origin = format!("{}test.txt", server.url());
-
-    let resp = send_with_digest_auth(
-        fetch!(b"MOVE", &origin).header("Destination", &dest),
-        "user",
-        "pass",
-    )?;
-    assert_eq!(resp.status(), 400);
-    assert_eq!(error_code(&resp), Some("invalid-destination"));
-
-    let resp = send_with_digest_auth(
-        fetch!(b"COPY", &origin).header("Destination", &dest),
-        "user",
-        "pass",
-    )?;
-    assert_eq!(resp.status(), 400);
-    assert_eq!(error_code(&resp), Some("invalid-destination"));
     Ok(())
 }
 

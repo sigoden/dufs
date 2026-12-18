@@ -118,21 +118,19 @@ pub fn fs_folds_case(path: &std::path::Path) -> bool {
 
 #[cfg(windows)]
 #[allow(dead_code)]
-pub fn short_name(path: &std::path::Path) -> Option<String> {
+pub fn junction_dir(link: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
     let output = std::process::Command::new("cmd")
-        .arg("/C")
-        .arg(format!("for %I in (\"{}\") do @echo %~sI", path.display()))
-        .output()
-        .ok()?;
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()?;
     if !output.status.success() {
-        return None;
+        return Err(std::io::Error::other(format!(
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
     }
-    let short = String::from_utf8(output.stdout).ok()?;
-    let name = std::path::Path::new(short.trim())
-        .file_name()?
-        .to_str()?
-        .to_string();
-    name.contains('~').then_some(name)
+    Ok(())
 }
 
 #[allow(dead_code)]

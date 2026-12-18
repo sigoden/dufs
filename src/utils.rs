@@ -1,5 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 use headers::LastModified;
+use unicode_casefold::UnicodeCaseFold;
 use unicode_normalization::UnicodeNormalization;
 
 #[cfg(feature = "tls")]
@@ -101,60 +102,26 @@ pub fn is_windows_reserved_name(value: &str) -> bool {
     )
 }
 
-/// Conservative key under which two names could refer to the same directory
-/// entry on a case-insensitive or normalization-insensitive filesystem.
+/// Best-effort key for detecting common name collisions in configuration and
+/// archive paths.
+///
+/// This is not a complete model of any filesystem's name lookup rules and is
+/// not used to authorize requests. Filesystems also fold or normalize names in
+/// ways not represented here (for example ext4/f2fs casefold removal of
+/// Default_Ignorable_Code_Point characters), and those limits are documented
+/// in SECURITY.md.
 pub fn name_collision_key(value: &str) -> String {
-    value
-        .nfc()
-        .collect::<String>()
-        .to_lowercase()
-        .trim_end_matches(['.', ' '])
-        .to_string()
+    let normalized: String = value.nfc().collect();
+    let folded: String = normalized.as_str().case_fold().collect();
+    let normalized: String = folded.nfc().collect();
+    normalized.trim_end_matches(['.', ' ']).to_string()
 }
 
-/// Whether two path component names could collide on a filesystem dufs may
-/// serve. Used to reject ambiguous authorization rules and duplicate archive
-/// entries without trying to model every filesystem's lookup rules.
+/// Whether two path component names may collide under the best-effort key
+/// above. Used to reject obviously ambiguous authorization rules and duplicate
+/// archive entries; it is not a security boundary for filesystem aliases.
 pub fn names_conflict(a: &str, b: &str) -> bool {
     a == b || name_collision_key(a) == name_collision_key(b) || a.eq_ignore_ascii_case(b)
-}
-
-/// Whether `relative_path` resolves through a Windows 8.3 short-name alias.
-///
-/// Windows generates 8.3 short names containing `~` for entries whose long name
-/// is not already 8.3-compatible. dufs rejects requests using such aliases
-/// instead of relying on filesystem canonicalization to map them back to the
-/// configured rule. A real long name containing `~` is still allowed: each
-/// existing component is checked against its parent directory's actual entry
-/// names, and only a path that exists under a different spelling is rejected.
-pub async fn uses_windows_short_name(root: &Path, relative_path: &str) -> bool {
-    let mut path = root.to_path_buf();
-    for part in relative_path.split('/').filter(|part| !part.is_empty()) {
-        path.push(part);
-        if !part.contains('~') {
-            continue;
-        }
-        let Some(parent) = path.parent() else {
-            continue;
-        };
-        let mut matches_real_entry = false;
-        if let Ok(mut entries) = tokio::fs::read_dir(parent).await {
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                if let Some(name) = entry.file_name().to_str() {
-                    if name == part || name.eq_ignore_ascii_case(part) {
-                        matches_real_entry = true;
-                        break;
-                    }
-                }
-            }
-        }
-        // If the path exists but no directory entry has this name, the lookup
-        // reached it through a short-name alias (or another filesystem alias).
-        if !matches_real_entry && tokio::fs::symlink_metadata(&path).await.is_ok() {
-            return true;
-        }
-    }
-    false
 }
 
 /// Map filesystem entry names into a portable ZIP name space.
@@ -424,6 +391,31 @@ mod tests {
         assert!(names_conflict("café", "cafe\u{301}"));
         assert!(names_conflict("CON", "CON."));
         assert!(!names_conflict("a", "b"));
+        // Full Unicode case folding, not just lowercase()
+        for (a, b) in [
+            ("Σ", "σ"),
+            ("Σ", "ς"),
+            ("σ", "ς"),
+            ("s", "ſ"),
+            ("µ", "μ"),
+            ("µ", "Μ"),
+            ("ß", "ss"),
+            ("ﬀ", "ff"),
+        ] {
+            assert!(names_conflict(a, b), "{a} / {b}");
+            assert_eq!(name_collision_key(a), name_collision_key(b), "{a} / {b}");
+        }
+    }
+
+    #[test]
+    fn test_archive_path_mapper_casefold_dedupes() {
+        let mut mapper = ArchivePathMapper::new();
+        assert_eq!(mapper.map_entry("Σ", false), "Σ");
+        assert_eq!(mapper.map_entry("ς", false), "ς~1");
+        assert_eq!(mapper.map_entry("s", false), "s");
+        assert_eq!(mapper.map_entry("ſ", false), "ſ~1");
+        assert_eq!(mapper.map_entry("µ", false), "µ");
+        assert_eq!(mapper.map_entry("μ", false), "μ~1");
     }
 
     #[test]

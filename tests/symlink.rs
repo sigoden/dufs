@@ -64,6 +64,156 @@ fn external_symlinks(
     Ok(())
 }
 
+/// The toolchain must classify a directory junction as a reparse-point link;
+/// dufs relies on `FileType::is_symlink()` to detect and restrict such entries.
+#[cfg(windows)]
+#[test]
+fn junction_is_reported_as_symlink() -> Result<(), Error> {
+    let dir = assert_fs::TempDir::new()?;
+    let target = dir.path().join("target");
+    std::fs::create_dir_all(&target)?;
+    std::fs::write(target.join("keep.txt"), "KEEP")?;
+    let link = dir.path().join("link");
+    utils::junction_dir(&link, &target)?;
+
+    let meta = std::fs::symlink_metadata(&link)?;
+    use std::os::windows::fs::FileTypeExt;
+    assert!(meta.file_type().is_symlink());
+    assert!(meta.file_type().is_symlink_dir());
+    Ok(())
+}
+
+/// A junction to a directory outside the root is hidden from listings and is
+/// not followed unless external links are explicitly enabled.
+#[cfg(windows)]
+#[rstest]
+fn junction_external_denied(server: TestServer, tmpdir: TempDir) -> Result<(), Error> {
+    let link = server.path().join("external-junction");
+    utils::junction_dir(&link, tmpdir.path())?;
+
+    let resp = fetch!(
+        b"GET",
+        format!("{}external-junction/test.txt", server.url())
+    )
+    .send()?;
+    assert_eq!(resp.status(), 404);
+
+    let resp = fetch!(b"GET", server.url()).send()?;
+    assert_eq!(resp.status(), 200);
+    let paths = utils::retrieve_index_paths(&resp.text()?);
+    assert!(!paths.contains(&"external-junction/".to_string()));
+    Ok(())
+}
+
+/// Access through a junction must be authorized against its canonical target,
+/// just like a symbolic link.
+#[cfg(windows)]
+#[rstest]
+fn junction_target_permissions(
+    #[with(&["--auth", "alice:alice@/public:rw,/public/locked:ro", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir_all(server.path().join("public/locked"))?;
+    std::fs::write(server.path().join("public/locked/secret.txt"), "PROTECTED")?;
+    utils::junction_dir(
+        &server.path().join("public").join("linkdir"),
+        &server.path().join("public").join("locked"),
+    )?;
+
+    let resp = fetch!(b"GET", format!("{}public/linkdir/secret.txt", server.url()))
+        .basic_auth("alice", Some("alice"))
+        .send()?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text()?, "PROTECTED");
+
+    let resp = fetch!(b"PUT", format!("{}public/linkdir/secret.txt", server.url()))
+        .basic_auth("alice", Some("alice"))
+        .body("hacked")
+        .send()?;
+    assert_eq!(resp.status(), 403);
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("public/locked/secret.txt"))?,
+        "PROTECTED"
+    );
+    Ok(())
+}
+
+/// `MOVE` must treat a junction like a link entry: it refuses to move the
+/// junction to another directory and to move a directory containing one.
+#[cfg(windows)]
+#[rstest]
+fn move_junction_with_restrictions(
+    #[with(&["--auth", "alice:alice@/public:rw,/target:rw", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir_all(server.path().join("target"))?;
+    std::fs::write(server.path().join("target/keep.txt"), "KEEP")?;
+    std::fs::create_dir_all(server.path().join("public/other"))?;
+    std::fs::create_dir_all(server.path().join("public/container"))?;
+    utils::junction_dir(
+        &server.path().join("public").join("link"),
+        &server.path().join("target"),
+    )?;
+    utils::junction_dir(
+        &server.path().join("public").join("container").join("link"),
+        &server.path().join("target"),
+    )?;
+
+    let resp = fetch!(b"MOVE", format!("{}public/link", server.url()))
+        .basic_auth("alice", Some("alice"))
+        .header(
+            "Destination",
+            format!("{}public/other/renamed", server.url()),
+        )
+        .send()?;
+    assert_eq!(resp.status(), 403);
+    assert!(server.path().join("public/link").exists());
+    assert!(!server.path().join("public/other/renamed").exists());
+
+    let resp = fetch!(b"MOVE", format!("{}public/container", server.url()))
+        .basic_auth("alice", Some("alice"))
+        .header("Destination", format!("{}public/container2", server.url()))
+        .send()?;
+    assert_eq!(resp.status(), 403);
+    assert!(server.path().join("public/container").is_dir());
+    assert!(!server.path().join("public/container2").exists());
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("target/keep.txt"))?,
+        "KEEP"
+    );
+    Ok(())
+}
+
+/// Deleting a junction or a directory containing it must unlink the junction
+/// without following it into the target directory.
+#[cfg(windows)]
+#[rstest]
+fn delete_junction_does_not_follow_target(
+    #[with(&["--allow-delete"])] server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir_all(server.path().join("target"))?;
+    std::fs::write(server.path().join("target/keep.txt"), "KEEP")?;
+    std::fs::create_dir_all(server.path().join("container"))?;
+    let target = server.path().join("target");
+    utils::junction_dir(&server.path().join("direct-link"), &target)?;
+    utils::junction_dir(&server.path().join("container").join("link"), &target)?;
+
+    let resp = fetch!(b"DELETE", format!("{}direct-link", server.url())).send()?;
+    assert_eq!(resp.status(), 204);
+    assert!(!server.path().join("direct-link").exists());
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("target/keep.txt"))?,
+        "KEEP"
+    );
+
+    let resp = fetch!(b"DELETE", format!("{}container", server.url())).send()?;
+    assert_eq!(resp.status(), 204);
+    assert!(!server.path().join("container").exists());
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("target/keep.txt"))?,
+        "KEEP"
+    );
+    Ok(())
+}
+
 /// A link must not grant more permission than its canonical target. This covers
 /// links to a restricted directory, to a file inside it, and to a subdirectory.
 #[cfg(unix)]
@@ -100,6 +250,77 @@ fn symlink_target_permissions(
     );
     assert!(!server.path().join("public/locked/w1.txt").exists());
     assert!(!server.path().join("public/locked/sub/w2.txt").exists());
+    Ok(())
+}
+
+/// A rule configured for a symlink name must not authorize the link's target
+/// merely because the two names are filesystem alias-shaped.
+#[cfg(unix)]
+#[rstest]
+fn symlink_rule_does_not_authorize_target(
+    #[with(&["--auth", "alice:alice@/:ro,/Link:rw", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir_all(server.path().join("actual"))?;
+    symlink_file("actual", server.path().join("Link"))?;
+
+    let resp = fetch!(b"PUT", format!("{}actual/new.txt", server.url()))
+        .basic_auth("alice", Some("alice"))
+        .body("hacked")
+        .send()?;
+    assert_eq!(resp.status(), 403);
+    assert!(!server.path().join("actual/new.txt").exists());
+    Ok(())
+}
+
+/// An index-only target that is actually a regular file must stay denied when
+/// reached through a symlink.
+#[cfg(unix)]
+#[rstest]
+fn symlink_to_indexonly_file_denied(
+    #[with(&["--auth", "alice:alice@/public:rw,/locked/secret/inner:ro", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir_all(server.path().join("public"))?;
+    std::fs::create_dir_all(server.path().join("locked"))?;
+    std::fs::write(server.path().join("locked/secret"), "SECRET")?;
+    symlink_file("../locked/secret", server.path().join("public/link"))?;
+
+    let resp = fetch!(b"GET", format!("{}public/link", server.url()))
+        .basic_auth("alice", Some("alice"))
+        .send()?;
+    assert_eq!(resp.status(), 403);
+    let resp = fetch!(b"GET", format!("{}locked/secret", server.url()))
+        .basic_auth("alice", Some("alice"))
+        .send()?;
+    assert_eq!(resp.status(), 403);
+    Ok(())
+}
+
+/// Moving a symlink whose target has restricted descendants, or moving a
+/// directory containing a symlink, is refused even within the same parent.
+#[cfg(unix)]
+#[rstest]
+fn move_symlink_with_restricted_target_or_container_denied(
+    #[with(&["--auth", "alice:alice@/public:rw,/target:rw,/target/rochild:ro", "-A"])]
+    server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir_all(server.path().join("public/container"))?;
+    std::fs::create_dir_all(server.path().join("target/rochild"))?;
+    symlink_file("../target", server.path().join("public/link"))?;
+    symlink_file("../../target", server.path().join("public/container/link"))?;
+
+    let resp = fetch!(b"MOVE", format!("{}public/link", server.url()))
+        .basic_auth("alice", Some("alice"))
+        .header("Destination", format!("{}public/renamed", server.url()))
+        .send()?;
+    assert_eq!(resp.status(), 403);
+    assert!(server.path().join("public/link").is_symlink());
+
+    let resp = fetch!(b"MOVE", format!("{}public/container", server.url()))
+        .basic_auth("alice", Some("alice"))
+        .header("Destination", format!("{}public/container2", server.url()))
+        .send()?;
+    assert_eq!(resp.status(), 403);
+    assert!(server.path().join("public/container").is_dir());
     Ok(())
 }
 
