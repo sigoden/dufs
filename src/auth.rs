@@ -367,15 +367,20 @@ impl AccessControl {
             .is_some()
     }
 
-    /// Whether `user` may read `path` according to the complete rule tree.
+    /// Whether `user` may perform `method` on the regular file at `path`,
+    /// including the canonical target of a symbolic link when that target is
+    /// inside the served root.
     ///
-    /// Unlike [`Self::guard`], the check is not scoped to the request path. It
-    /// is used for files that are served implicitly, such as the index file
-    /// rendered for a directory request or used as the SPA fallback. A share
-    /// token's path scope is intentionally not re-applied here: the token
-    /// scopes the requested route, while the index file is part of that
-    /// route's response.
-    pub async fn can_read(&self, user: Option<&str>, path: &str, root: &Path) -> bool {
+    /// Unlike [`Self::can_access`], an index-only node is rejected: it grants
+    /// traversal through intermediate path components, not permission to read
+    /// or otherwise operate on a regular file that happens to have that name.
+    pub async fn can_access_file(
+        &self,
+        user: Option<&str>,
+        path: &str,
+        method: &Method,
+        root: &Path,
+    ) -> bool {
         if self.empty {
             return true;
         }
@@ -389,9 +394,21 @@ impl AccessControl {
                 None => return false,
             },
         };
-        self.guard_with_target(access_paths, path, &Method::GET, root)
+        self.guard_with_target(access_paths, path, method, root)
             .await
             .is_some_and(|access_paths| !access_paths.perm().indexonly())
+    }
+
+    /// Whether `user` may read `path` according to the complete rule tree.
+    ///
+    /// Unlike [`Self::guard`], the check is not scoped to the request path. It
+    /// is used for files that are served implicitly, such as the index file
+    /// rendered for a directory request or used as the SPA fallback. A share
+    /// token's path scope is intentionally not re-applied here: the token
+    /// scopes the requested route, while the index file is part of that
+    /// route's response.
+    pub async fn can_read(&self, user: Option<&str>, path: &str, root: &Path) -> bool {
+        self.can_access_file(user, path, &Method::GET, root).await
     }
 
     pub fn generate_token(

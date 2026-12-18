@@ -288,6 +288,21 @@ impl Server {
                 .iter()
                 .any(|v| v.as_str() == req_path)
             {
+                let file_name = get_file_name(&self.args.serve_path);
+                let root = self
+                    .args
+                    .serve_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new(""));
+                if !self
+                    .args
+                    .auth
+                    .can_access_file(user.as_deref(), file_name, &method, root)
+                    .await
+                {
+                    DufsErrorCode::Forbidden.respond(&mut res);
+                    return Ok(res);
+                }
                 self.handle_send_file(&self.args.serve_path, headers, head_only, &mut res)
                     .await?;
             } else {
@@ -407,7 +422,9 @@ impl Server {
                         .await?;
                     }
                 } else if is_file {
-                    if has_query_flag(&query_params, "json") {
+                    if access_paths.perm().indexonly() {
+                        DufsErrorCode::Forbidden.respond(&mut res);
+                    } else if has_query_flag(&query_params, "json") {
                         self.handle_file_json(
                             path,
                             head_only,
@@ -552,6 +569,10 @@ impl Server {
                         )
                         .await?;
                     } else if is_file {
+                        if access_paths.perm().indexonly() {
+                            DufsErrorCode::Forbidden.respond(&mut res);
+                            return Ok(res);
+                        }
                         if !check_preconditions_for_meta(headers, meta.as_ref(), &mut res) {
                             return Ok(res);
                         }
@@ -2500,12 +2521,12 @@ fn set_content_disposition(res: &mut Response, inline: bool, filename: &str) -> 
             }
         })
         .collect();
+    let quoted = filename.replace('\\', "\\\\").replace('"', "\\\"");
     let value = if filename.is_ascii() {
-        HeaderValue::from_str(&format!("{kind}; filename=\"{filename}\"",))?
+        HeaderValue::from_str(&format!("{kind}; filename=\"{quoted}\"",))?
     } else {
         HeaderValue::from_str(&format!(
-            "{kind}; filename=\"{}\"; filename*=UTF-8''{}",
-            filename,
+            "{kind}; filename=\"{quoted}\"; filename*=UTF-8''{}",
             encode_uri(&filename),
         ))?
     };

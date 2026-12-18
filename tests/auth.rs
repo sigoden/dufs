@@ -359,6 +359,26 @@ fn auth_partial_index(
 }
 
 #[rstest]
+fn index_only_regular_file_is_not_readable(
+    #[with(&["--auth", "user:pass@/test.txt/child:ro", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    for (method, path, expected) in [
+        ("GET", "test.txt", 403),
+        ("HEAD", "test.txt", 403),
+        ("GET", "test.txt?json", 403),
+        ("GET", "test.txt?hash", 403),
+        ("PROPFIND", "test.txt", 403),
+    ] {
+        let url = format!("{}{path}", server.url());
+        let request = reqwest::blocking::Client::new()
+            .request(reqwest::Method::from_bytes(method.as_bytes())?, &url);
+        let resp = send_with_digest_auth(request, "user", "pass")?;
+        assert_eq!(resp.status(), expected, "{method} {path}");
+    }
+    Ok(())
+}
+
+#[rstest]
 fn no_auth_propfind_dir(
     #[with(&["--auth", "admin:admin@/:rw", "--auth", "@/dir-assets", "-A"])] server: TestServer,
 ) -> Result<(), Error> {
