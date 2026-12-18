@@ -1049,6 +1049,30 @@ fn token_auth_cannot_renew(
 }
 
 #[rstest]
+fn token_auth_only_generates_for_get_and_head(
+    #[with(&["-a", "user:pass@/:rw"])] server: TestServer,
+) -> Result<(), Error> {
+    let url = format!("{}index.html?tokengen", server.url());
+
+    let resp = fetch!(b"OPTIONS", &url)
+        .basic_auth("user", Some("pass"))
+        .send()?;
+    assert_eq!(resp.status(), 401);
+
+    let resp = fetch!(b"POST", &url)
+        .basic_auth("user", Some("pass"))
+        .send()?;
+    assert_eq!(resp.status(), 401);
+
+    let resp = fetch!(b"GET", &url)
+        .basic_auth("user", Some("pass"))
+        .send()?;
+    assert_eq!(resp.status(), 200);
+    assert!(!resp.text()?.is_empty());
+    Ok(())
+}
+
+#[rstest]
 fn auth_digest_malformed_header(
     #[with(&["--auth", "user:pass@/:rw", "-A"])] server: TestServer,
 ) -> Result<(), Error> {

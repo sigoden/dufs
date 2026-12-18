@@ -277,7 +277,10 @@ impl Server {
         if has_query_flag(&query_params, "tokengen") {
             // A share token must not be able to mint another token, otherwise a
             // short-lived link could be renewed forever regardless of expiry.
-            if via_token {
+            // Token generation is only meaningful for GET/HEAD; other methods
+            // must not reach the handler, especially OPTIONS whose auth path
+            // intentionally skips ACL resolution.
+            if via_token || (method != Method::GET && method != Method::HEAD) {
                 self.auth_reject(&mut res, false)?;
                 return Ok(res);
             }
