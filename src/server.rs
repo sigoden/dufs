@@ -6,8 +6,9 @@ use crate::error::DufsErrorCode;
 use crate::http_utils::{body_full, drain_or_close_body, IncomingStream, LengthLimitedStream};
 use crate::noscript::{detect_noscript, generate_noscript_html};
 use crate::utils::{
-    contains_ntfs_stream_syntax, decode_uri, encode_uri, get_file_name, glob, join_within,
-    parse_range, to_last_modified, try_get_file_name, uses_windows_short_name,
+    contains_ntfs_stream_syntax, decode_uri, encode_uri, get_file_name, glob,
+    is_valid_new_component, join_within, parse_range, to_last_modified, try_get_file_name,
+    uses_windows_short_name, ArchivePathMapper,
 };
 use crate::Args;
 
@@ -37,6 +38,7 @@ use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs::Metadata;
 use std::io::SeekFrom;
 use std::net::SocketAddr;
@@ -64,6 +66,12 @@ const INDEX_NAME: &str = "index.html";
 const BUF_SIZE: usize = 65536;
 const HEALTH_CHECK_PATH: &str = "__dufs__/health";
 pub const MAX_SUBPATHS_COUNT: u64 = 1000;
+
+enum FsPathResolution {
+    Found(PathBuf),
+    Alias,
+    Invalid,
+}
 
 pub struct Server {
     args: Args,
@@ -311,14 +319,17 @@ impl Server {
             }
             return Ok(res);
         }
-        let path = match self.join_path(&relative_path) {
-            Some(v) => v,
-            None => {
+        let path = match self.resolve_fs_path(&relative_path).await {
+            FsPathResolution::Found(path) => path,
+            FsPathResolution::Alias => {
                 DufsErrorCode::Forbidden.respond(&mut res);
                 return Ok(res);
             }
+            FsPathResolution::Invalid => {
+                DufsErrorCode::InvalidPath.respond(&mut res);
+                return Ok(res);
+            }
         };
-
         let path = path.as_path();
 
         let meta = fs::metadata(path).await.ok();
@@ -1803,9 +1814,13 @@ impl Server {
             }
         };
 
-        let dest = match self.join_path(&dest_path) {
-            Some(dest) => dest,
-            None => {
+        let dest = match self.resolve_fs_path(&dest_path).await {
+            FsPathResolution::Found(dest) => dest,
+            FsPathResolution::Alias => {
+                DufsErrorCode::Forbidden.respond(res);
+                return None;
+            }
+            FsPathResolution::Invalid => {
                 DufsErrorCode::InvalidDestination.respond(res);
                 return None;
             }
@@ -1821,18 +1836,28 @@ impl Server {
     }
 
     fn resolve_path(&self, path: &str) -> Option<String> {
-        let path = decode_uri(path)?;
         let path = path.trim_matches('/');
         let mut parts = vec![];
-        for comp in Path::new(path).components() {
-            if let Component::Normal(v) = comp {
-                let v = v.to_string_lossy();
-                if contains_ntfs_stream_syntax(&v) {
+        if !path.is_empty() {
+            for raw in path.split('/') {
+                if raw.is_empty() {
+                    continue;
+                }
+                let segment = decode_uri(raw)?;
+                if segment.is_empty()
+                    || segment == "."
+                    || segment == ".."
+                    || segment.contains(['/', '\0'])
+                {
                     return None;
                 }
-                parts.push(v);
-            } else {
-                return None;
+                if cfg!(windows) && (segment.contains('\\') || !is_valid_new_component(&segment)) {
+                    return None;
+                }
+                if contains_ntfs_stream_syntax(&segment) {
+                    return None;
+                }
+                parts.push(segment.into_owned());
             }
         }
         let new_path = parts.join("/");
@@ -1848,16 +1873,49 @@ impl Server {
             .map(|v| v.trim_matches('/').to_string())
     }
 
-    fn join_path(&self, path: &str) -> Option<PathBuf> {
-        if path.is_empty() {
-            return Some(self.args.serve_path.clone());
+    /// Resolve a relative request path against the filesystem by matching each
+    /// existing component exactly against its parent directory's entries.
+    ///
+    /// Operating system path lookup folds case, strips trailing dots/spaces,
+    /// expands 8.3 names, interprets `:` streams and normalizes Unicode. Those
+    /// aliases must never decide which authorization rule applies. Matching
+    /// the real directory entry name first means an alias spelling is rejected
+    /// instead of silently resolved. Missing tail components are kept for
+    /// creation (upload/MKCOL/MOVE/COPY), after validating that creating such a
+    /// name cannot be rewritten into another entry by the platform.
+    async fn resolve_fs_path(&self, relative: &str) -> FsPathResolution {
+        let mut path = self.args.serve_path.clone();
+        if relative.is_empty() {
+            return FsPathResolution::Found(path);
         }
-        let path = if cfg!(windows) {
-            path.replace('/', "\\")
-        } else {
-            path.to_string()
-        };
-        join_within(&self.args.serve_path, &path)
+        for part in relative.split('/') {
+            if part.is_empty() {
+                continue;
+            }
+            let mut exact_name: Option<std::ffi::OsString> = None;
+            if let Ok(mut entries) = fs::read_dir(&path).await {
+                while let Ok(Some(entry)) = entries.next_entry().await {
+                    let name = entry.file_name();
+                    if name.as_os_str() == OsStr::new(part) {
+                        exact_name = Some(name);
+                        break;
+                    }
+                }
+            }
+            if let Some(name) = exact_name {
+                path.push(name);
+                continue;
+            }
+            if !is_valid_new_component(part) {
+                return FsPathResolution::Invalid;
+            }
+            let candidate = path.join(part);
+            if fs::symlink_metadata(&candidate).await.is_ok() {
+                return FsPathResolution::Alias;
+            }
+            path.push(part);
+        }
+        FsPathResolution::Found(path)
     }
 
     /// Path components of `path` relative to the served root, used to resolve
@@ -2082,6 +2140,9 @@ impl Server {
             PathType::Dir | PathType::SymlinkDir => None,
         };
         let rel_path = path.strip_prefix(base_path)?;
+        if rel_path.to_str().is_none() {
+            return Ok(None);
+        }
         let name = normalize_path(rel_path);
         Ok(Some(PathItem {
             path_type,
@@ -2425,8 +2486,9 @@ async fn zip_dir<W: AsyncWrite + Unpin>(
     );
     pin_mut!(entries);
     let mut zip = ZipWriter::new(&mut *writer).with_compression_level(compression);
+    let mut names = ArchivePathMapper::new();
     while let Some(zip_path) = futures_util::StreamExt::next(&mut entries).await {
-        let filename = match zip_path
+        let relative = match zip_path
             .strip_prefix(dir)
             .ok()
             .and_then(|v| v.to_str())
@@ -2441,7 +2503,12 @@ async fn zip_dir<W: AsyncWrite + Unpin>(
             Ok(v) => v,
             Err(_) => continue,
         };
-        if meta.is_dir() {
+        let is_dir = meta.is_dir();
+        let filename = names.map_entry(&relative, is_dir);
+        if filename.is_empty() {
+            continue;
+        }
+        if is_dir {
             let options = EntryOptions::from_path_following(&zip_path).await?;
             zip.add_directory(&filename, &options).await?;
         } else {
@@ -2709,6 +2776,12 @@ where
                 let entry_path = entry.path();
                 let base_name = get_file_name(entry_path);
                 let is_dir = entry.file_type().is_dir();
+                if entry.file_name().to_str().is_none() {
+                    if is_dir {
+                        it.skip_current_dir();
+                    }
+                    continue;
+                }
                 if is_hidden(&hidden, base_name, is_dir) {
                     if is_dir {
                         it.skip_current_dir();
@@ -2738,11 +2811,17 @@ where
                 // links themselves. Without this, an archive or search could read
                 // through the alias and bypass path rules.
                 if auth.has_rules() {
-                    let rel_path = entry_path
+                    let Some(rel_path) = entry_path
                         .strip_prefix(&serve_path)
                         .ok()
+                        .and_then(|v| v.to_str())
                         .map(normalize_path)
-                        .unwrap_or_default();
+                    else {
+                        if is_dir {
+                            it.skip_current_dir();
+                        }
+                        continue;
+                    };
                     if !auth
                         .can_access(user.as_deref(), &rel_path, &Method::GET, &serve_path)
                         .await

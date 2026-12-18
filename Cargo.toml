@@ -53,6 +53,7 @@ pin-project-lite = "0.2"
 sha2 = "0.11.1"
 ed25519-dalek = "3.0.0"
 hex = "0.4.3"
+unicode-normalization = "0.1"
 
 [features]
 default = ["tls"]

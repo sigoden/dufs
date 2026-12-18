@@ -1,10 +1,12 @@
 use anyhow::{anyhow, Context, Result};
 use headers::LastModified;
+use unicode_normalization::UnicodeNormalization;
 
 #[cfg(feature = "tls")]
 use rustls_pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use std::{
     borrow::Cow,
+    collections::{HashMap, HashSet},
     path::{Component, Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -51,6 +53,72 @@ pub fn contains_ntfs_stream_syntax(value: &str) -> bool {
     cfg!(windows) && value.contains(':')
 }
 
+/// Whether a single path component is safe to create on the current platform.
+///
+/// Existing directory entries are matched exactly by the caller instead. This
+/// check only applies to names that do not exist yet, where Win32 would
+/// otherwise silently rewrite the name (`foo.` -> `foo`), address a device
+/// (`NUL`) or treat a colon as an alternate data stream.
+pub fn is_valid_new_component(value: &str) -> bool {
+    if value.is_empty() || value == "." || value == ".." || value.contains('\0') {
+        return false;
+    }
+    if !cfg!(windows) {
+        return true;
+    }
+    if value.contains(['\\', '/', ':', '<', '>', '"', '|', '?', '*']) {
+        return false;
+    }
+    if value.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    if value.ends_with('.') || value.ends_with(' ') {
+        return false;
+    }
+    !is_windows_reserved_name(value)
+}
+
+/// Whether a name is a Win32 reserved device name, with or without extension.
+pub fn is_windows_reserved_name(value: &str) -> bool {
+    let stem = value
+        .split('.')
+        .next()
+        .unwrap_or(value)
+        .trim_end_matches(' ');
+    let stem = stem.to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    let rest = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"));
+    matches!(
+        rest,
+        Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+    )
+}
+
+/// Conservative key under which two names could refer to the same directory
+/// entry on a case-insensitive or normalization-insensitive filesystem.
+pub fn name_collision_key(value: &str) -> String {
+    value
+        .nfc()
+        .collect::<String>()
+        .to_lowercase()
+        .trim_end_matches(['.', ' '])
+        .to_string()
+}
+
+/// Whether two path component names could collide on a filesystem dufs may
+/// serve. Used to reject ambiguous authorization rules and duplicate archive
+/// entries without trying to model every filesystem's lookup rules.
+pub fn names_conflict(a: &str, b: &str) -> bool {
+    a == b || name_collision_key(a) == name_collision_key(b) || a.eq_ignore_ascii_case(b)
+}
+
 /// Whether `relative_path` resolves through a Windows 8.3 short-name alias.
 ///
 /// Windows generates 8.3 short names containing `~` for entries whose long name
@@ -60,9 +128,6 @@ pub fn contains_ntfs_stream_syntax(value: &str) -> bool {
 /// existing component is checked against its parent directory's actual entry
 /// names, and only a path that exists under a different spelling is rejected.
 pub async fn uses_windows_short_name(root: &Path, relative_path: &str) -> bool {
-    if !cfg!(windows) {
-        return false;
-    }
     let mut path = root.to_path_buf();
     for part in relative_path.split('/').filter(|part| !part.is_empty()) {
         path.push(part);
@@ -90,6 +155,115 @@ pub async fn uses_windows_short_name(root: &Path, relative_path: &str) -> bool {
         }
     }
     false
+}
+
+/// Map filesystem entry names into a portable ZIP name space.
+///
+/// Raw Unix names can contain backslashes, colons, control characters and
+/// trailing dots; extractors on Windows would turn those into separators,
+/// alternate data streams, device names or silently rewritten names. Names
+/// that collide under Unicode normalization/case folding would overwrite each
+/// other on common extractor filesystems. Unsafe bytes are percent-encoded and
+/// collisions are given a deterministic suffix.
+pub struct ArchivePathMapper {
+    dirs: HashMap<String, String>,
+    used: HashSet<String>,
+}
+
+impl ArchivePathMapper {
+    pub fn new() -> Self {
+        let mut dirs = HashMap::new();
+        dirs.insert(String::new(), String::new());
+        Self {
+            dirs,
+            used: HashSet::new(),
+        }
+    }
+
+    pub fn map_entry(&mut self, relative: &str, is_dir: bool) -> String {
+        let relative = relative.trim_matches('/');
+        if relative.is_empty() {
+            return String::new();
+        }
+        if is_dir {
+            return self.map_dir(relative);
+        }
+        let parent_rel = relative.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+        let leaf = relative.rsplit('/').next().unwrap_or(relative);
+        let parent = self.map_dir(parent_rel);
+        let leaf = archive_safe_component(leaf);
+        self.unique_name(&parent, &leaf)
+    }
+
+    fn map_dir(&mut self, relative: &str) -> String {
+        if let Some(existing) = self.dirs.get(relative) {
+            return existing.clone();
+        }
+        let parent_rel = relative.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+        let leaf = relative.rsplit('/').next().unwrap_or(relative);
+        let parent = self.map_dir(parent_rel);
+        let leaf = archive_safe_component(leaf);
+        let mapped = self.unique_name(&parent, &leaf);
+        self.dirs.insert(relative.to_string(), mapped.clone());
+        mapped
+    }
+
+    fn unique_name(&mut self, parent: &str, leaf: &str) -> String {
+        let mut candidate = join_archive_path(parent, leaf);
+        let mut index = 1;
+        while !self.used.insert(name_collision_key(&candidate)) {
+            candidate = join_archive_path(parent, &format!("{leaf}~{index}"));
+            index += 1;
+        }
+        candidate
+    }
+}
+
+pub fn join_archive_path(parent: &str, leaf: &str) -> String {
+    if parent.is_empty() {
+        leaf.to_string()
+    } else {
+        format!("{parent}/{leaf}")
+    }
+}
+
+pub fn archive_safe_component(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let trailing_start = chars
+        .iter()
+        .rposition(|c| *c != '.' && *c != ' ')
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let mut output = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        let unsafe_char =
+            matches!(c, '\\' | ':' | '/' | '<' | '>' | '"' | '|' | '?' | '*') || c.is_control();
+        let edge_dot_or_space = (c == '.' || c == ' ') && (i == 0 || i >= trailing_start);
+        if unsafe_char || edge_dot_or_space || c == '%' {
+            let mut buf = [0u8; 4];
+            for byte in c.encode_utf8(&mut buf).as_bytes() {
+                output.push_str(&format!("%{byte:02X}"));
+            }
+        } else {
+            output.push(c);
+        }
+    }
+    if output.is_empty() || output == "." || output == ".." {
+        output = "%2E".repeat(output.len().max(1));
+    }
+    if is_windows_reserved_name(&output) {
+        if let Some(first) = output.chars().next() {
+            let mut buf = [0u8; 4];
+            let encoded = first
+                .encode_utf8(&mut buf)
+                .as_bytes()
+                .iter()
+                .map(|b| format!("%{b:02X}"))
+                .collect::<String>();
+            output = format!("{encoded}{}", &output[first.len_utf8()..]);
+        }
+    }
+    output
 }
 
 pub fn get_file_name(path: &Path) -> &str {
@@ -221,6 +395,48 @@ pub fn is_ipv6_available() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_archive_safe_names() {
+        assert_eq!(archive_safe_component("normal.txt"), "normal.txt");
+        assert_eq!(archive_safe_component("a\\b.txt"), "a%5Cb.txt");
+        assert_eq!(archive_safe_component("a:b"), "a%3Ab");
+        assert_eq!(archive_safe_component("trail."), "trail%2E");
+        assert_eq!(archive_safe_component("CON"), "%43ON");
+        assert_eq!(archive_safe_component("line\nbreak"), "line%0Abreak");
+        assert_eq!(archive_safe_component("100%"), "100%25");
+    }
+
+    #[test]
+    fn test_archive_path_mapper_dedupes() {
+        let mut mapper = ArchivePathMapper::new();
+        assert_eq!(mapper.map_entry("Dir/file.txt", false), "Dir/file.txt");
+        assert_eq!(mapper.map_entry("dir/file.txt", false), "dir~1/file.txt");
+        assert_eq!(mapper.map_entry("DIR", true), "DIR~2");
+        assert_eq!(mapper.map_entry("DIR/x", false), "DIR~2/x");
+        assert_eq!(mapper.map_entry("café", false), "café");
+        assert_eq!(mapper.map_entry("cafe\u{301}", false), "cafe\u{301}~1");
+    }
+
+    #[test]
+    fn test_name_conflicts() {
+        assert!(names_conflict("Foo", "foo"));
+        assert!(names_conflict("café", "cafe\u{301}"));
+        assert!(names_conflict("CON", "CON."));
+        assert!(!names_conflict("a", "b"));
+    }
+
+    #[test]
+    fn test_windows_reserved_name() {
+        for name in [
+            "CON", "con.txt", "NUL", "COM1", "lpt9.log", "COM¹", "CONOUT$",
+        ] {
+            assert!(is_windows_reserved_name(name), "{name}");
+        }
+        for name in ["console", "COM0", "file.txt", "NUL2"] {
+            assert!(!is_windows_reserved_name(name), "{name}");
+        }
+    }
 
     #[test]
     fn test_glob_key() {
