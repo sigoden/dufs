@@ -830,6 +830,9 @@ impl Server {
                 else {
                     continue;
                 };
+                if access.perm.indexonly() && !item.is_dir() {
+                    continue;
+                }
                 self.set_item_access(&mut item, access);
                 paths.push(item);
             }
@@ -1997,6 +2000,12 @@ impl Server {
             else {
                 return;
             };
+            // An index-only regular file is only a traversal node for a
+            // configured descendant rule; direct requests to it are denied,
+            // so do not expose it or its metadata in listings either.
+            if access.perm.indexonly() && !item.is_dir() {
+                return;
+            }
             self.set_item_access(&mut item, access);
             paths.push(item);
         }

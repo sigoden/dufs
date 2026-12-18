@@ -500,6 +500,27 @@ fn index_only_regular_file_is_not_readable(
         let resp = send_with_digest_auth(request, "user", "pass")?;
         assert_eq!(resp.status(), expected, "{method} {path}");
     }
+
+    // The index-only regular file must also stay hidden from listings and
+    // WebDAV discovery, including its metadata.
+    let resp = send_with_digest_auth(
+        fetch!(b"GET", format!("{}?json", server.url())),
+        "user",
+        "pass",
+    )?;
+    assert_eq!(resp.status(), 200);
+    let json: serde_json::Value = serde_json::from_str(&resp.text()?)?;
+    let names: Vec<&str> = json["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["name"].as_str())
+        .collect();
+    assert!(!names.contains(&"test.txt"), "{names:?}");
+
+    let resp = send_with_digest_auth(fetch!(b"PROPFIND", server.url()), "user", "pass")?;
+    assert_eq!(resp.status(), 207);
+    assert!(!resp.text()?.contains("test.txt"));
     Ok(())
 }
 
