@@ -5,6 +5,8 @@ use fixtures::{server, Error, TestServer};
 use predicates::str::contains;
 use reqwest::blocking::ClientBuilder;
 use rstest::rstest;
+use std::io::Read;
+use std::time::Duration;
 
 use crate::fixtures::port;
 
@@ -28,6 +30,34 @@ fn tls_works(#[case] server: TestServer) -> Result<(), Error> {
         .build()?;
     let resp = client.get(server.url()).send()?.error_for_status()?;
     assert_resp_paths!(resp);
+    Ok(())
+}
+
+/// Stalled TLS handshakes are closed by the configured timeout.
+#[rstest]
+fn tls_handshake_timeout(
+    #[with(&[
+        "--tls-cert",
+        "tests/data/cert.pem",
+        "--tls-key",
+        "tests/data/key_pkcs8.pem",
+        "--set",
+        "tls-handshake-timeout=100ms",
+    ])]
+    server: TestServer,
+) -> Result<(), Error> {
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", server.port()))?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut buf = [0u8; 1];
+    match stream.read(&mut buf) {
+        Ok(0) => {}
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::UnexpectedEof
+            ) => {}
+        other => panic!("expected server to close stalled TLS handshake, got {other:?}"),
+    }
     Ok(())
 }
 

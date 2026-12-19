@@ -283,6 +283,9 @@ pub const DEFAULT_DIGEST_AUTH_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 pub const DEFAULT_UPLOAD_CONCURRENCY: usize = 1;
 pub const DEFAULT_EDIT_MAX_SIZE: u64 = 4 * 1024 * 1024;
 pub const DEFAULT_RESUMABLE_UPLOAD_MIN_SIZE: u64 = 20 * 1024 * 1024;
+pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
+pub const DEFAULT_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -365,10 +368,25 @@ pub struct AdvancedSettings {
     pub search_max_entries: usize,
     #[serde(
         default = "default_search_timeout",
-        deserialize_with = "deserialize_search_timeout"
+        deserialize_with = "deserialize_duration_allow_zero"
     )]
     #[default(default_search_timeout())]
     pub search_timeout: Duration,
+    #[serde(default = "default_max_connections")]
+    #[default(default_max_connections())]
+    pub max_connections: usize,
+    #[serde(
+        default = "default_header_read_timeout",
+        deserialize_with = "deserialize_duration_allow_zero"
+    )]
+    #[default(default_header_read_timeout())]
+    pub header_read_timeout: Duration,
+    #[serde(
+        default = "default_tls_handshake_timeout",
+        deserialize_with = "deserialize_duration_allow_zero"
+    )]
+    #[default(default_tls_handshake_timeout())]
+    pub tls_handshake_timeout: Duration,
 }
 
 #[derive(Debug, Deserialize, SmartDefault, PartialEq)]
@@ -701,10 +719,13 @@ Available settings:
   search-max-results=<n>              Max search results returned; 0 for unlimited [default: 0]
   search-max-entries=<n>              Max directory entries visited by a search; 0 for unlimited [default: 0]
   search-timeout=<duration>           Max duration of a search; 0 for unlimited [default: 0]
+  max-connections=<n>                 Max simultaneous connections across all listeners; 0 for unlimited [default: 1024]
+  header-read-timeout=<duration>      Max duration to detect protocol and read HTTP/1 request headers; 0 to disable [default: 30s]
+  tls-handshake-timeout=<duration>    Max duration of TLS handshake; 0 to disable [default: 10s]
 
 Durations use units ms/s/m/h/d and may be combined, e.g. 3d, 8h, 5m30s.
 Sizes use units b/k/m/g/t (1024-based), e.g. 4m, 20m, 1g.
-Set search-max-results, search-max-entries, or search-timeout to 0 to disable that limit.
+Set max-connections, header-read-timeout, tls-handshake-timeout, search-max-results, search-max-entries, or search-timeout to 0 to disable that limit.
 When a configured search limit is reached, the search stops immediately and may return incomplete results."
     );
 }
@@ -746,6 +767,17 @@ fn apply_setting(args: &mut Args, setting: &str) -> Result<()> {
                 .with_context(|| format!("Invalid search-max-entries `{value}`"))?;
         }
         "search-timeout" => args.set.search_timeout = parse_duration_allow_zero(value)?,
+        "max-connections" => {
+            args.set.max_connections = value
+                .parse()
+                .with_context(|| format!("Invalid max-connections `{value}`"))?;
+        }
+        "header-read-timeout" => {
+            args.set.header_read_timeout = parse_duration_allow_zero(value)?;
+        }
+        "tls-handshake-timeout" => {
+            args.set.tls_handshake_timeout = parse_duration_allow_zero(value)?;
+        }
         _ => bail!("Unknown setting `{key}`. Run `dufs --set help` to list available settings"),
     }
     Ok(())
@@ -772,6 +804,12 @@ struct LegacyAdvancedKeys {
     search_max_entries: Option<serde::de::IgnoredAny>,
     #[serde(rename = "search-timeout")]
     search_timeout: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "max-connections")]
+    max_connections: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "header-read-timeout")]
+    header_read_timeout: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "tls-handshake-timeout")]
+    tls_handshake_timeout: Option<serde::de::IgnoredAny>,
 }
 
 fn check_legacy_advanced_keys(contents: &str) -> Result<()> {
@@ -806,6 +844,15 @@ fn check_legacy_advanced_keys(contents: &str) -> Result<()> {
     }
     if legacy.search_timeout.is_some() {
         keys.push("search-timeout");
+    }
+    if legacy.max_connections.is_some() {
+        keys.push("max-connections");
+    }
+    if legacy.header_read_timeout.is_some() {
+        keys.push("header-read-timeout");
+    }
+    if legacy.tls_handshake_timeout.is_some() {
+        keys.push("tls-handshake-timeout");
     }
     if !keys.is_empty() {
         bail!(
@@ -934,7 +981,7 @@ where
     parse_duration(&value).map_err(serde::de::Error::custom)
 }
 
-fn deserialize_search_timeout<'de, D>(deserializer: D) -> Result<Duration, D::Error>
+fn deserialize_duration_allow_zero<'de, D>(deserializer: D) -> Result<Duration, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -1048,6 +1095,18 @@ fn default_resumable_upload_min_size() -> u64 {
 
 fn default_search_timeout() -> Duration {
     Duration::ZERO
+}
+
+fn default_max_connections() -> usize {
+    DEFAULT_MAX_CONNECTIONS
+}
+
+fn default_header_read_timeout() -> Duration {
+    DEFAULT_HEADER_READ_TIMEOUT
+}
+
+fn default_tls_handshake_timeout() -> Duration {
+    DEFAULT_TLS_HANDSHAKE_TIMEOUT
 }
 
 fn deserialize_bind_addrs<'de, D>(deserializer: D) -> Result<Vec<BindAddr>, D::Error>
@@ -1165,6 +1224,12 @@ mod tests {
         assert_eq!(args.set.search_max_results, 0);
         assert_eq!(args.set.search_max_entries, 0);
         assert_eq!(args.set.search_timeout, Duration::ZERO);
+        assert_eq!(args.set.max_connections, DEFAULT_MAX_CONNECTIONS);
+        assert_eq!(args.set.header_read_timeout, DEFAULT_HEADER_READ_TIMEOUT);
+        assert_eq!(
+            args.set.tls_handshake_timeout,
+            DEFAULT_TLS_HANDSHAKE_TIMEOUT
+        );
     }
 
     #[test]
@@ -1300,6 +1365,12 @@ hidden:
                 "search-max-entries=100000",
                 "--set",
                 "search-timeout=30s",
+                "--set",
+                "max-connections=2048",
+                "--set",
+                "header-read-timeout=45s",
+                "--set",
+                "tls-handshake-timeout=5s",
             ])
             .unwrap();
         let args = Args::parse(matches).unwrap();
@@ -1313,6 +1384,9 @@ hidden:
         assert_eq!(args.set.search_max_results, 1000);
         assert_eq!(args.set.search_max_entries, 100000);
         assert_eq!(args.set.search_timeout, Duration::from_secs(30));
+        assert_eq!(args.set.max_connections, 2048);
+        assert_eq!(args.set.header_read_timeout, Duration::from_secs(45));
+        assert_eq!(args.set.tls_handshake_timeout, Duration::from_secs(5));
     }
 
     #[test]
@@ -1350,6 +1424,9 @@ set:
   search-max-results: 1500
   search-max-entries: 50000
   search-timeout: 10s
+  max-connections: 300
+  header-read-timeout: 20s
+  tls-handshake-timeout: 3s
 "#,
             )
             .unwrap();
@@ -1369,6 +1446,9 @@ set:
         assert_eq!(args.set.search_max_results, 1500);
         assert_eq!(args.set.search_max_entries, 50000);
         assert_eq!(args.set.search_timeout, Duration::from_secs(10));
+        assert_eq!(args.set.max_connections, 300);
+        assert_eq!(args.set.header_read_timeout, Duration::from_secs(20));
+        assert_eq!(args.set.tls_handshake_timeout, Duration::from_secs(3));
     }
 
     #[test]
@@ -1383,6 +1463,9 @@ set:
   upload-concurrency: 3
   search-max-results: 100
   search-timeout: 5s
+  max-connections: 10
+  header-read-timeout: 5s
+  tls-handshake-timeout: 2s
 "#,
             )
             .unwrap();
@@ -1401,6 +1484,12 @@ set:
                 "search-max-results=0",
                 "--set",
                 "search-timeout=0",
+                "--set",
+                "max-connections=0",
+                "--set",
+                "header-read-timeout=0",
+                "--set",
+                "tls-handshake-timeout=0",
             ])
             .unwrap();
         let args = Args::parse(matches).unwrap();
@@ -1408,6 +1497,9 @@ set:
         assert_eq!(args.set.upload_concurrency, 5);
         assert_eq!(args.set.search_max_results, 0);
         assert_eq!(args.set.search_timeout, Duration::ZERO);
+        assert_eq!(args.set.max_connections, 0);
+        assert_eq!(args.set.header_read_timeout, Duration::ZERO);
+        assert_eq!(args.set.tls_handshake_timeout, Duration::ZERO);
     }
 
     #[test]
@@ -1420,6 +1512,9 @@ set:
 sort: mtime
 token-expiration: 1h
 search-max-results: 100
+max-connections: 10
+header-read-timeout: 10s
+tls-handshake-timeout: 5s
 "#,
             )
             .unwrap();
@@ -1433,6 +1528,9 @@ search-max-results: 100
         assert!(message.contains("sort"), "{message}");
         assert!(message.contains("token-expiration"), "{message}");
         assert!(message.contains("search-max-results"), "{message}");
+        assert!(message.contains("max-connections"), "{message}");
+        assert!(message.contains("header-read-timeout"), "{message}");
+        assert!(message.contains("tls-handshake-timeout"), "{message}");
     }
 
     #[test]
@@ -1567,6 +1665,12 @@ set:
             "search-max-entries=abc",
             "search-timeout=3",
             "search-timeout=bad",
+            "max-connections=abc",
+            "max-connections=-1",
+            "header-read-timeout=3",
+            "header-read-timeout=bad",
+            "tls-handshake-timeout=3",
+            "tls-handshake-timeout=bad",
             "unknown=value",
             "without-equals",
         ] {

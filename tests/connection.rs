@@ -3,7 +3,7 @@ mod utils;
 
 use fixtures::{server, Error, TestServer};
 use rstest::rstest;
-use std::io::{BufReader, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
@@ -130,6 +130,101 @@ fn rejected_expect_continue_omits_100_continue(
     let (status, headers) = utils::read_http_response_head(&mut reader)?;
     assert_eq!(status, 401);
     assert_connection_close(&headers);
+    Ok(())
+}
+
+#[rstest]
+fn idle_connection_closes_after_header_read_timeout(
+    #[with(&["--set", "header-read-timeout=100ms"])] server: TestServer,
+) -> Result<(), Error> {
+    let (mut stream, _reader) = connect_raw(&server)?;
+    let mut buf = [0u8; 1];
+    match stream.read(&mut buf) {
+        Ok(0) => {}
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::UnexpectedEof
+            ) => {}
+        other => panic!("expected server to close idle connection, got {other:?}"),
+    }
+    Ok(())
+}
+
+#[rstest]
+fn stalled_h2_preface_times_out(
+    #[with(&["--set", "header-read-timeout=100ms"])] server: TestServer,
+) -> Result<(), Error> {
+    let (mut stream, _reader) = connect_raw(&server)?;
+    // A matching prefix of the HTTP/2 client preface stalls auto protocol
+    // detection before hyper's HTTP/1 header timeout starts.
+    stream.write_all(b"P")?;
+    stream.flush()?;
+    let mut buf = [0u8; 1];
+    match stream.read(&mut buf) {
+        Ok(0) => {}
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::UnexpectedEof
+            ) => {}
+        other => panic!("expected server to close stalled preface, got {other:?}"),
+    }
+    Ok(())
+}
+
+#[rstest]
+fn header_read_timeout_does_not_interrupt_slow_download(
+    #[with(&["--set", "header-read-timeout=100ms"])] server: TestServer,
+) -> Result<(), Error> {
+    let (mut stream, mut reader) = connect_raw(&server)?;
+    let request = format!(
+        "GET /test.txt HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        server.port()
+    );
+    stream.write_all(request.as_bytes())?;
+    stream.flush()?;
+
+    // A slow reader must not be interrupted by the header timeout.
+    std::thread::sleep(Duration::from_millis(300));
+    let (status, _) = utils::read_http_response_head(&mut reader)?;
+    assert_eq!(status, 200);
+    Ok(())
+}
+
+#[rstest]
+fn max_connections_limits_active_connections(
+    #[with(&["--set", "max-connections=1"])] server: TestServer,
+) -> Result<(), Error> {
+    let (first, first_reader) = connect_raw(&server)?;
+    std::thread::sleep(Duration::from_millis(50));
+
+    let (mut second, mut second_reader) = connect_raw(&server)?;
+    let request = format!(
+        "GET /test.txt HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        server.port()
+    );
+    second.write_all(request.as_bytes())?;
+    second.flush()?;
+
+    // The only connection slot is held by `first`, so no response arrives yet.
+    second.set_read_timeout(Some(Duration::from_millis(300)))?;
+    let mut buf = [0u8; 1];
+    match second.read(&mut buf) {
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) => {}
+        other => panic!("expected second connection to be queued, got {other:?}"),
+    }
+
+    // Releasing the first connection lets the second one proceed.
+    drop(first);
+    drop(first_reader);
+    second.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let (status, _) = utils::read_http_response_head(&mut second_reader)?;
+    assert_eq!(status, 200);
     Ok(())
 }
 
