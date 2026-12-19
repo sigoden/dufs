@@ -1,8 +1,8 @@
 mod fixtures;
 mod utils;
 
-use chrono::{DateTime, Duration};
 use fixtures::{server, Error, TestServer, FILES};
+use jiff::{fmt::rfc2822, Span};
 use reqwest::header::{ETAG, IF_MATCH, IF_NONE_MATCH, IF_UNMODIFIED_SINCE, LAST_MODIFIED};
 use rstest::rstest;
 use xml::escape::escape_str_pcdata;
@@ -440,9 +440,10 @@ fn put_if_none_match(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
 fn put_if_unmodified_since(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     let url = format!("{}test.txt", server.url());
     let last_modified = file_last_modified(&server, "test.txt")?;
-    let modified_at = DateTime::parse_from_rfc2822(&last_modified)?;
-    let stale = (modified_at - Duration::days(1))
-        .format("%a, %d %b %Y %T GMT")
+    let modified_at = rfc2822::parse(&last_modified)?;
+    let stale = modified_at
+        .checked_sub(Span::new().days(1))?
+        .strftime("%a, %d %b %Y %T GMT")
         .to_string();
 
     let resp = fetch!(b"PUT", &url)

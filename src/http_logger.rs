@@ -4,7 +4,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use chrono::{Local, SecondsFormat};
+use jiff::{tz::Offset, ZonedDateTime};
 
 use crate::{auth::get_auth_user, server::Request, utils::decode_uri};
 
@@ -74,9 +74,13 @@ impl HttpLogger {
             return;
         }
         let is_error = err.is_some();
-        let now = Local::now();
-        let time_local = now.to_rfc3339_opts(SecondsFormat::Secs, false);
-        let time_iso8601 = now.to_rfc3339_opts(SecondsFormat::Secs, true);
+        let now = ZonedDateTime::now();
+        let time_local = now.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string();
+        let time_iso8601 = if now.offset() == Offset::UTC {
+            now.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
+        } else {
+            time_local.clone()
+        };
         let msec = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| format!("{:.3}", d.as_secs_f64()))
