@@ -491,18 +491,13 @@ Your assets folder must contains a `index.html` file.
 
 > A customized 404.html page is also supported.
 
-Here are some Third-party customize UI project:
-
-- https://github.com/TransparentLC/dufs-material-assets
-- https://github.com/cercky/dufs_web
-- https://github.com/52funny/dufs-tabler-web
-- https://github.com/mikigo/dufs-shadcn-assets
+Third-party Web UI projects can be found via the [`dufs-webui`](https://github.com/search?q=topic%3Adufs-webui&type=repositories) topic on GitHub, such as [dufs-material-assets](https://github.com/TransparentLC/dufs-material-assets).
 
 </details>
 
 ## License
 
-Copyright (c) 2022-2024 dufs-developers.
+Copyright (c) 2022-2027 dufs-developers.
 
 dufs is made available under the terms of either the MIT License or the Apache License 2.0, at your option.
 
