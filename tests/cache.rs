@@ -1,8 +1,8 @@
 mod fixtures;
 mod utils;
 
-use chrono::{DateTime, Duration};
 use fixtures::{server, Error, TestServer};
+use jiff::{fmt::rfc2822, Span};
 use reqwest::header::{
     HeaderName, CACHE_CONTROL, ETAG, IF_MATCH, IF_MODIFIED_SINCE, IF_NONE_MATCH,
     IF_UNMODIFIED_SINCE, LAST_MODIFIED,
@@ -11,15 +11,15 @@ use reqwest::{Method, StatusCode};
 use rstest::rstest;
 
 #[rstest]
-#[case(IF_UNMODIFIED_SINCE, Duration::days(1), StatusCode::OK)]
-#[case(IF_UNMODIFIED_SINCE, Duration::days(0), StatusCode::OK)]
-#[case(IF_UNMODIFIED_SINCE, Duration::days(-1), StatusCode::PRECONDITION_FAILED)]
-#[case(IF_MODIFIED_SINCE, Duration::days(1), StatusCode::NOT_MODIFIED)]
-#[case(IF_MODIFIED_SINCE, Duration::days(0), StatusCode::NOT_MODIFIED)]
-#[case(IF_MODIFIED_SINCE, Duration::days(-1), StatusCode::OK)]
+#[case(IF_UNMODIFIED_SINCE, 1, StatusCode::OK)]
+#[case(IF_UNMODIFIED_SINCE, 0, StatusCode::OK)]
+#[case(IF_UNMODIFIED_SINCE, -1, StatusCode::PRECONDITION_FAILED)]
+#[case(IF_MODIFIED_SINCE, 1, StatusCode::NOT_MODIFIED)]
+#[case(IF_MODIFIED_SINCE, 0, StatusCode::NOT_MODIFIED)]
+#[case(IF_MODIFIED_SINCE, -1, StatusCode::OK)]
 fn get_file_with_if_modified_since_condition(
     #[case] header_condition: HeaderName,
-    #[case] duration_after_file_modified: Duration,
+    #[case] duration_after_file_modified: i64,
     #[case] expected_code: StatusCode,
     server: TestServer,
 ) -> Result<(), Error> {
@@ -29,11 +29,12 @@ fn get_file_with_if_modified_since_condition(
         .headers()
         .get(LAST_MODIFIED)
         .and_then(|h| h.to_str().ok())
-        .and_then(|s| DateTime::parse_from_rfc2822(s).ok())
+        .and_then(|s| rfc2822::parse(s).ok())
         .expect("Received no valid last modified header");
 
-    let req_modified_time = (last_modified + duration_after_file_modified)
-        .format("%a, %d %b %Y %T GMT")
+    let req_modified_time = last_modified
+        .checked_add(Span::new().days(duration_after_file_modified))?
+        .strftime("%a, %d %b %Y %T GMT")
         .to_string();
 
     let resp = fetch!(b"GET", format!("{}index.html", server.url()))

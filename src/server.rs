@@ -16,7 +16,6 @@ use anyhow::{anyhow, Result};
 use async_deflate_zip::{CompressionLevel, EntryOptions, ZipWriter};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use bytes::Bytes;
-use chrono::{LocalResult, TimeZone, Utc};
 use futures_util::{pin_mut, TryStreamExt};
 use headers::{
     AcceptRanges, AccessControlAllowOrigin, CacheControl, ContentLength, ContentType, ETag,
@@ -33,6 +32,7 @@ use hyper::{
     },
     Method, StatusCode, Uri,
 };
+use jiff::{fmt::rfc2822::DateTimePrinter, Timestamp};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
@@ -1672,7 +1672,7 @@ impl Server {
         let token = if auth {
             format!("opaquelocktoken:{}", Uuid::new_v4())
         } else {
-            Utc::now().timestamp().to_string()
+            Timestamp::now().as_second().to_string()
         };
 
         res.headers_mut().insert(
@@ -2299,10 +2299,10 @@ impl PathItem {
     }
 
     pub fn to_dav_xml(&self, prefix: &str) -> String {
-        let mtime = match Utc.timestamp_millis_opt(self.mtime as i64) {
-            LocalResult::Single(v) => format!("{}", v.format("%a, %d %b %Y %H:%M:%S GMT")),
-            _ => String::new(),
-        };
+        let mtime = Timestamp::from_millisecond(self.mtime as i64)
+            .ok()
+            .and_then(|v| DateTimePrinter::new().timestamp_to_rfc9110_string(&v).ok())
+            .unwrap_or_default();
         let mut href = encode_uri(&format!("{}{}", prefix, self.name));
         if self.is_dir() && !href.ends_with('/') {
             href.push('/');
@@ -2752,10 +2752,13 @@ fn set_content_disposition(res: &mut Response, inline: bool, filename: &str) -> 
     let value = if filename.is_ascii() {
         HeaderValue::from_str(&format!("{kind}; filename=\"{quoted}\"",))?
     } else {
-        HeaderValue::from_str(&format!(
-            "{kind}; filename=\"{quoted}\"; filename*=UTF-8''{}",
-            encode_uri(&filename),
-        ))?
+        HeaderValue::from_bytes(
+            format!(
+                "{kind}; filename=\"{quoted}\"; filename*=UTF-8''{}",
+                encode_uri(&filename),
+            )
+            .as_bytes(),
+        )?
     };
     res.headers_mut().insert(CONTENT_DISPOSITION, value);
     Ok(())

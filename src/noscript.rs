@@ -4,7 +4,7 @@ use crate::{
 };
 
 use anyhow::Result;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use xml::escape::escape_str_pcdata;
 
 pub fn detect_noscript(user_agent: &str) -> bool {
@@ -90,8 +90,8 @@ fn render_path_item(path: &PathItem) -> String {
 }
 
 fn format_mtime(mtime: u64) -> Option<String> {
-    let datetime = DateTime::<Utc>::from_timestamp_millis(mtime as _)?;
-    Some(datetime.format("%Y-%m-%dT%H:%M:%S.%3fZ").to_string())
+    let datetime = Timestamp::from_millisecond(mtime as i64).ok()?;
+    Some(datetime.strftime("%Y-%m-%dT%H:%M:%S.%3fZ").to_string())
 }
 
 fn format_size(size: u64, path_type: PathType) -> String {

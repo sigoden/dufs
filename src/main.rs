@@ -113,6 +113,10 @@ fn serve(args: Args, running: Arc<AtomicBool>) -> Result<Vec<JoinHandle<()>>> {
                         // Select the `ring` provider explicitly instead of relying on
                         // rustls' feature-based auto-detection, which panics when more
                         // than one provider is enabled (e.g. via dev-dependencies).
+                        // `ring::default_provider` is deprecated in favor of providers
+                        // with post-quantum key exchange, but dufs keeps `ring` here to
+                        // avoid pulling in `aws-lc-rs` for release builds.
+                        #[allow(deprecated)]
                         let mut config =
                             ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
                                 .with_safe_default_protocol_versions()?

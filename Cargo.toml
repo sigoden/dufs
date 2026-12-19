@@ -12,7 +12,7 @@ keywords = ["static", "file", "server", "webdav", "cli"]
 [dependencies]
 clap = { version = "4.6", features = ["wrap_help", "env"] }
 clap_complete = "4.6"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+jiff = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "signal", "net", "time"]}
 tokio-util = { version = "0.7",  features = ["io-util", "compat"] }
 hyper = { version = "1", features = ["http1", "server"] }
