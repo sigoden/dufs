@@ -459,6 +459,9 @@ dufs --set help  # list all advanced settings
 | `search-max-results` | `0` | Max search results returned; `0` for unlimited |
 | `search-max-entries` | `0` | Max directory entries visited by a search; `0` for unlimited |
 | `search-timeout` | `0` | Max search duration; `0` for unlimited |
+| `max-connections` | `1024` | Max simultaneous connections across all listeners; `0` for unlimited |
+| `header-read-timeout` | `30s` | Max duration to detect protocol and read HTTP/1 request headers; `0` to disable |
+| `tls-handshake-timeout` | `10s` | Max duration of TLS handshake; `0` to disable |
 
 Durations use units `ms`/`s`/`m`/`h`/`d` and may be combined, e.g. `3d`, `8h`, `5m30s`.
 Sizes use units `b`/`k`/`m`/`g`/`t` (1024-based), e.g. `4m`, `20m`, `1g`.

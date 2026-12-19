@@ -12,6 +12,7 @@ mod utils;
 extern crate log;
 
 use crate::args::{build_cli, print_completions, print_settings_help, Args};
+use crate::http_utils::StartupTimeoutIo;
 use crate::server::Server;
 #[cfg(feature = "tls")]
 use crate::utils::{load_certs, load_private_key};
@@ -23,7 +24,7 @@ use futures_util::future::join_all;
 
 use hyper::{body::Incoming, service::service_fn, Request};
 use hyper_util::{
-    rt::{TokioExecutor, TokioIo},
+    rt::{TokioExecutor, TokioIo, TokioTimer},
     server::conn::auto::Builder,
 };
 use std::net::{IpAddr, SocketAddr, TcpListener as StdTcpListener};
@@ -32,6 +33,9 @@ use std::sync::{
     Arc,
 };
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+#[cfg(feature = "tls")]
 use tokio::time::timeout;
 use tokio::{net::TcpListener, task::JoinHandle};
 #[cfg(feature = "tls")]
@@ -86,10 +90,16 @@ fn serve(args: Args, running: Arc<AtomicBool>) -> Result<Vec<JoinHandle<()>>> {
     let addrs = args.addrs.clone();
     let port = args.port;
     let tls_config = (args.tls_cert.clone(), args.tls_key.clone());
+    let max_connections = args.set.max_connections;
+    let header_read_timeout = args.set.header_read_timeout;
+    #[cfg(feature = "tls")]
+    let tls_handshake_timeout = args.set.tls_handshake_timeout;
+    let connection_limit = (max_connections > 0).then(|| Arc::new(Semaphore::new(max_connections)));
     let server_handle = Arc::new(Server::init(args, running)?);
     let mut handles = vec![];
     for bind_addr in addrs.iter() {
         let server_handle = server_handle.clone();
+        let connection_limit = connection_limit.clone();
         match bind_addr {
             BindAddr::IpAddr(ip) => {
                 let listener = create_listener(SocketAddr::new(*ip, port))
@@ -111,26 +121,39 @@ fn serve(args: Args, running: Arc<AtomicBool>) -> Result<Vec<JoinHandle<()>>> {
                         config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
                         let config = Arc::new(config);
                         let tls_accepter = TlsAcceptor::from(config);
-                        let handshake_timeout = Duration::from_secs(10);
 
                         let handle = tokio::spawn(async move {
                             loop {
                                 let Ok((stream, addr)) = listener.accept().await else {
                                     continue;
                                 };
+                                let Ok(permit) =
+                                    acquire_connection_permit(connection_limit.as_ref()).await
+                                else {
+                                    continue;
+                                };
                                 let tls_accepter = tls_accepter.clone();
                                 let server_handle = server_handle.clone();
                                 tokio::spawn(async move {
-                                    let Some(stream) =
-                                        timeout(handshake_timeout, tls_accepter.accept(stream))
+                                    let _permit = permit;
+                                    let stream = if tls_handshake_timeout.is_zero() {
+                                        tls_accepter.accept(stream).await.ok()
+                                    } else {
+                                        timeout(tls_handshake_timeout, tls_accepter.accept(stream))
                                             .await
                                             .ok()
                                             .and_then(|v| v.ok())
-                                    else {
+                                    };
+                                    let Some(stream) = stream else {
                                         return;
                                     };
-                                    let stream = TokioIo::new(stream);
-                                    handle_stream(server_handle, stream, Some(addr)).await;
+                                    handle_stream(
+                                        server_handle,
+                                        stream,
+                                        Some(addr),
+                                        header_read_timeout,
+                                    )
+                                    .await;
                                 });
                             }
                         });
@@ -143,12 +166,22 @@ fn serve(args: Args, running: Arc<AtomicBool>) -> Result<Vec<JoinHandle<()>>> {
                                 let Ok((stream, addr)) = listener.accept().await else {
                                     continue;
                                 };
-                                let stream = TokioIo::new(stream);
-                                tokio::spawn(handle_stream(
-                                    server_handle.clone(),
-                                    stream,
-                                    Some(addr),
-                                ));
+                                let Ok(permit) =
+                                    acquire_connection_permit(connection_limit.as_ref()).await
+                                else {
+                                    continue;
+                                };
+                                let server_handle = server_handle.clone();
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    handle_stream(
+                                        server_handle,
+                                        stream,
+                                        Some(addr),
+                                        header_read_timeout,
+                                    )
+                                    .await;
+                                });
                             }
                         });
                         handles.push(handle);
@@ -178,8 +211,15 @@ fn serve(args: Args, running: Arc<AtomicBool>) -> Result<Vec<JoinHandle<()>>> {
                         let Ok((stream, _addr)) = listener.accept().await else {
                             continue;
                         };
-                        let stream = TokioIo::new(stream);
-                        tokio::spawn(handle_stream(server_handle.clone(), stream, None));
+                        let Ok(permit) = acquire_connection_permit(connection_limit.as_ref()).await
+                        else {
+                            continue;
+                        };
+                        let server_handle = server_handle.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            handle_stream(server_handle, stream, None, header_read_timeout).await;
+                        });
                     }
                 });
 
@@ -190,15 +230,37 @@ fn serve(args: Args, running: Arc<AtomicBool>) -> Result<Vec<JoinHandle<()>>> {
     Ok(handles)
 }
 
-async fn handle_stream<T>(handle: Arc<Server>, stream: TokioIo<T>, addr: Option<SocketAddr>)
-where
-    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+async fn acquire_connection_permit(
+    limit: Option<&Arc<Semaphore>>,
+) -> std::result::Result<Option<OwnedSemaphorePermit>, tokio::sync::AcquireError> {
+    match limit {
+        Some(semaphore) => semaphore.clone().acquire_owned().await.map(Some),
+        None => Ok(None),
+    }
+}
+
+async fn handle_stream<T>(
+    handle: Arc<Server>,
+    stream: T,
+    addr: Option<SocketAddr>,
+    header_read_timeout: Duration,
+) where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let hyper_service =
         service_fn(move |request: Request<Incoming>| handle.clone().call(request, addr));
 
-    match Builder::new(TokioExecutor::new())
-        .title_case_headers(true)
+    let mut builder = Builder::new(TokioExecutor::new()).title_case_headers(true);
+    if header_read_timeout.is_zero() {
+        builder.http1().header_read_timeout(None);
+    } else {
+        let mut http1 = builder.http1();
+        http1.timer(TokioTimer::new());
+        http1.header_read_timeout(header_read_timeout);
+    }
+    let stream = TokioIo::new(StartupTimeoutIo::new(stream, header_read_timeout));
+
+    match builder
         .serve_connection_with_upgrades(stream, hyper_service)
         .await
     {

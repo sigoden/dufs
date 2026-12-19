@@ -7,10 +7,14 @@ use hyper::{
     Response, Version,
 };
 use std::{
+    future::Future,
+    io::{self, IoSlice},
     pin::Pin,
     task::{Context, Poll},
+    time::Duration,
 };
-use tokio::io::AsyncRead;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::time::Sleep;
 use tokio_util::io::poll_read_buf;
 
 #[derive(Debug)]
@@ -108,6 +112,105 @@ pub fn body_full(content: impl Into<hyper::body::Bytes>) -> BoxBody<Bytes, anyho
         .boxed()
 }
 
+/// Applies a single deadline until hyper-util's auto builder has determined
+/// whether the connection is HTTP/1 or HTTP/2. This only covers protocol
+/// detection (including a complete HTTP/2 preface); after HTTP/1 is selected,
+/// hyper's header read timeout covers the request headers. Without this, a
+/// client that sends nothing (or stalls partway through the HTTP/2 preface)
+/// can hold a connection open before the HTTP/1 header timeout starts.
+pub struct StartupTimeoutIo<T> {
+    inner: T,
+    deadline: Option<Pin<Box<Sleep>>>,
+    matched: usize,
+}
+
+const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+impl<T> StartupTimeoutIo<T> {
+    pub fn new(inner: T, timeout: Duration) -> Self {
+        Self {
+            inner,
+            deadline: (!timeout.is_zero()).then(|| Box::pin(tokio::time::sleep(timeout))),
+            matched: 0,
+        }
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for StartupTimeoutIo<T> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if let Some(deadline) = this.deadline.as_mut() {
+            if deadline.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for request header",
+                )));
+            }
+        }
+        let prev = buf.filled().len();
+        match Pin::new(&mut this.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                let read = &buf.filled()[prev..];
+                if read.is_empty() {
+                    this.deadline = None;
+                    return Poll::Ready(Ok(()));
+                }
+                if this.deadline.is_some() {
+                    for &byte in read {
+                        if byte != H2_PREFACE[this.matched] {
+                            this.deadline = None;
+                            break;
+                        }
+                        this.matched += 1;
+                        if this.matched == H2_PREFACE.len() {
+                            // The protocol has been detected as HTTP/2.
+                            this.deadline = None;
+                            break;
+                        }
+                    }
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for StartupTimeoutIo<T> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
 const MAX_DRAIN_BYTES: usize = 64 * 1024;
 const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -169,5 +272,32 @@ pub async fn drain_or_close_body<B>(
     if !ok {
         res.headers_mut()
             .insert(CONNECTION, HeaderValue::from_static("close"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn startup_timeout_clears_after_complete_h2_preface() {
+        let (mut client, server) = tokio::io::duplex(64);
+        let mut io = StartupTimeoutIo::new(server, Duration::from_millis(50));
+
+        client.write_all(H2_PREFACE).await.unwrap();
+        let mut preface = [0u8; H2_PREFACE.len()];
+        io.read_exact(&mut preface).await.unwrap();
+        assert_eq!(&preface, H2_PREFACE);
+        assert!(
+            io.deadline.is_none(),
+            "deadline should clear after the complete HTTP/2 preface"
+        );
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        client.write_all(b"x").await.unwrap();
+        let mut byte = [0u8; 1];
+        io.read_exact(&mut byte).await.unwrap();
+        assert_eq!(byte, [b'x']);
     }
 }
