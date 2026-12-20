@@ -115,6 +115,35 @@ fn rejected_large_put_sets_connection_close(
 }
 
 #[rstest]
+fn rejected_large_put_drains_body_while_client_is_writing(
+    #[with(&["-a", "user:pass@/:rw", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let (stream, mut reader) = connect_raw(&server)?;
+    let mut writer = stream.try_clone()?;
+    let body = vec![b'x'; 1024 * 1024];
+    let head = format!(
+        "PUT /denied.bin HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUser-Agent: Microsoft-WebDAV-MiniRedir/10.0.26300\r\nContent-Length: {}\r\n\r\n",
+        server.port(),
+        body.len()
+    );
+
+    let writer_handle = std::thread::spawn(move || -> std::io::Result<()> {
+        writer.write_all(head.as_bytes())?;
+        for chunk in body.chunks(16 * 1024) {
+            writer.write_all(chunk)?;
+        }
+        writer.flush()?;
+        Ok(())
+    });
+
+    let (status, headers) = utils::read_http_response_head(&mut reader)?;
+    assert_eq!(status, 401);
+    assert_connection_close(&headers);
+    writer_handle.join().unwrap()?;
+    Ok(())
+}
+
+#[rstest]
 fn rejected_expect_continue_omits_100_continue(
     #[with(&["-a", "user:pass@/:rw", "-A"])] server: TestServer,
 ) -> Result<(), Error> {

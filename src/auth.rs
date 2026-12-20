@@ -179,7 +179,6 @@ impl AccessControl {
         request_target: &str,
         authorization: Option<&HeaderValue>,
         token: Option<&String>,
-        guard_options: bool,
         root: &Path,
         digest_auth_timeout: Duration,
     ) -> (Option<String>, Option<GuardedAccess>, bool, bool) {
@@ -241,7 +240,7 @@ impl AccessControl {
             return (None, None, false, false);
         }
 
-        if !guard_options && method == Method::OPTIONS {
+        if method == Method::OPTIONS {
             return (
                 None,
                 Some(GuardedAccess::new(AccessPerm::ReadOnly)),
