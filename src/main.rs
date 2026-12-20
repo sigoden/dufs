@@ -12,7 +12,7 @@ mod utils;
 extern crate log;
 
 use crate::args::{build_cli, print_completions, print_settings_help, Args};
-use crate::http_utils::StartupTimeoutIo;
+use crate::http_utils::{LingerCloseIo, StartupTimeoutIo};
 use crate::server::Server;
 #[cfg(feature = "tls")]
 use crate::utils::{load_certs, load_private_key};
@@ -251,8 +251,17 @@ async fn handle_stream<T>(
 ) where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let hyper_service =
-        service_fn(move |request: Request<Incoming>| handle.clone().call(request, addr));
+    let linger_needed = Arc::new(AtomicBool::new(false));
+    let service_linger_needed = linger_needed.clone();
+    let hyper_service = service_fn(move |request: Request<Incoming>| {
+        let handle = handle.clone();
+        let linger_needed = service_linger_needed.clone();
+        async move {
+            let (res, needs_linger) = handle.call(request, addr).await?;
+            linger_needed.store(needs_linger, Ordering::Release);
+            Ok::<_, hyper::Error>(res)
+        }
+    });
 
     let mut builder = Builder::new(TokioExecutor::new()).title_case_headers(true);
     if header_read_timeout.is_zero() {
@@ -262,7 +271,10 @@ async fn handle_stream<T>(
         http1.timer(TokioTimer::new());
         http1.header_read_timeout(header_read_timeout);
     }
-    let stream = TokioIo::new(StartupTimeoutIo::new(stream, header_read_timeout));
+    let stream = TokioIo::new(LingerCloseIo::new(
+        StartupTimeoutIo::new(stream, header_read_timeout),
+        linger_needed,
+    ));
 
     match builder
         .serve_connection_with_upgrades(stream, hyper_service)

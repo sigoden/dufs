@@ -117,7 +117,7 @@ impl Server {
         self: Arc<Self>,
         req: Request,
         addr: Option<SocketAddr>,
-    ) -> Result<Response, hyper::Error> {
+    ) -> Result<(Response, bool), hyper::Error> {
         let uri = req.uri().clone();
         let req_version = req.version();
         let expect_continue = req
@@ -135,6 +135,7 @@ impl Server {
         let (parts, body) = req.into_parts();
         let head_req = hyper::Request::from_parts(parts, ());
         let mut body = Some(body);
+        let mut linger_needed = false;
 
         let mut res = match self.clone().handle(head_req, &mut body).await {
             Ok(res) => {
@@ -154,6 +155,7 @@ impl Server {
                 if body.is_none() && req_version == hyper::Version::HTTP_11 {
                     res.headers_mut()
                         .insert(CONNECTION, HeaderValue::from_static("close"));
+                    linger_needed = true;
                 }
                 http_log_data.insert("status".to_string(), status.as_u16().to_string());
                 self.args
@@ -164,13 +166,14 @@ impl Server {
         };
 
         if let Some(remaining) = body {
-            drain_or_close_body(remaining, req_version, expect_continue, &mut res).await;
+            linger_needed =
+                drain_or_close_body(remaining, req_version, expect_continue, &mut res).await;
         }
 
         if enable_cors {
             add_cors(&mut res);
         }
-        Ok(res)
+        Ok((res, linger_needed))
     }
 
     pub async fn handle(
@@ -206,14 +209,6 @@ impl Server {
             .map(|v| v.to_lowercase())
             .unwrap_or_default();
 
-        let is_microsoft_webdav = user_agent.starts_with("microsoft-webdav-miniredir/");
-
-        if is_microsoft_webdav {
-            // microsoft webdav requires this.
-            res.headers_mut()
-                .insert(CONNECTION, HeaderValue::from_static("close"));
-        }
-
         let authorization = headers.get(AUTHORIZATION);
         let request_target = req.uri().to_string();
 
@@ -231,7 +226,6 @@ impl Server {
                 &request_target,
                 authorization,
                 query_params.get("token"),
-                is_microsoft_webdav,
                 &self.args.serve_path,
                 self.args.set.digest_auth_timeout,
             )
