@@ -586,7 +586,7 @@ impl Server {
                     }
                 }
                 "PROPPATCH" => {
-                    if is_file {
+                    if !is_miss {
                         if check_preconditions_for_meta(headers, meta.as_ref(), &mut res) {
                             self.handle_proppatch(req_path, &mut res).await?;
                         }
