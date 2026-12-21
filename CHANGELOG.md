@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [0.48.0] - 2026-12-19
+## [0.48.0] - 2026-12-21
 
 ### Features
 
@@ -42,6 +42,9 @@ All notable changes to this project will be documented in this file.
 - Enforce exact filesystem entry identity for auth and archives ([#815](https://github.com/sigoden/dufs/issues/815))
 - Harden symlink, alias, and digest checks ([#817](https://github.com/sigoden/dufs/issues/817))
 - Tighten WebDAV destination, listing, and token authorization ([#818](https://github.com/sigoden/dufs/issues/818))
+- Drain unread bodies before closing connections ([#825](https://github.com/sigoden/dufs/issues/825))
+- Return 207 for PROPPATCH on existing directories ([#826](https://github.com/sigoden/dufs/issues/826))
+- Escape user-controlled values in logs ([#827](https://github.com/sigoden/dufs/issues/827))
 
 ### Refactor
 
