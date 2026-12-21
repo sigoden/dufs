@@ -97,6 +97,8 @@ impl AccessControl {
                     bail!("Invalid auth `{rule}`");
                 }
                 account_paths_pairs.push((user, pass, paths));
+            } else {
+                bail!("Invalid auth `{rule}`");
             }
         }
         let mut anonymous = None;
@@ -1755,6 +1757,7 @@ mod tests {
             "user:pass@/:rw,/dir//secret:ro",
             "user:pass@/:rw,/dir\\secret:ro",
             "user:pass@/:rw,/dir:ro,/dir:rw",
+            "user@/:rw",
         ] {
             assert!(AccessControl::new(&[rule]).is_err(), "{rule}");
         }
