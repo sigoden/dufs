@@ -3,6 +3,7 @@
 use crate::args::{SortBy, SortOrder};
 use crate::auth::{www_authenticate, AccessControl, AccessPerm, EntryAccess, GuardedAccess};
 use crate::error::DufsErrorCode;
+use crate::http_logger::sanitize_log_value;
 use crate::http_utils::{body_full, drain_or_close_body, IncomingStream, LengthLimitedStream};
 use crate::noscript::{detect_noscript, generate_noscript_html};
 use crate::utils::{
@@ -943,7 +944,11 @@ impl Server {
             )
             .await
             {
-                error!("Failed to zip {}, {e}", path.display());
+                error!(
+                    "Failed to zip {}, {}",
+                    sanitize_log_value(&path.display().to_string()),
+                    sanitize_log_value(&e.to_string())
+                );
             }
         });
         let reader_stream = ReaderStream::with_capacity(reader, BUF_SIZE);
