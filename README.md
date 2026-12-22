@@ -67,9 +67,9 @@ Options:
       --allow-upload         Allow upload files/folders
       --allow-delete         Allow delete files/folders
       --allow-search         Allow search files/folders
-      --external-symlinks    Follow symlinks to targets outside the serve root
       --allow-archive        Allow download folders as archive file
       --allow-hash           Allow ?hash query to get file sha256 hash
+      --external-symlinks    Follow symlinks to targets outside the serve root
       --enable-cors          Enable CORS, sets `Access-Control-Allow-Origin: *`
       --render-index         Serve index.html when requesting a directory, returns 404 if not found index.html
       --render-try-index     Serve index.html when requesting a directory, returns directory listing if not found index.html
@@ -277,11 +277,27 @@ Two important things for hashed passwords:
 1. Dufs only supports sha-512 hashed passwords, so ensure that the password string always starts with `$6$`.
 2. Digest authentication does not function properly with hashed passwords.
 
-#### Tokengen Secret
+#### Share Token
 
-Share tokens created with `?tokengen` are signed with a key derived from a dedicated secret, not from the account password. The secret can be configured with `--tokengen-secret`, `DUFS_TOKENGEN_SECRET`, or `tokengen-secret` in the configuration file.
+Create a share token for a file with `?tokengen` to allow temporary access to that file without credentials:
 
-If no secret is configured, a random secret is generated at startup. Share tokens then remain valid until the process restarts, but cannot be verified by other instances. Configure the same long random secret on every instance when tokens need to survive restarts or work across multiple replicas. Changing the secret invalidates all existing share tokens, and changing an account password invalidates tokens issued for that account.
+```sh
+# Generate a token (requires authentication)
+TOKEN=$(curl -sS -u admin:admin 'http://127.0.0.1:5000/file.txt?tokengen')
+
+# Access the file with the token, no credentials required
+curl "http://127.0.0.1:5000/file.txt?token=$TOKEN"
+```
+
+- **Scope**: valid only for GET/HEAD requests to that exact path; cannot create new tokens.
+- **Derivation**:
+  ```text
+  secret_hash = SHA-256("dufs-tokengen-secret-v1\0" + secret)
+  signing_key = SHA-256("dufs-tokengen-key-v1\0" + secret_hash + len(user) + user + len(pass) + pass)
+  sig   = Ed25519-Sign(signing_key, path + ":" + exp)
+  token = hex(sig + exp + user)
+  ```
+- **Secret**: configure with `--tokengen-secret`, `DUFS_TOKENGEN_SECRET`, or `tokengen-secret`. A random secret is generated at startup if omitted; changing the secret or the account password invalidates existing tokens.
 
 
 ### Hide Paths
@@ -367,9 +383,9 @@ All options can be set using environment variables prefixed with `DUFS_`.
     --allow-upload          DUFS_ALLOW_UPLOAD=true
     --allow-delete          DUFS_ALLOW_DELETE=true
     --allow-search          DUFS_ALLOW_SEARCH=true
-    --external-symlinks     DUFS_EXTERNAL_SYMLINKS=true
     --allow-archive         DUFS_ALLOW_ARCHIVE=true
     --allow-hash            DUFS_ALLOW_HASH=true
+    --external-symlinks     DUFS_EXTERNAL_SYMLINKS=true
     --enable-cors           DUFS_ENABLE_CORS=true
     --render-index          DUFS_RENDER_INDEX=true
     --render-try-index      DUFS_RENDER_TRY_INDEX=true
