@@ -2,6 +2,58 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.48.0] - 2026-12-22
+
+### Features
+
+- Return machine-readable error codes in API responses ([#771](https://github.com/sigoden/dufs/issues/771))
+- Expose per-entry permissions in directory listings ([#772](https://github.com/sigoden/dufs/issues/772))
+- Support conditional request headers in WebDAV methods ([#783](https://github.com/sigoden/dufs/issues/783))
+- Expose strong file etags in PROPFIND and JSON ([#784](https://github.com/sigoden/dufs/issues/784))
+- Support advanced settings via --set ([#808](https://github.com/sigoden/dufs/issues/808))
+- Rename --allow-symlink to --external-symlinks ([#809](https://github.com/sigoden/dufs/issues/809))
+- Derive share token signing key from a dedicated secret ([#810](https://github.com/sigoden/dufs/issues/810))
+- Harden single-file serving and file responses ([#812](https://github.com/sigoden/dufs/issues/812))
+- Add optional search limits and request-bound cancellation ([#820](https://github.com/sigoden/dufs/issues/820))
+- Limit connections and add header timeouts ([#821](https://github.com/sigoden/dufs/issues/821))
+
+### Bug Fixes
+
+- Prevent blank page when using Cloudflare Rocket Loader ([#766](https://github.com/sigoden/dufs/issues/766))
+- Bind digest auth to request target and reject nonce replays ([#768](https://github.com/sigoden/dufs/issues/768))
+- Refresh expired digest nonces with stale=true ([#769](https://github.com/sigoden/dufs/issues/769))
+- Deny recursive delete/move of dirs containing restricted paths ([#770](https://github.com/sigoden/dufs/issues/770))
+- Reject PROPFIND Depth: infinity with DAV:propfind-finite-depth ([#775](https://github.com/sigoden/dufs/issues/775))
+- Enforce index.html permissions in render modes ([#776](https://github.com/sigoden/dufs/issues/776))
+- Honour Overwrite header on WebDAV MOVE ([#779](https://github.com/sigoden/dufs/issues/779))
+- Serve whole file for suffix range longer than the file ([#785](https://github.com/sigoden/dufs/issues/785))
+- Preserve cache headers in 304 responses ([#786](https://github.com/sigoden/dufs/issues/786))
+- Close symlink ACL bypasses in path authorization ([#787](https://github.com/sigoden/dufs/issues/787))
+- Make CORS response spec-compliant ([#788](https://github.com/sigoden/dufs/issues/788))
+- Don't panic on mtimes outside the HTTP date range ([#802](https://github.com/sigoden/dufs/issues/802))
+- Accept share tokens for HEAD requests ([#797](https://github.com/sigoden/dufs/issues/797))
+- Drain unread HTTP/1.1 request bodies to preserve keep-alive ([#804](https://github.com/sigoden/dufs/issues/804))
+- Allow outgoing drag when upload dropzone is enabled ([#801](https://github.com/sigoden/dufs/issues/801))
+- Stream ZIP archives instead of collecting all entries first ([#805](https://github.com/sigoden/dufs/issues/805))
+- Reject MOVE into destination with restricted descendant ([#806](https://github.com/sigoden/dufs/issues/806))
+- Reject Windows NTFS stream and short-name paths ([#807](https://github.com/sigoden/dufs/issues/807))
+- Perform handshakes outside the accept loop ([#811](https://github.com/sigoden/dufs/issues/811))
+- Create destinations atomically without delete permission ([#813](https://github.com/sigoden/dufs/issues/813))
+- Enforce exact filesystem entry identity for auth and archives ([#815](https://github.com/sigoden/dufs/issues/815))
+- Harden symlink, alias, and digest checks ([#817](https://github.com/sigoden/dufs/issues/817))
+- Tighten WebDAV destination, listing, and token authorization ([#818](https://github.com/sigoden/dufs/issues/818))
+- Drain unread bodies before closing connections ([#825](https://github.com/sigoden/dufs/issues/825))
+- Return 207 for PROPPATCH on existing directories ([#826](https://github.com/sigoden/dufs/issues/826))
+- Escape user-controlled values in logs ([#827](https://github.com/sigoden/dufs/issues/827))
+- Reject an auth rule that has no password separator ([#828](https://github.com/sigoden/dufs/issues/828))
+
+### Refactor
+
+- Skip IPv6 bind checks when unavailable ([#773](https://github.com/sigoden/dufs/issues/773))
+- Align file action buttons for read-only entries ([#816](https://github.com/sigoden/dufs/issues/816))
+- Update SECURITY.md ([#819](https://github.com/sigoden/dufs/issues/819))
+- Replace unmaintained chrono with jiff ([#822](https://github.com/sigoden/dufs/issues/822))
+
 ## [0.47.0] - 2026-10-17
 
 ### Features
