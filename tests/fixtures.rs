@@ -1,22 +1,34 @@
 use assert_fs::fixture::TempDir;
 use assert_fs::prelude::*;
-use port_check::free_local_port;
 use reqwest::Url;
 use rstest::fixture;
+use socket2::{Domain, Protocol, Socket, Type};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 #[allow(dead_code)]
 pub type Error = Box<dyn std::error::Error>;
 
-// `free_local_port` has to release the port before dufs can bind it, so two
-// tests can pick the same port in that window (see #726). Ports are therefore
-// registered here from the moment they are picked until the server using them
-// has exited, and picking a port skips the ones already registered. The list
-// only covers a single test binary (fixtures.rs is compiled into each one),
-// which is enough because `cargo test` runs test binaries one at a time.
+// Ports are picked from below the OS ephemeral port ranges (which start at
+// 32768 on Linux and 49152 on macOS/Windows), so the kernel does not hand them
+// out as source ports for the parallel tests' outgoing connections between
+// picking a port and dufs binding it.
+const PORT_RANGE_START: u16 = 10000;
+const PORT_RANGE_END: u16 = 30000;
+const PORT_RANGE_LEN: u16 = PORT_RANGE_END - PORT_RANGE_START + 1;
+
+static NEXT_PORT: OnceLock<AtomicU16> = OnceLock::new();
+
+// A port still has to be released before dufs can bind it, so two tests can
+// pick the same port in that window (see #726). Ports are therefore registered
+// here from the moment they are picked until the server using them has exited,
+// and picking a port skips the ones already registered. The list only covers a
+// single test binary (fixtures.rs is compiled into each one), which is enough
+// because `cargo test` runs test binaries one at a time.
 #[allow(dead_code)]
 static RESERVED_PORTS: Mutex<Vec<u16>> = Mutex::new(Vec::new());
 
@@ -129,15 +141,49 @@ pub struct Port {
 impl Port {
     fn reserve() -> Port {
         let mut reserved = RESERVED_PORTS.lock().unwrap_or_else(|e| e.into_inner());
-        for _ in 0..100 {
-            let num = free_local_port().expect("Couldn't find a free local port");
-            if !reserved.contains(&num) {
-                reserved.push(num);
-                return Port { num };
+        let ipv6_available = is_ipv6_available();
+        for _ in 0..PORT_RANGE_LEN {
+            let num = next_port();
+            if reserved.contains(&num) || !is_port_free(num, ipv6_available) {
+                continue;
             }
+            reserved.push(num);
+            return Port { num };
         }
         panic!("Couldn't find a free local port");
     }
+}
+
+fn next_port() -> u16 {
+    let next = NEXT_PORT.get_or_init(|| AtomicU16::new(std::process::id() as u16));
+    let offset = next.fetch_add(1, Ordering::Relaxed);
+    PORT_RANGE_START + (offset % PORT_RANGE_LEN)
+}
+
+/// Check that dufs can bind the port on every wildcard address it listens on.
+fn is_port_free(num: u16, ipv6_available: bool) -> bool {
+    let ipv4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, num));
+    if !is_addr_bindable(ipv4, false) {
+        return false;
+    }
+    if ipv6_available {
+        let ipv6 = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, num, 0, 0));
+        if !is_addr_bindable(ipv6, true) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_addr_bindable(addr: SocketAddr, only_v6: bool) -> bool {
+    let Ok(socket) = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))
+    else {
+        return false;
+    };
+    if only_v6 && socket.set_only_v6(true).is_err() {
+        return false;
+    }
+    socket.bind(&addr.into()).is_ok()
 }
 
 impl Drop for Port {
@@ -197,7 +243,7 @@ pub fn is_ipv6_available() -> bool {
 pub fn wait_for_port(port: &Port) {
     let start_wait = Instant::now();
 
-    while !port_check::is_port_reachable(format!("localhost:{port}")) {
+    while TcpStream::connect(("localhost", port.num)).is_err() {
         sleep(Duration::from_millis(250));
 
         if start_wait.elapsed().as_secs() > 2 {

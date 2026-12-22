@@ -67,7 +67,6 @@ tls = ["tokio-rustls"]
 assert_cmd = "2"
 reqwest = { version = "0.13", features = ["blocking", "multipart", "rustls"], default-features = false }
 assert_fs = "1"
-port_check = "0.3"
 rstest = "0.29.1"
 regex = "1"
 url = "2"
