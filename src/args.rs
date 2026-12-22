@@ -142,14 +142,6 @@ pub fn build_cli() -> Command {
                 .help("Allow search files/folders"),
         )
         .arg(
-            Arg::new("external-symlinks")
-                .env("DUFS_EXTERNAL_SYMLINKS")
-				.hide_env(true)
-                .long("external-symlinks")
-                .action(ArgAction::SetTrue)
-                .help("Follow symlinks to targets outside the serve root"),
-        )
-        .arg(
             Arg::new("allow-archive")
                 .env("DUFS_ALLOW_ARCHIVE")
 				.hide_env(true)
@@ -164,6 +156,14 @@ pub fn build_cli() -> Command {
                 .long("allow-hash")
                 .action(ArgAction::SetTrue)
                 .help("Allow ?hash query to get file sha256 hash"),
+        )
+        .arg(
+            Arg::new("external-symlinks")
+                .env("DUFS_EXTERNAL_SYMLINKS")
+				.hide_env(true)
+                .long("external-symlinks")
+                .action(ArgAction::SetTrue)
+                .help("Follow symlinks to targets outside the serve root"),
         )
         .arg(
             Arg::new("enable-cors")
