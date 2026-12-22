@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [0.48.0] - 2026-12-21
+## [0.48.0] - 2026-12-22
 
 ### Features
 
@@ -45,6 +45,7 @@ All notable changes to this project will be documented in this file.
 - Drain unread bodies before closing connections ([#825](https://github.com/sigoden/dufs/issues/825))
 - Return 207 for PROPPATCH on existing directories ([#826](https://github.com/sigoden/dufs/issues/826))
 - Escape user-controlled values in logs ([#827](https://github.com/sigoden/dufs/issues/827))
+- Reject an auth rule that has no password separator ([#828](https://github.com/sigoden/dufs/issues/828))
 
 ### Refactor
 
