@@ -2822,10 +2822,33 @@ fn parse_upload_offset(headers: &HeaderMap<HeaderValue>, size: u64) -> Result<Op
     if value == "append" {
         return Ok(Some(size));
     }
+    if let Some(offset) = parse_explicit_append_offset(value, size) {
+        return Ok(Some(offset));
+    }
     // use the first range
     let ranges = parse_range(value, size).ok_or_else(err)?;
     let (start, _) = ranges.first().ok_or_else(err)?;
     Ok(Some(*start))
+}
+
+/// Parse `bytes=<size>-` or `bytes=<size>-<end>` as an append at EOF.
+fn parse_explicit_append_offset(value: &str, size: u64) -> Option<u64> {
+    let range = value.strip_prefix("bytes=")?;
+    if range.contains(',') {
+        return None;
+    }
+    let (start, end) = range.split_once('-')?;
+    let start: u64 = start.parse().ok()?;
+    if start != size {
+        return None;
+    }
+    if !end.is_empty() {
+        let end: u64 = end.parse().ok()?;
+        if end < start {
+            return None;
+        }
+    }
+    Some(size)
 }
 
 async fn sha256_file(path: &Path) -> Result<String> {

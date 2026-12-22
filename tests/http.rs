@@ -541,3 +541,62 @@ fn resumable_upload(#[with(&["--allow-upload"])] server: TestServer) -> Result<(
     assert_eq!(resp.text().unwrap(), "abc123");
     Ok(())
 }
+
+#[rstest]
+fn resumable_upload_explicit_eof_offset(
+    #[with(&["--allow-upload"])] server: TestServer,
+) -> Result<(), Error> {
+    let url = format!("{}file1", server.url());
+    let resp = fetch!(b"PUT", &url).body(b"abc".to_vec()).send()?;
+    assert_eq!(resp.status(), 201);
+    let resp = fetch!(b"PATCH", &url)
+        .header("X-Update-Range", "bytes=3-5")
+        .body(b"123".to_vec())
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    let resp = reqwest::blocking::get(&url)?;
+    assert_eq!(resp.text().unwrap(), "abc123");
+
+    let resp = fetch!(b"PATCH", &url)
+        .header("X-Update-Range", "bytes=6-")
+        .body(b"456".to_vec())
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    let resp = reqwest::blocking::get(&url)?;
+    assert_eq!(resp.text().unwrap(), "abc123456");
+
+    let url = format!("{}file2", server.url());
+    let resp = fetch!(b"PUT", &url).body(Vec::new()).send()?;
+    assert_eq!(resp.status(), 201);
+    let resp = fetch!(b"PATCH", &url)
+        .header("X-Update-Range", "bytes=0-")
+        .body(b"xyz".to_vec())
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    let resp = reqwest::blocking::get(&url)?;
+    assert_eq!(resp.text().unwrap(), "xyz");
+    Ok(())
+}
+
+#[rstest]
+fn resumable_upload_invalid_offset(
+    #[with(&["--allow-upload"])] server: TestServer,
+) -> Result<(), Error> {
+    let url = format!("{}file1", server.url());
+    let resp = fetch!(b"PUT", &url).body(b"abc".to_vec()).send()?;
+    assert_eq!(resp.status(), 201);
+    for range in ["bytes=4-6", "bytes=3-2"] {
+        let resp = fetch!(b"PATCH", &url)
+            .header("X-Update-Range", range)
+            .body(b"123".to_vec())
+            .send()?;
+        assert_eq!(resp.status(), 400);
+        assert_eq!(
+            resp.headers().get("x-dufs-error-code").unwrap(),
+            "invalid-upload-offset"
+        );
+        let resp = reqwest::blocking::get(&url)?;
+        assert_eq!(resp.text().unwrap(), "abc");
+    }
+    Ok(())
+}
