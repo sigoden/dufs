@@ -495,6 +495,10 @@ impl Server {
                     DufsErrorCode::IsADirectory.respond(&mut res);
                 } else if !allow_upload {
                     DufsErrorCode::UploadDisabled.respond(&mut res);
+                } else if headers.contains_key(CONTENT_RANGE) {
+                    // Partial PUT is not supported; ignoring the header would
+                    // replace the whole file with the partial content.
+                    DufsErrorCode::PartialPutNotSupported.respond(&mut res);
                 } else if !allow_delete && size > 0 {
                     DufsErrorCode::DeleteDisabled.respond(&mut res);
                 } else if check_preconditions_for_meta(headers, meta.as_ref(), &mut res) {

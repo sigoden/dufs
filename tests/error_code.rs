@@ -53,6 +53,30 @@ fn invalid_upload_offset(#[with(&["-A"])] server: TestServer) -> Result<(), Erro
 }
 
 #[rstest]
+fn partial_put_not_supported(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    let url = format!("{}test.txt", server.url());
+    let resp = fetch!(b"PUT", &url)
+        .header("Content-Range", "bytes 3-5/6")
+        .body("123")
+        .send()?;
+    assert_eq!(resp.status(), 400);
+    assert_eq!(error_code(&resp), Some("partial-put-not-supported"));
+    let resp = reqwest::blocking::get(&url)?;
+    assert_eq!(resp.text()?, "This is test.txt");
+
+    let url = format!("{}partial.txt", server.url());
+    let resp = fetch!(b"PUT", &url)
+        .header("Content-Range", "bytes 0-2/3")
+        .body("abc")
+        .send()?;
+    assert_eq!(resp.status(), 400);
+    assert_eq!(error_code(&resp), Some("partial-put-not-supported"));
+    let resp = fetch!(b"GET", &url).send()?;
+    assert_eq!(resp.status(), 404);
+    Ok(())
+}
+
+#[rstest]
 fn upload_disabled(server: TestServer) -> Result<(), Error> {
     let resp = fetch!(b"PUT", format!("{}new.txt", server.url()))
         .body("abc")
