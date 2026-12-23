@@ -24,6 +24,7 @@ pub enum DufsErrorCode {
     InvalidUploadOffset,
     InvalidDepth,
     InvalidDestination,
+    PartialPutNotSupported,
     // 403
     Forbidden,
     ReadonlyDescendant,
@@ -52,6 +53,7 @@ impl DufsErrorCode {
             InvalidUploadOffset => "invalid-upload-offset",
             InvalidDepth => "invalid-depth",
             InvalidDestination => "invalid-destination",
+            PartialPutNotSupported => "partial-put-not-supported",
             Forbidden => "forbidden",
             ReadonlyDescendant => "readonly-descendant",
             UploadDisabled => "upload-disabled",
@@ -71,9 +73,11 @@ impl DufsErrorCode {
     pub const fn status(self) -> StatusCode {
         use DufsErrorCode::*;
         match self {
-            InvalidPath | InvalidUploadOffset | InvalidDepth | InvalidDestination => {
-                StatusCode::BAD_REQUEST
-            }
+            InvalidPath
+            | InvalidUploadOffset
+            | InvalidDepth
+            | InvalidDestination
+            | PartialPutNotSupported => StatusCode::BAD_REQUEST,
             Forbidden | ReadonlyDescendant | UploadDisabled | DeleteDisabled | HashDisabled
             | IsADirectory | InternalError => StatusCode::FORBIDDEN,
             ArchiveDisabled => StatusCode::NOT_FOUND,
@@ -92,6 +96,7 @@ impl DufsErrorCode {
             InvalidUploadOffset => "Invalid X-Update-Range Header",
             InvalidDepth => "Invalid depth: only 0 and 1 are allowed.",
             InvalidDestination => "Invalid Destination",
+            PartialPutNotSupported => "Partial PUT is not supported",
             Forbidden => "Forbidden",
             ReadonlyDescendant => "Forbidden: the target directory contains read-only entries",
             UploadDisabled => "Forbidden: upload is disabled",
@@ -130,11 +135,12 @@ mod tests {
     #[test]
     fn codes_are_unique() {
         use DufsErrorCode::*;
-        const ALL: [DufsErrorCode; 17] = [
+        const ALL: [DufsErrorCode; 18] = [
             InvalidPath,
             InvalidUploadOffset,
             InvalidDepth,
             InvalidDestination,
+            PartialPutNotSupported,
             Forbidden,
             ReadonlyDescendant,
             UploadDisabled,
