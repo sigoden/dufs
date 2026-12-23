@@ -56,6 +56,9 @@ const IFRAME_FORMATS = [
   ".mp3", ".ogg", ".wav", ".m4a",
 ];
 
+// Formats that can execute scripts and therefore must be sandboxed
+const IFRAME_SANDBOX_FORMATS = [".svg"];
+
 const MAX_SUBPATHS_COUNT = 1000;
 
 const ICONS = {
@@ -840,7 +843,8 @@ async function setupEditorPage() {
     const url = baseUrl();
     const ext = extName(baseName(url));
     if (IFRAME_FORMATS.find(v => v === ext)) {
-      $notEditable.insertAdjacentHTML("afterend", `<iframe src="${url}" sandbox width="100%" height="${window.innerHeight - 100}px"></iframe>`);
+      const sandbox = IFRAME_SANDBOX_FORMATS.find(v => v === ext) ? " sandbox" : "";
+      $notEditable.insertAdjacentHTML("afterend", `<iframe src="${url}"${sandbox} width="100%" height="${window.innerHeight - 100}px"></iframe>`);
     } else {
       $notEditable.classList.remove("hidden");
       $notEditable.textContent = "Cannot edit because file is too large or binary.";
