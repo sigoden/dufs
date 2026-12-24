@@ -1827,12 +1827,12 @@ impl Server {
 
         match fs::rename(path, &dest.path).await {
             Ok(()) => {}
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::AlreadyExists
-                ) =>
-            {
+            Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => {
+                DufsErrorCode::Conflict
+                    .respond_with(res, "Conflict: destination directory is not empty");
+                return Ok(());
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 DufsErrorCode::Conflict.respond(res);
                 return Ok(());
             }
