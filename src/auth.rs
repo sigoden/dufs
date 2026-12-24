@@ -585,6 +585,13 @@ impl AccessPaths {
                 Some((path, "rw")) => (path, AccessPerm::ReadWrite),
                 _ => return None,
             };
+            // Empty items from an accidental `,,` or a permission-only `:rw`
+            // item must not silently parse as the root path and grant
+            // permission on the whole tree. Explicit root rules like `/` or
+            // `/:rw` still have a non-empty path here.
+            if path.is_empty() {
+                return None;
+            }
             let trimmed = path.trim_matches('/');
             if !trimmed.is_empty() && trimmed.split('/').count() > MAX_ACCESS_PATH_DEPTH {
                 return None;
@@ -1760,11 +1767,21 @@ mod tests {
             "user:pass@/:rw,/dir//secret:ro",
             "user:pass@/:rw,/dir\\secret:ro",
             "user:pass@/:rw,/dir:ro,/dir:rw",
+            "user:pass@/public,,/other",
+            "user:pass@/public,,,,/other",
+            "user:pass@/dir:rw,:rw",
+            "user:pass@/dir:rw,:ro",
+            "@/public,,/other",
+            "@/dir:rw,:rw",
+            "@/dir:rw,:ro",
             "user@/:rw",
         ] {
             assert!(AccessControl::new(&[rule]).is_err(), "{rule}");
         }
         assert!(AccessControl::new(&["user:pass@/:rw,/dir:ro,/dir/sub:rw"]).is_ok());
+        assert!(AccessControl::new(&["@/"]).is_ok());
+        assert!(AccessControl::new(&["@/:ro"]).is_ok());
+        assert!(AccessControl::new(&["@/:rw"]).is_ok());
     }
 
     #[test]
