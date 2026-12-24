@@ -2514,7 +2514,48 @@ async fn is_same_resource(src: &Path, dest: &Path) -> bool {
             }
         }
     }
+    #[cfg(windows)]
+    {
+        if same_windows_file_identity(src, dest).await {
+            return true;
+        }
+    }
     false
+}
+
+#[cfg(windows)]
+async fn same_windows_file_identity(src: &Path, dest: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+    };
+
+    fn identity(path: &Path) -> Option<(u32, u64)> {
+        let file = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .ok()?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+        if ok == 0 {
+            return None;
+        }
+        Some((
+            info.dwVolumeSerialNumber,
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        ))
+    }
+
+    let src = src.to_path_buf();
+    let dest = dest.to_path_buf();
+    tokio::task::spawn_blocking(move || match (identity(&src), identity(&dest)) {
+        (Some(src), Some(dest)) => src == dest,
+        _ => false,
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Whether `path` is a symlink, or a directory containing one at any depth.
