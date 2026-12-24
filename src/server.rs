@@ -332,9 +332,12 @@ impl Server {
         let path = path.as_path();
 
         let meta = fs::metadata(path).await.ok();
-        let (is_miss, is_dir, is_file, size) = match &meta {
-            Some(meta) => (false, meta.is_dir(), meta.is_file(), meta.len()),
-            None => (true, false, false, 0),
+        let entry_exists = fs::symlink_metadata(path).await.is_ok();
+        let target_miss = meta.is_none();
+        let entry_miss = !entry_exists;
+        let (is_dir, is_file, size) = match &meta {
+            Some(meta) => (meta.is_dir(), meta.is_file(), meta.len()),
+            None => (false, false, 0),
         };
 
         let allow_upload = self.args.allow_upload;
@@ -345,7 +348,12 @@ impl Server {
         let render_spa = self.args.render_spa;
         let render_try_index = self.args.render_try_index;
 
-        if self.guard_root_contained(path).await {
+        let guard_root = match method.as_str() {
+            "MOVE" | "DELETE" => self.guard_root_contained_final_symlink_entry(path).await,
+            "COPY" => self.guard_root_contained_entry(path).await,
+            _ => self.guard_root_contained(path).await,
+        };
+        if guard_root {
             self.handle_not_found(&query_params, head_only, &mut res)
                 .await?;
             return Ok(res);
@@ -514,7 +522,7 @@ impl Server {
                 }
             }
             Method::PATCH => {
-                if is_miss {
+                if target_miss {
                     status_not_found(&mut res);
                 } else if !allow_upload {
                     DufsErrorCode::UploadDisabled.respond(&mut res);
@@ -551,7 +559,7 @@ impl Server {
             Method::DELETE => {
                 if !allow_delete {
                     DufsErrorCode::DeleteDisabled.respond(&mut res);
-                } else if !is_miss {
+                } else if !entry_miss {
                     if is_dir && Self::has_restricted_descendant(&access_paths) {
                         DufsErrorCode::ReadonlyDescendant.respond(&mut res);
                     } else if check_preconditions_for_meta(headers, meta.as_ref(), &mut res) {
@@ -596,7 +604,7 @@ impl Server {
                     }
                 }
                 "PROPPATCH" => {
-                    if !is_miss {
+                    if !target_miss {
                         if check_preconditions_for_meta(headers, meta.as_ref(), &mut res) {
                             self.handle_proppatch(req_path, &mut res).await?;
                         }
@@ -607,7 +615,7 @@ impl Server {
                 "MKCOL" => {
                     if !allow_upload {
                         DufsErrorCode::UploadDisabled.respond(&mut res);
-                    } else if !is_miss {
+                    } else if !entry_miss {
                         DufsErrorCode::AlreadyExists.respond(&mut res);
                     } else if check_preconditions_for_meta(headers, meta.as_ref(), &mut res) {
                         self.handle_mkcol(path, &mut res).await?;
@@ -616,7 +624,7 @@ impl Server {
                 "COPY" => {
                     if !allow_upload {
                         DufsErrorCode::UploadDisabled.respond(&mut res);
-                    } else if is_miss {
+                    } else if entry_miss {
                         status_not_found(&mut res);
                     } else if check_preconditions_for_meta(headers, meta.as_ref(), &mut res) {
                         self.handle_copy(path, &req, user.as_deref(), &mut res)
@@ -628,7 +636,7 @@ impl Server {
                         DufsErrorCode::UploadDisabled.respond(&mut res);
                     } else if !allow_delete {
                         DufsErrorCode::DeleteDisabled.respond(&mut res);
-                    } else if is_miss {
+                    } else if entry_miss {
                         status_not_found(&mut res);
                     } else if is_dir && Self::has_restricted_descendant(&access_paths) {
                         DufsErrorCode::ReadonlyDescendant.respond(&mut res);
@@ -648,7 +656,7 @@ impl Server {
                 }
                 "UNLOCK" => {
                     // Fake unlock
-                    if is_miss {
+                    if target_miss {
                         status_not_found(&mut res);
                     }
                 }
@@ -1548,8 +1556,41 @@ impl Server {
     }
 
     async fn handle_mkcol(&self, path: &Path, res: &mut Response) -> Result<()> {
-        fs::create_dir_all(path).await?;
-        *res.status_mut() = StatusCode::CREATED;
+        if fs::symlink_metadata(path).await.is_ok() {
+            DufsErrorCode::AlreadyExists.respond(res);
+            return Ok(());
+        }
+        for ancestor in path.ancestors().skip(1) {
+            if ancestor.as_os_str().is_empty() {
+                break;
+            }
+            match fs::metadata(ancestor).await {
+                Ok(meta) if meta.is_dir() => break,
+                Ok(_) => {
+                    DufsErrorCode::Conflict.respond(res);
+                    return Ok(());
+                }
+                Err(_) => {
+                    if fs::symlink_metadata(ancestor).await.is_ok() {
+                        DufsErrorCode::Conflict.respond(res);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        match fs::create_dir_all(path).await {
+            Ok(()) => {
+                *res.status_mut() = StatusCode::CREATED;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                if fs::symlink_metadata(path).await.is_ok() {
+                    DufsErrorCode::AlreadyExists.respond(res);
+                } else {
+                    DufsErrorCode::Conflict.respond(res);
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
         Ok(())
     }
 
@@ -1573,18 +1614,21 @@ impl Server {
             return Ok(());
         }
 
-        if self.guard_root_contained(&dest.path).await {
-            DufsErrorCode::InvalidDestination.respond(res);
-            return Ok(());
-        }
-
         let Some(overwrite) = parse_overwrite(req.headers()) else {
             DufsErrorCode::InvalidOverwrite.respond(res);
             return Ok(());
         };
-        if is_same_resource(path, &dest.path).await {
+        if is_same_entry(path, &dest.path).await || is_same_target(path, &dest.path).await {
             DufsErrorCode::Forbidden
                 .respond_with(res, "Forbidden: source and destination are the same");
+            return Ok(());
+        }
+        if fs::metadata(path).await.is_err() {
+            status_not_found(res);
+            return Ok(());
+        }
+        if self.guard_root_contained(&dest.path).await {
+            DufsErrorCode::InvalidDestination.respond(res);
             return Ok(());
         }
         if fs::symlink_metadata(&dest.path).await.is_ok() {
@@ -1657,7 +1701,10 @@ impl Server {
             }
         }
 
-        if self.guard_root_contained(&dest.path).await {
+        if self
+            .guard_root_contained_final_symlink_entry(&dest.path)
+            .await
+        {
             DufsErrorCode::InvalidDestination.respond(res);
             return Ok(());
         }
@@ -1666,14 +1713,26 @@ impl Server {
             DufsErrorCode::InvalidOverwrite.respond(res);
             return Ok(());
         };
-        if !dest.case_rename && is_same_resource(path, &dest.path).await {
+        if !dest.case_rename && is_same_entry(path, &dest.path).await {
             DufsErrorCode::Forbidden
                 .respond_with(res, "Forbidden: source and destination are the same");
             return Ok(());
         }
-        if fs::symlink_metadata(&dest.path).await.is_ok() && !overwrite {
+        if !dest.case_rename && fs::symlink_metadata(&dest.path).await.is_ok() && !overwrite {
             DufsErrorCode::DestinationExists.respond(res);
             return Ok(());
+        }
+        let src_is_dir = fs::symlink_metadata(path)
+            .await
+            .map(|meta| meta.is_dir())
+            .unwrap_or(false);
+        if src_is_dir {
+            if let Ok(dest_meta) = fs::symlink_metadata(&dest.path).await {
+                if !dest_meta.is_dir() {
+                    DufsErrorCode::InvalidDestination.respond(res);
+                    return Ok(());
+                }
+            }
         }
 
         ensure_path_parent(&dest.path).await?;
@@ -1860,6 +1919,51 @@ impl Server {
         !self.is_root_contained(check_path.as_path()).await
     }
 
+    /// Like `guard_root_contained`, but treats a dangling final symlink as an
+    /// entry inside its containing directory. Operations that only rename or
+    /// unlink the entry do not follow the link, so failing to canonicalize a
+    /// dangling target must not hide the entry from them.
+    async fn guard_root_contained_entry(&self, path: &Path) -> bool {
+        if !self.guard_root_contained(path).await {
+            return false;
+        }
+        if fs::canonicalize(path).await.is_ok() {
+            return true;
+        }
+        let is_final_symlink = fs::symlink_metadata(path)
+            .await
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false);
+        if !is_final_symlink {
+            return true;
+        }
+        match path.parent() {
+            Some(parent) => !self.is_root_contained(parent).await,
+            None => true,
+        }
+    }
+
+    /// Like `guard_root_contained`, but treats a final symlink as the directory
+    /// entry itself without checking where it points. Renaming or unlinking the
+    /// entry does not follow it, and an external link must remain manageable
+    /// over HTTP instead of becoming undeletable.
+    async fn guard_root_contained_final_symlink_entry(&self, path: &Path) -> bool {
+        if self.args.external_symlinks {
+            return false;
+        }
+        let is_final_symlink = fs::symlink_metadata(path)
+            .await
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false);
+        if !is_final_symlink {
+            return self.guard_root_contained(path).await;
+        }
+        match path.parent() {
+            Some(parent) => !self.is_root_contained(parent).await,
+            None => true,
+        }
+    }
+
     async fn is_root_contained(&self, path: &Path) -> bool {
         fs::canonicalize(path)
             .await
@@ -1961,7 +2065,7 @@ impl Server {
         if fs::symlink_metadata(&candidate).await.is_err() {
             return None;
         }
-        if !is_same_resource(src, &candidate).await {
+        if !is_same_entry(src, &candidate).await {
             return None;
         }
         Some(candidate)
@@ -2551,14 +2655,39 @@ fn parse_overwrite(headers: &HeaderMap) -> Option<bool> {
     }
 }
 
-/// Whether two paths resolve to the same file or directory, including
-/// case-insensitive aliases and hard links.
-async fn is_same_resource(src: &Path, dest: &Path) -> bool {
-    if let (Ok(src), Ok(dest)) = (fs::canonicalize(src).await, fs::canonicalize(dest).await) {
-        if src == dest {
+/// Whether both paths name the same filesystem object without following a
+/// symlink in the final component.
+///
+/// This matches what `rename` operates on: `MOVE` must reject an entry onto
+/// itself (including a dangling symlink), but two distinct symlinks pointing
+/// at the same target are different entries and may replace each other. Hard
+/// links and case-insensitive spellings of one entry share the same identity.
+async fn is_same_entry(src: &Path, dest: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(src), Ok(dest)) = (
+            fs::symlink_metadata(src).await,
+            fs::symlink_metadata(dest).await,
+        ) {
+            if src.dev() == dest.dev() && src.ino() == dest.ino() {
+                return true;
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if same_windows_file_identity(src, dest, true).await {
             return true;
         }
     }
+    false
+}
+
+/// Whether both paths resolve to the same target after following any final
+/// symlink. Used by `COPY`, where writing a different entry that aliases the
+/// same target could truncate the source.
+async fn is_same_target(src: &Path, dest: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -2570,7 +2699,7 @@ async fn is_same_resource(src: &Path, dest: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        if same_windows_file_identity(src, dest).await {
+        if same_windows_file_identity(src, dest, false).await {
             return true;
         }
     }
@@ -2578,17 +2707,22 @@ async fn is_same_resource(src: &Path, dest: &Path) -> bool {
 }
 
 #[cfg(windows)]
-async fn same_windows_file_identity(src: &Path, dest: &Path) -> bool {
+async fn same_windows_file_identity(src: &Path, dest: &Path, no_follow: bool) -> bool {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT,
     };
 
-    fn identity(path: &Path) -> Option<(u32, u64)> {
+    fn identity(path: &Path, no_follow: bool) -> Option<(u32, u64)> {
+        let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
+        if no_follow {
+            flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+        }
         let file = std::fs::OpenOptions::new()
             .access_mode(0)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .custom_flags(flags)
             .open(path)
             .ok()?;
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
@@ -2604,9 +2738,11 @@ async fn same_windows_file_identity(src: &Path, dest: &Path) -> bool {
 
     let src = src.to_path_buf();
     let dest = dest.to_path_buf();
-    tokio::task::spawn_blocking(move || match (identity(&src), identity(&dest)) {
-        (Some(src), Some(dest)) => src == dest,
-        _ => false,
+    tokio::task::spawn_blocking(move || {
+        match (identity(&src, no_follow), identity(&dest, no_follow)) {
+            (Some(src), Some(dest)) => src == dest,
+            _ => false,
+        }
     })
     .await
     .unwrap_or(false)

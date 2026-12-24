@@ -40,6 +40,8 @@ pub enum DufsErrorCode {
     MissingUploadOffset,
     AlreadyExists,
     MethodNotAllowed,
+    // 409
+    Conflict,
     // 412
     PreconditionFailed,
     DestinationExists,
@@ -67,6 +69,7 @@ impl DufsErrorCode {
             MissingUploadOffset => "missing-upload-offset",
             AlreadyExists => "already-exists",
             MethodNotAllowed => "method-not-allowed",
+            Conflict => "conflict",
             PreconditionFailed => "precondition-failed",
             DestinationExists => "destination-exists",
         }
@@ -87,6 +90,7 @@ impl DufsErrorCode {
             MissingUploadOffset | AlreadyExists | MethodNotAllowed => {
                 StatusCode::METHOD_NOT_ALLOWED
             }
+            Conflict => StatusCode::CONFLICT,
             PreconditionFailed | DestinationExists => StatusCode::PRECONDITION_FAILED,
         }
     }
@@ -111,6 +115,7 @@ impl DufsErrorCode {
             ArchiveDisabled => "Not Found",
             MissingUploadOffset => "",
             AlreadyExists => "Already exists",
+            Conflict => "Conflict",
             MethodNotAllowed | PreconditionFailed | DestinationExists => "",
         }
     }
@@ -139,7 +144,7 @@ mod tests {
     #[test]
     fn codes_are_unique() {
         use DufsErrorCode::*;
-        const ALL: [DufsErrorCode; 19] = [
+        const ALL: [DufsErrorCode; 20] = [
             InvalidPath,
             InvalidUploadOffset,
             InvalidDepth,
@@ -157,6 +162,7 @@ mod tests {
             MissingUploadOffset,
             AlreadyExists,
             MethodNotAllowed,
+            Conflict,
             PreconditionFailed,
             DestinationExists,
         ];

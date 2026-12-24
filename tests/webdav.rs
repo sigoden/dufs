@@ -537,6 +537,26 @@ fn move_case_only_rename(#[with(&["-A"])] server: TestServer) -> Result<(), Erro
 }
 
 #[rstest]
+fn move_case_only_rename_overwrite_false(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    let origin_url = format!("{}test.txt", server.url());
+    let new_url = format!("{}TEST.TXT", server.url());
+    let resp = fetch!(b"MOVE", &origin_url)
+        .header("Destination", &new_url)
+        .header("Overwrite", "F")
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    let resp = reqwest::blocking::get(&new_url)?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text()?, "This is test.txt");
+    let names: Vec<String> = std::fs::read_dir(server.path())?
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(names.iter().any(|name| name == "TEST.TXT"));
+    assert!(!names.iter().any(|name| name == "test.txt"));
+    Ok(())
+}
+
+#[rstest]
 fn move_overwrite_false_missing_destination(
     #[with(&["-A"])] server: TestServer,
 ) -> Result<(), Error> {
