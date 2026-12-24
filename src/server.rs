@@ -481,7 +481,7 @@ impl Server {
                         self.handle_send_file(path, headers, head_only, &mut res)
                             .await?;
                     }
-                } else if target_miss
+                } else if entry_miss
                     && has_query_flag(&query_params, "edit")
                     && has_query_flag(&query_params, "new")
                 {
@@ -1452,6 +1452,10 @@ impl Server {
             DufsErrorCode::UploadDisabled.respond(res);
             return Ok(());
         }
+        if has_unusable_ancestor(path).await {
+            DufsErrorCode::Conflict.respond(res);
+            return Ok(());
+        }
         let href = format!(
             "/{}",
             normalize_path(path.strip_prefix(&self.args.serve_path)?)
@@ -1606,23 +1610,9 @@ impl Server {
             DufsErrorCode::AlreadyExists.respond(res);
             return Ok(());
         }
-        for ancestor in path.ancestors().skip(1) {
-            if ancestor.as_os_str().is_empty() {
-                break;
-            }
-            match fs::metadata(ancestor).await {
-                Ok(meta) if meta.is_dir() => break,
-                Ok(_) => {
-                    DufsErrorCode::Conflict.respond(res);
-                    return Ok(());
-                }
-                Err(_) => {
-                    if fs::symlink_metadata(ancestor).await.is_ok() {
-                        DufsErrorCode::Conflict.respond(res);
-                        return Ok(());
-                    }
-                }
-            }
+        if has_unusable_ancestor(path).await {
+            DufsErrorCode::Conflict.respond(res);
+            return Ok(());
         }
         match fs::create_dir_all(path).await {
             Ok(()) => {
@@ -2683,6 +2673,28 @@ async fn ensure_path_parent(path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether the nearest existing ancestor of `path` cannot act as a directory:
+/// it is a non-directory entry or an existing link whose target cannot be
+/// followed (dangling symlink or symlink loop). Missing ancestors are skipped
+/// because callers may create them.
+async fn has_unusable_ancestor(path: &Path) -> bool {
+    for ancestor in path.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        match fs::metadata(ancestor).await {
+            Ok(meta) if meta.is_dir() => return false,
+            Ok(_) => return true,
+            Err(_) => {
+                if fs::symlink_metadata(ancestor).await.is_ok() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Parse the WebDAV `Overwrite` header (RFC 4918 section 10.6). The `T`/`F`
