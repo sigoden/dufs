@@ -722,6 +722,49 @@ fn move_onto_symlink_alias_replaces_entry(
     Ok(())
 }
 
+/// `MOVE` must not let a symlink overwrite the object it resolves to, which
+/// would replace the target's content with a self-referential link.
+#[cfg(unix)]
+#[rstest]
+fn move_symlink_onto_its_target_rejected(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    std::fs::write(server.path().join("b"), "TARGET")?;
+    symlink_file("b", server.path().join("a"))?;
+
+    let resp = fetch!(b"MOVE", format!("{}a", server.url()))
+        .header("Destination", format!("{}b", server.url()))
+        .header("Overwrite", "T")
+        .send()?;
+    assert_eq!(resp.status(), 403);
+    assert_eq!(std::fs::read_to_string(server.path().join("b"))?, "TARGET");
+    assert!(std::fs::symlink_metadata(server.path().join("a"))?.is_symlink());
+    assert_eq!(
+        std::fs::read_link(server.path().join("a"))?,
+        std::path::PathBuf::from("b")
+    );
+    Ok(())
+}
+
+/// Moving a regular file onto a symlink that points to it only replaces the
+/// link entry, so it must remain allowed.
+#[cfg(unix)]
+#[rstest]
+fn move_file_onto_symlink_to_itself_allowed(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    std::fs::write(server.path().join("a"), "DATA")?;
+    symlink_file("a", server.path().join("b"))?;
+
+    let resp = fetch!(b"MOVE", format!("{}a", server.url()))
+        .header("Destination", format!("{}b", server.url()))
+        .header("Overwrite", "T")
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    assert!(std::fs::symlink_metadata(server.path().join("a")).is_err());
+    assert!(!std::fs::symlink_metadata(server.path().join("b"))?.is_symlink());
+    assert_eq!(std::fs::read_to_string(server.path().join("b"))?, "DATA");
+    Ok(())
+}
+
 /// `COPY` must still reject distinct symlink entries that share a target,
 /// because overwriting one would truncate the target read through the other.
 #[cfg(unix)]

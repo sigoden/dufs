@@ -8,7 +8,7 @@ use crate::http_utils::{body_full, drain_or_close_body, IncomingStream, LengthLi
 use crate::noscript::{detect_noscript, generate_noscript_html};
 use crate::path_utils::{
     has_unusable_ancestor, is_symlink_path, relative_path, resolve_target, resolve_target_rel,
-    same_entry, same_target, ResolvedTarget,
+    same_entry, same_target, symlink_targets_entry, ResolvedTarget,
 };
 use crate::utils::{
     contains_ntfs_stream_syntax, decode_uri, encode_uri, get_file_name, glob,
@@ -1779,6 +1779,13 @@ impl Server {
         if !dest.case_rename && same_entry(path, &dest.path).await {
             DufsErrorCode::Forbidden
                 .respond_with(res, "Forbidden: source and destination are the same");
+            return Ok(());
+        }
+        if !dest.case_rename && symlink_targets_entry(path, &dest.path).await {
+            DufsErrorCode::Forbidden.respond_with(
+                res,
+                "Forbidden: destination is the target of the source symlink",
+            );
             return Ok(());
         }
         if !dest.case_rename && fs::symlink_metadata(&dest.path).await.is_ok() && !overwrite {
