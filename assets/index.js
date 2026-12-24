@@ -226,6 +226,9 @@ class Uploader {
     this.speedTimes = [];
     this.currentSpeed = 0;
     this.uploadOffset = 0;
+    this.uploadEtag = null;
+    this.resumable = false;
+    this.active = false;
     this.lastUptime = 0;
     this.name = [...pathParts, file.name].join("/");
     this.idx = Uploader.globalIdx++;
@@ -293,24 +296,33 @@ class Uploader {
         } else {
           if (ajax.status != 0) {
             const code = ajax.getResponseHeader("x-dufs-error-code");
+            let reason;
             if (code === "upload-disabled") {
-              this.fail("upload is disabled");
+              reason = "upload is disabled";
             } else if (code === "delete-disabled") {
-              this.fail("overwriting is disabled");
+              reason = "overwriting is disabled";
             } else if (code === "readonly-descendant") {
-              this.fail("directory contains read-only entries");
+              reason = "directory contains read-only entries";
             } else {
-              this.fail(`${ajax.status} ${ajax.statusText}`);
+              reason = `${ajax.status} ${ajax.statusText}`;
             }
+            const canResume =
+              ajax.status >= 500 ||
+              ajax.status === 408 ||
+              (ajax.status === 412 && this.uploadOffset > 0);
+            this.fail(reason, canResume);
           }
         }
       }
     })
-    ajax.addEventListener("error", () => this.fail(), false);
-    ajax.addEventListener("abort", () => this.fail(), false);
+    ajax.addEventListener("error", () => this.fail("", true), false);
+    ajax.addEventListener("abort", () => this.fail("", true), false);
     if (this.uploadOffset > 0) {
       ajax.open("PATCH", url);
       ajax.setRequestHeader("X-Update-Range", "append");
+      if (this.uploadEtag) {
+        ajax.setRequestHeader("If-Match", this.uploadEtag);
+      }
       ajax.send(this.file.slice(this.uploadOffset));
     } else {
       ajax.open("PUT", url);
@@ -319,18 +331,56 @@ class Uploader {
     }
   }
 
-  async retry() {
+  async findResumePoint() {
     const { url } = this;
-    let res = await fetch(url, {
+    const res = await fetch(url, {
       method: "HEAD",
     });
-    let uploadOffset = 0;
-    if (res.status == 200) {
-      let value = res.headers.get("content-length");
-      uploadOffset = parseInt(value) || 0;
+    if (res.status !== 200) return null;
+    const remoteSize = Number.parseInt(res.headers.get("content-length") ?? "", 10);
+    if (!Number.isSafeInteger(remoteSize) || remoteSize <= 0 || remoteSize > this.file.size) {
+      return null;
     }
-    this.uploadOffset = uploadOffset;
-    this.ajax();
+    const rangeRes = await fetch(url, {
+      headers: {
+        Range: `bytes=0-${remoteSize - 1}`,
+      },
+    });
+    if (rangeRes.status !== 206 && rangeRes.status !== 200) return null;
+    if (rangeRes.status === 206) {
+      const contentRange = rangeRes.headers.get("content-range");
+      if (!contentRange || !contentRange.startsWith(`bytes 0-${remoteSize - 1}/`)) {
+        return null;
+      }
+    }
+    const remote = new Uint8Array(await rangeRes.arrayBuffer());
+    if (remote.length !== remoteSize) return null;
+    const local = new Uint8Array(await this.file.slice(0, remoteSize).arrayBuffer());
+    if (local.length !== remote.length) return null;
+    for (let i = 0; i < remote.length; i++) {
+      if (remote[i] !== local[i]) return null;
+    }
+    return {
+      offset: remoteSize,
+      etag: rangeRes.headers.get("etag") || res.headers.get("etag"),
+    };
+  }
+
+  async retry() {
+    failUploaders.delete(this.idx);
+    this.uploadOffset = 0;
+    this.uploadEtag = null;
+    if (this.resumable) {
+      try {
+        const resumePoint = await this.findResumePoint();
+        if (resumePoint) {
+          this.uploadOffset = resumePoint.offset;
+          this.uploadEtag = resumePoint.etag;
+        }
+      } catch { }
+    }
+    Uploader.queues.push(this);
+    Uploader.runQueue();
   }
 
   progress(event) {
@@ -375,16 +425,25 @@ class Uploader {
     this.$size.textContent = formatUploadSize(this.file.size, this.file.size);
     this.$speed.textContent = "";
     this.$eta.textContent = "";
+    this.uploadOffset = 0;
+    this.uploadEtag = null;
+    this.resumable = false;
     failUploaders.delete(this.idx);
-    Uploader.runnings--;
-    Uploader.runQueue();
+    this.finish();
   }
 
-  fail(reason = "") {
+  fail(reason = "", resumable = false) {
+    this.resumable = resumable;
     this.$status.innerHTML = `<span title="${reason}">✗</span><span class="retry-btn" id="retry${this.idx}" title="Retry">↻</span>`;
     this.$speed.textContent = "";
     this.$eta.textContent = "";
     failUploaders.set(this.idx, this);
+    this.finish();
+  }
+
+  finish() {
+    if (!this.active) return;
+    this.active = false;
     Uploader.runnings--;
     Uploader.runQueue();
   }
@@ -407,6 +466,7 @@ Uploader.runQueue = async () => {
   if (Uploader.queues.length == 0) return;
   Uploader.runnings++;
   let uploader = Uploader.queues.shift();
+  uploader.active = true;
   if (!Uploader.auth) {
     Uploader.auth = true;
     try {
