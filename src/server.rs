@@ -1573,11 +1573,16 @@ impl Server {
             return Ok(());
         }
 
-        let overwrite = req
-            .headers()
-            .get("overwrite")
-            .map(|v| v.as_bytes() != b"F")
-            .unwrap_or(true);
+        if is_same_resource(path, &dest).await {
+            DufsErrorCode::Forbidden
+                .respond_with(res, "Forbidden: source and destination are the same");
+            return Ok(());
+        }
+
+        let Some(overwrite) = parse_overwrite(req.headers()) else {
+            DufsErrorCode::InvalidOverwrite.respond(res);
+            return Ok(());
+        };
         if fs::symlink_metadata(&dest).await.is_ok() {
             if !overwrite {
                 DufsErrorCode::DestinationExists.respond(res);
@@ -1653,11 +1658,16 @@ impl Server {
             return Ok(());
         }
 
-        let overwrite = req
-            .headers()
-            .get("overwrite")
-            .map(|v| v.as_bytes() != b"F")
-            .unwrap_or(true);
+        if is_same_resource(path, &dest).await {
+            DufsErrorCode::Forbidden
+                .respond_with(res, "Forbidden: source and destination are the same");
+            return Ok(());
+        }
+
+        let Some(overwrite) = parse_overwrite(req.headers()) else {
+            DufsErrorCode::InvalidOverwrite.respond(res);
+            return Ok(());
+        };
         if fs::symlink_metadata(&dest).await.is_ok() && !overwrite {
             DufsErrorCode::DestinationExists.respond(res);
             return Ok(());
@@ -2468,6 +2478,43 @@ async fn ensure_path_parent(path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Parse the WebDAV `Overwrite` header (RFC 4918 section 10.6). The `T`/`F`
+/// literals are case-insensitive; any other value is rejected rather than
+/// treated as an implicit overwrite.
+fn parse_overwrite(headers: &HeaderMap) -> Option<bool> {
+    let value = match headers.get("overwrite") {
+        Some(value) => value.as_bytes(),
+        None => return Some(true),
+    };
+    if value.eq_ignore_ascii_case(b"T") {
+        Some(true)
+    } else if value.eq_ignore_ascii_case(b"F") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Whether two paths resolve to the same file or directory, including
+/// case-insensitive aliases and hard links.
+async fn is_same_resource(src: &Path, dest: &Path) -> bool {
+    if let (Ok(src), Ok(dest)) = (fs::canonicalize(src).await, fs::canonicalize(dest).await) {
+        if src == dest {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(src), Ok(dest)) = (fs::metadata(src).await, fs::metadata(dest).await) {
+            if src.dev() == dest.dev() && src.ino() == dest.ino() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Whether `path` is a symlink, or a directory containing one at any depth.

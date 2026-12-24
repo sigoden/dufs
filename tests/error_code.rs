@@ -160,6 +160,17 @@ fn copy_destination_exists(#[with(&["-A"])] server: TestServer) -> Result<(), Er
 }
 
 #[rstest]
+fn copy_invalid_overwrite(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    let resp = fetch!(b"COPY", format!("{}test.txt", server.url()))
+        .header("Destination", format!("{}index.html", server.url()))
+        .header("Overwrite", "false")
+        .send()?;
+    assert_eq!(resp.status(), 400);
+    assert_eq!(error_code(&resp), Some("invalid-overwrite"));
+    Ok(())
+}
+
+#[rstest]
 fn move_destination_exists(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     let resp = fetch!(b"MOVE", format!("{}test.txt", server.url()))
         .header("Destination", format!("{}index.html", server.url()))
