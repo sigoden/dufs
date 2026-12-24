@@ -156,16 +156,20 @@ non-sensitive file.
 
 ### Authentication protocol and credential-handling limits
 
-Digest authentication uses MD5 because the protocol requires it. A `$6$` password-hash account
+Digest authentication uses MD5 because the protocol requires it. It does not track nonce counts, so
+a captured `Authorization` header can be replayed against the same method and request target until
+the nonce expires (`digest-auth-timeout`, one hour by default); `qop=auth` also does not authenticate
+the request body. A `$6$` password-hash account
 cannot verify Digest, so when any account uses one *dufs* advertises only Basic authentication;
 without TLS, the password is then sent in clear text. There is no login rate limiting or account
 lockout. Plaintext passwords and the share-token signing secret (`--tokengen-secret`,
 `DUFS_TOKENGEN_SECRET`, or the configuration file) on the command line or in configuration files can
 leak through process listings or file permissions.
 
-**How to avoid:** Put TLS in front of *dufs* and use strong, random, long passwords; add network-level
-throttling or access controls; avoid plaintext passwords and the signing secret on the command line;
-protect configuration files; and restrict process visibility.
+**How to avoid:** Put TLS in front of *dufs* and use strong, random, long passwords; keep
+`digest-auth-timeout` short; add network-level throttling or access controls; avoid plaintext
+passwords and the signing secret on the command line; protect configuration files; and restrict
+process visibility.
 
 ### `--external-symlinks`
 
