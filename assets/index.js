@@ -715,7 +715,7 @@ function addPath(file, index, showMove, showDelete) {
     }
   }
   if (!isDir) {
-    if (canEdit && file.editable !== false) {
+    if (canEdit) {
       actionEditOrView = `<a class="action-btn" title="Edit file" target="_blank" href="${url}?edit">${ICONS.edit}</a>`;
     } else {
       actionEditOrView = `<a class="action-btn" title="View file" target="_blank" href="${url}?view">${ICONS.view}</a>`;

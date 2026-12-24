@@ -396,8 +396,11 @@ fn get_file_edit(server: TestServer) -> Result<(), Error> {
 fn get_file_edit_bin(server: TestServer) -> Result<(), Error> {
     let resp = fetch!(b"GET", format!("{}{BIN_FILE}?edit", server.url())).send()?;
     assert_eq!(resp.status(), 200);
-    let editable = retrieve_edit_file(&resp.text().unwrap()).unwrap();
+    let body = resp.text()?;
+    let editable = retrieve_edit_file(&body).unwrap();
     assert!(!editable);
+    let json = utils::retrieve_json(&body).unwrap();
+    assert_eq!(json["kind"].as_str(), Some("View"));
     Ok(())
 }
 
