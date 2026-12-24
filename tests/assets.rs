@@ -2,7 +2,9 @@ mod fixtures;
 mod utils;
 
 use assert_fs::fixture::TempDir;
-use fixtures::{port, server, tmpdir, wait_for_port, Error, Port, TestServer, DIR_ASSETS};
+use fixtures::{
+    port, server, tmpdir, wait_for_port, CommandSpawn, Error, Port, TestServer, DIR_ASSETS,
+};
 use rstest::rstest;
 use std::process::{Command, Stdio};
 
@@ -168,7 +170,7 @@ fn head_asset_override(tmpdir: TempDir, port: Port) -> Result<(), Error> {
         .arg("--assets")
         .arg(tmpdir.join(DIR_ASSETS))
         .stdout(Stdio::piped())
-        .spawn()?;
+        .spawn_locked()?;
 
     wait_for_port(&port);
 
@@ -226,7 +228,7 @@ fn assets_override(tmpdir: TempDir, port: Port) -> Result<(), Error> {
         .arg("--assets")
         .arg(tmpdir.join(DIR_ASSETS))
         .stdout(Stdio::piped())
-        .spawn()?;
+        .spawn_locked()?;
 
     wait_for_port(&port);
 
@@ -258,7 +260,7 @@ fn assets_override_not_found_page(tmpdir: TempDir, port: Port) -> Result<(), Err
         .arg("--assets")
         .arg(tmpdir.join(DIR_ASSETS))
         .stdout(Stdio::piped())
-        .spawn()?;
+        .spawn_locked()?;
 
     wait_for_port(&port);
 
@@ -293,7 +295,7 @@ fn assets_override_not_found_page_with_prefix(tmpdir: TempDir, port: Port) -> Re
         .arg("--path-prefix")
         .arg("xyz")
         .stdout(Stdio::piped())
-        .spawn()?;
+        .spawn_locked()?;
 
     wait_for_port(&port);
 
@@ -329,7 +331,7 @@ fn asset_drive_relative_path_is_not_served(tmpdir: TempDir, port: Port) -> Resul
         .arg(tmpdir.join(DIR_ASSETS))
         .current_dir(cwd.path())
         .stdout(Stdio::piped())
-        .spawn()?;
+        .spawn_locked()?;
 
     wait_for_port(&port);
 

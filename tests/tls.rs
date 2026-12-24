@@ -1,7 +1,7 @@
 mod fixtures;
 mod utils;
 
-use fixtures::{server, Error, TestServer};
+use fixtures::{server, with_spawn_lock, Error, TestServer};
 use predicates::str::contains;
 use reqwest::blocking::ClientBuilder;
 use rstest::rstest;
@@ -67,18 +67,20 @@ fn wrong_path_cert() -> Result<(), Error> {
     // Hold the port reservation until the child process has run: dufs binds
     // before it loads the cert, so the port must not be handed to another test.
     let port = port();
-    assert_cmd::cargo::cargo_bin_cmd!()
-        .args([
-            "--tls-cert",
-            "wrong",
-            "--tls-key",
-            "tests/data/key.pem",
-            "--port",
-            &port.to_string(),
-        ])
-        .assert()
-        .failure()
-        .stderr(contains("Failed to load cert file at `wrong`"));
+    with_spawn_lock(|| {
+        assert_cmd::cargo::cargo_bin_cmd!()
+            .args([
+                "--tls-cert",
+                "wrong",
+                "--tls-key",
+                "tests/data/key.pem",
+                "--port",
+                &port.to_string(),
+            ])
+            .assert()
+            .failure()
+            .stderr(contains("Failed to load cert file at `wrong`"));
+    });
 
     Ok(())
 }
@@ -87,18 +89,20 @@ fn wrong_path_cert() -> Result<(), Error> {
 #[rstest]
 fn wrong_path_key() -> Result<(), Error> {
     let port = port();
-    assert_cmd::cargo::cargo_bin_cmd!()
-        .args([
-            "--tls-cert",
-            "tests/data/cert.pem",
-            "--tls-key",
-            "wrong",
-            "--port",
-            &port.to_string(),
-        ])
-        .assert()
-        .failure()
-        .stderr(contains("Failed to load key file at `wrong`"));
+    with_spawn_lock(|| {
+        assert_cmd::cargo::cargo_bin_cmd!()
+            .args([
+                "--tls-cert",
+                "tests/data/cert.pem",
+                "--tls-key",
+                "wrong",
+                "--port",
+                &port.to_string(),
+            ])
+            .assert()
+            .failure()
+            .stderr(contains("Failed to load key file at `wrong`"));
+    });
 
     Ok(())
 }
