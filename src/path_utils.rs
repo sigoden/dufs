@@ -273,6 +273,20 @@ pub(crate) async fn same_target(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Whether `dest` names the object itself that the symbolic link `link`
+/// resolves to. A symbolic link in `dest` is compared by its own entry
+/// identity, not by its target, so replacing one link with another remains
+/// allowed.
+pub(crate) async fn symlink_targets_entry(link: &Path, dest: &Path) -> bool {
+    if !is_symlink_path(link).await {
+        return false;
+    }
+    match (target_identity(link).await, entry_identity(dest).await) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// Resolve the on-disk entry identity of `root/<prefix...>/<name>`.
 pub(crate) async fn path_identity(
     root: &Path,
