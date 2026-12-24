@@ -140,6 +140,27 @@ access, including writable network or shared mounts, as equivalent to *dufs*-gra
 not an account trust boundary; do not assume path rules protect content whose backing filesystem
 can change independently.
 
+### Symbolic link DAGs in archive and search walks
+
+Directory archives (`?zip`) and search (`?q=`) follow symbolic links while walking the tree:
+in-root targets are always followed, and out-of-root targets are followed when
+`--external-symlinks` is enabled. The walk does not deduplicate directories by filesystem
+identity, archive generation has no entry or byte budget, and search limits are disabled by
+default. A directory graph in which multiple symlink paths reach the same subtree therefore
+visits, reads, compresses, and returns that content once per path. A layered DAG can amplify one
+request exponentially in CPU, disk I/O, memory, and response size.
+
+Creating or modifying symlinks requires local filesystem access; *dufs* cannot create them over
+HTTP, so the layout must already exist in the served tree. This is accepted as a trade-off to keep
+walking through symlinked directories and returning every alias path, rather than silently dropping
+duplicate subtrees.
+
+**How to avoid:** Do not enable `--allow-archive` or `--allow-search` on trees that untrusted local
+users or processes can modify, and do not ship symlink DAGs in served trees. Use `--hidden` to
+exclude known symlink-heavy directories, configure `search-max-entries`, `search-max-results`, and
+`search-timeout` for search, and apply authentication or network-level throttling to archive and
+search endpoints.
+
 ### Trusted assets and error page
 
 The `--assets` directory is trusted configuration served before authentication: files reachable
