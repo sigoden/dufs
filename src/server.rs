@@ -1683,6 +1683,10 @@ impl Server {
             DufsErrorCode::InvalidOverwrite.respond(res);
             return Ok(());
         };
+        if !overwrite && fs::symlink_metadata(&dest.path).await.is_ok() {
+            DufsErrorCode::DestinationExists.respond(res);
+            return Ok(());
+        }
         if same_entry(path, &dest.path).await || same_target(path, &dest.path).await {
             DufsErrorCode::Forbidden
                 .respond_with(res, "Forbidden: source and destination are the same");
@@ -1778,18 +1782,6 @@ impl Server {
             DufsErrorCode::InvalidOverwrite.respond(res);
             return Ok(());
         };
-        if !dest.case_rename && same_entry(path, &dest.path).await {
-            DufsErrorCode::Forbidden
-                .respond_with(res, "Forbidden: source and destination are the same");
-            return Ok(());
-        }
-        if !dest.case_rename && symlink_targets_entry(path, &dest.path).await {
-            DufsErrorCode::Forbidden.respond_with(
-                res,
-                "Forbidden: destination is the target of the source symlink",
-            );
-            return Ok(());
-        }
         let dest_meta = if dest.case_rename {
             None
         } else {
@@ -1804,6 +1796,18 @@ impl Server {
                 );
                 return Ok(());
             }
+        }
+        if !dest.case_rename && same_entry(path, &dest.path).await {
+            DufsErrorCode::Forbidden
+                .respond_with(res, "Forbidden: source and destination are the same");
+            return Ok(());
+        }
+        if !dest.case_rename && symlink_targets_entry(path, &dest.path).await {
+            DufsErrorCode::Forbidden.respond_with(
+                res,
+                "Forbidden: destination is the target of the source symlink",
+            );
+            return Ok(());
         }
         let src_is_dir = fs::symlink_metadata(path)
             .await

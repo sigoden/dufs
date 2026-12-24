@@ -341,6 +341,19 @@ fn copy_onto_itself(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
 }
 
 #[rstest]
+fn copy_onto_itself_overwrite_false(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    let url = format!("{}test.txt", server.url());
+    let resp = fetch!(b"COPY", &url)
+        .header("Destination", &url)
+        .header("Overwrite", "F")
+        .send()?;
+    assert_eq!(resp.status(), 412);
+    let resp = reqwest::blocking::get(url)?;
+    assert_eq!(resp.text()?, "This is test.txt");
+    Ok(())
+}
+
+#[rstest]
 fn copy_onto_itself_invalid_overwrite(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     let url = format!("{}test.txt", server.url());
     let resp = fetch!(b"COPY", &url)
@@ -477,6 +490,19 @@ fn move_onto_itself(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     assert_eq!(resp.status(), 403);
     let resp = reqwest::blocking::get(url)?;
     assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text()?, "This is test.txt");
+    Ok(())
+}
+
+#[rstest]
+fn move_onto_itself_overwrite_false(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    let url = format!("{}test.txt", server.url());
+    let resp = fetch!(b"MOVE", &url)
+        .header("Destination", &url)
+        .header("Overwrite", "F")
+        .send()?;
+    assert_eq!(resp.status(), 412);
+    let resp = reqwest::blocking::get(url)?;
     assert_eq!(resp.text()?, "This is test.txt");
     Ok(())
 }
