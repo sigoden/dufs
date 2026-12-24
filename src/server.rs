@@ -6,6 +6,10 @@ use crate::error::DufsErrorCode;
 use crate::http_logger::sanitize_log_value;
 use crate::http_utils::{body_full, drain_or_close_body, IncomingStream, LengthLimitedStream};
 use crate::noscript::{detect_noscript, generate_noscript_html};
+use crate::path_utils::{
+    has_unusable_ancestor, is_symlink_path, relative_path, resolve_target, resolve_target_rel,
+    same_entry, same_target, ResolvedTarget,
+};
 use crate::utils::{
     contains_ntfs_stream_syntax, decode_uri, encode_uri, get_file_name, glob,
     is_valid_new_component, join_within, names_case_equivalent, parse_range, to_last_modified,
@@ -77,6 +81,19 @@ enum FsPathResolution {
 struct DestPath {
     path: PathBuf,
     case_rename: bool,
+}
+
+/// How a path is checked against the served root when following symlinks.
+#[derive(Clone, Copy)]
+enum RootGuardMode {
+    /// The path's final target must resolve inside the served root.
+    Target,
+    /// COPY sources: an unresolvable final symlink is still a directory entry
+    /// inside its containing directory.
+    CopyEntry,
+    /// MOVE/DELETE: a final symlink is operated on as an entry regardless of
+    /// where it points, so only the containing directory must be contained.
+    FinalSymlinkEntry,
 }
 
 pub struct Server {
@@ -349,9 +366,15 @@ impl Server {
         let render_try_index = self.args.render_try_index;
 
         let guard_root = match method.as_str() {
-            "MOVE" | "DELETE" => self.guard_root_contained_final_symlink_entry(path).await,
-            "COPY" => self.guard_root_contained_entry(path).await,
-            _ => self.guard_root_contained(path).await,
+            "MOVE" | "DELETE" => {
+                self.guard_root_contained(path, RootGuardMode::FinalSymlinkEntry)
+                    .await
+            }
+            "COPY" => {
+                self.guard_root_contained(path, RootGuardMode::CopyEntry)
+                    .await
+            }
+            _ => self.guard_root_contained(path, RootGuardMode::Target).await,
         };
         if guard_root {
             self.handle_not_found(&query_params, head_only, &mut res)
@@ -1013,7 +1036,9 @@ impl Server {
                 .await;
             let index_rel = self.relative_parts(&index_path).join("/");
             !access.perm.indexonly()
-                && !self.guard_root_contained(&index_path).await
+                && !self
+                    .guard_root_contained(&index_path, RootGuardMode::Target)
+                    .await
                 && self
                     .args
                     .auth
@@ -1094,7 +1119,9 @@ impl Server {
                 .auth
                 .can_read(user.as_deref(), INDEX_NAME, &self.args.serve_path)
                 .await
-                && !self.guard_root_contained(&index_path).await
+                && !self
+                    .guard_root_contained(&index_path, RootGuardMode::Target)
+                    .await
             {
                 self.handle_send_file(&index_path, headers, head_only, res)
                     .await?;
@@ -1654,7 +1681,7 @@ impl Server {
             DufsErrorCode::InvalidOverwrite.respond(res);
             return Ok(());
         };
-        if is_same_entry(path, &dest.path).await || is_same_target(path, &dest.path).await {
+        if same_entry(path, &dest.path).await || same_target(path, &dest.path).await {
             DufsErrorCode::Forbidden
                 .respond_with(res, "Forbidden: source and destination are the same");
             return Ok(());
@@ -1663,7 +1690,10 @@ impl Server {
             status_not_found(res);
             return Ok(());
         }
-        if self.guard_root_contained(&dest.path).await {
+        if self
+            .guard_root_contained(&dest.path, RootGuardMode::Target)
+            .await
+        {
             DufsErrorCode::InvalidDestination.respond(res);
             return Ok(());
         }
@@ -1723,22 +1753,19 @@ impl Server {
         // parent preserves its target, but moving a directory that contains a
         // symlink can still expose the link under a new path while another
         // request is being authorized, so those moves are refused as well.
-        if self.args.auth.has_rules() && contains_symlink(path).await {
-            let is_final_symlink = fs::symlink_metadata(path)
-                .await
-                .map(|meta| meta.file_type().is_symlink())
-                .unwrap_or(false);
-            if path.parent() != dest.path.parent() || !is_final_symlink {
-                DufsErrorCode::Forbidden.respond_with(
-                    res,
-                    "Forbidden: cannot move symlinks when access rules are enabled",
-                );
-                return Ok(());
-            }
+        if self.args.auth.has_rules()
+            && contains_symlink(path).await
+            && (path.parent() != dest.path.parent() || !is_symlink_path(path).await)
+        {
+            DufsErrorCode::Forbidden.respond_with(
+                res,
+                "Forbidden: cannot move symlinks when access rules are enabled",
+            );
+            return Ok(());
         }
 
         if self
-            .guard_root_contained_final_symlink_entry(&dest.path)
+            .guard_root_contained(&dest.path, RootGuardMode::FinalSymlinkEntry)
             .await
         {
             DufsErrorCode::InvalidDestination.respond(res);
@@ -1749,7 +1776,7 @@ impl Server {
             DufsErrorCode::InvalidOverwrite.respond(res);
             return Ok(());
         };
-        if !dest.case_rename && is_same_entry(path, &dest.path).await {
+        if !dest.case_rename && same_entry(path, &dest.path).await {
             DufsErrorCode::Forbidden
                 .respond_with(res, "Forbidden: source and destination are the same");
             return Ok(());
@@ -1941,71 +1968,42 @@ impl Server {
         Ok(())
     }
 
-    async fn guard_root_contained(&self, path: &Path) -> bool {
+    /// Whether `path` must be rejected because it leaves the served root.
+    async fn guard_root_contained(&self, path: &Path, mode: RootGuardMode) -> bool {
         if self.args.external_symlinks {
             return false;
         }
-        let mut check_path = path.to_path_buf();
-        while fs::symlink_metadata(&check_path).await.is_err() {
-            match check_path.parent() {
-                Some(parent) => check_path = parent.to_path_buf(),
-                None => return true,
+        let root = self.args.serve_path.as_path();
+        let Some(rel) = relative_path(root, path) else {
+            return true;
+        };
+        let target = resolve_target_rel(&rel, root).await;
+        if is_symlink_path(path).await {
+            let target_exists = fs::metadata(path).await.is_ok();
+            let check_parent = match mode {
+                RootGuardMode::FinalSymlinkEntry => true,
+                RootGuardMode::CopyEntry => !target_exists,
+                RootGuardMode::Target => false,
+            };
+            if check_parent {
+                let parent_target = match rel.rsplit_once('/') {
+                    Some((parent, _)) => resolve_target_rel(parent, root).await,
+                    None => ResolvedTarget::Inside(String::new()),
+                };
+                return !matches!(parent_target, ResolvedTarget::Inside(_));
+            }
+            if !target_exists {
+                return true;
             }
         }
-        !self.is_root_contained(check_path.as_path()).await
-    }
-
-    /// Like `guard_root_contained`, but treats a dangling final symlink as an
-    /// entry inside its containing directory. Operations that only rename or
-    /// unlink the entry do not follow the link, so failing to canonicalize a
-    /// dangling target must not hide the entry from them.
-    async fn guard_root_contained_entry(&self, path: &Path) -> bool {
-        if !self.guard_root_contained(path).await {
-            return false;
-        }
-        if fs::canonicalize(path).await.is_ok() {
-            return true;
-        }
-        let is_final_symlink = fs::symlink_metadata(path)
-            .await
-            .map(|meta| meta.file_type().is_symlink())
-            .unwrap_or(false);
-        if !is_final_symlink {
-            return true;
-        }
-        match path.parent() {
-            Some(parent) => !self.is_root_contained(parent).await,
-            None => true,
-        }
-    }
-
-    /// Like `guard_root_contained`, but treats a final symlink as the directory
-    /// entry itself without checking where it points. Renaming or unlinking the
-    /// entry does not follow it, and an external link must remain manageable
-    /// over HTTP instead of becoming undeletable.
-    async fn guard_root_contained_final_symlink_entry(&self, path: &Path) -> bool {
-        if self.args.external_symlinks {
-            return false;
-        }
-        let is_final_symlink = fs::symlink_metadata(path)
-            .await
-            .map(|meta| meta.file_type().is_symlink())
-            .unwrap_or(false);
-        if !is_final_symlink {
-            return self.guard_root_contained(path).await;
-        }
-        match path.parent() {
-            Some(parent) => !self.is_root_contained(parent).await,
-            None => true,
-        }
+        !matches!(target, ResolvedTarget::Inside(_))
     }
 
     async fn is_root_contained(&self, path: &Path) -> bool {
-        fs::canonicalize(path)
-            .await
-            .ok()
-            .map(|v| v.starts_with(&self.args.serve_path))
-            .unwrap_or_default()
+        matches!(
+            resolve_target(&self.args.serve_path, path).await,
+            ResolvedTarget::Inside(_)
+        )
     }
 
     async fn extract_dest(
@@ -2101,7 +2099,7 @@ impl Server {
         if fs::symlink_metadata(&candidate).await.is_err() {
             return None;
         }
-        if !is_same_entry(src, &candidate).await {
+        if !same_entry(src, &candidate).await {
             return None;
         }
         Some(candidate)
@@ -2323,7 +2321,7 @@ impl Server {
             // removed, since that only unlinks it.
             if access.perm.readwrite()
                 && !access.restricted
-                && !self.path_is_symlink(entry_path).await
+                && !is_symlink_path(entry_path).await
                 && self
                     .args
                     .auth
@@ -2350,15 +2348,6 @@ impl Server {
             Ok(canonical) => canonical != path,
             Err(_) => true,
         }
-    }
-
-    /// Whether the final component of `path` is a symbolic link. Intermediate
-    /// links are followed, since they make the path name a real target entry.
-    async fn path_is_symlink(&self, path: &Path) -> bool {
-        fs::symlink_metadata(path)
-            .await
-            .map(|meta| meta.file_type().is_symlink())
-            .unwrap_or_default()
     }
 
     /// Whether `user` may perform `method` on `path`, accounting for the
@@ -2675,28 +2664,6 @@ async fn ensure_path_parent(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Whether the nearest existing ancestor of `path` cannot act as a directory:
-/// it is a non-directory entry or an existing link whose target cannot be
-/// followed (dangling symlink or symlink loop). Missing ancestors are skipped
-/// because callers may create them.
-async fn has_unusable_ancestor(path: &Path) -> bool {
-    for ancestor in path.ancestors().skip(1) {
-        if ancestor.as_os_str().is_empty() {
-            break;
-        }
-        match fs::metadata(ancestor).await {
-            Ok(meta) if meta.is_dir() => return false,
-            Ok(_) => return true,
-            Err(_) => {
-                if fs::symlink_metadata(ancestor).await.is_ok() {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
 /// Parse the WebDAV `Overwrite` header (RFC 4918 section 10.6). The `T`/`F`
 /// literals are case-insensitive; any other value is rejected rather than
 /// treated as an implicit overwrite.
@@ -2712,99 +2679,6 @@ fn parse_overwrite(headers: &HeaderMap) -> Option<bool> {
     } else {
         None
     }
-}
-
-/// Whether both paths name the same filesystem object without following a
-/// symlink in the final component.
-///
-/// This matches what `rename` operates on: `MOVE` must reject an entry onto
-/// itself (including a dangling symlink), but two distinct symlinks pointing
-/// at the same target are different entries and may replace each other. Hard
-/// links and case-insensitive spellings of one entry share the same identity.
-async fn is_same_entry(src: &Path, dest: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(src), Ok(dest)) = (
-            fs::symlink_metadata(src).await,
-            fs::symlink_metadata(dest).await,
-        ) {
-            if src.dev() == dest.dev() && src.ino() == dest.ino() {
-                return true;
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        if same_windows_file_identity(src, dest, true).await {
-            return true;
-        }
-    }
-    false
-}
-
-/// Whether both paths resolve to the same target after following any final
-/// symlink. Used by `COPY`, where writing a different entry that aliases the
-/// same target could truncate the source.
-async fn is_same_target(src: &Path, dest: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(src), Ok(dest)) = (fs::metadata(src).await, fs::metadata(dest).await) {
-            if src.dev() == dest.dev() && src.ino() == dest.ino() {
-                return true;
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        if same_windows_file_identity(src, dest, false).await {
-            return true;
-        }
-    }
-    false
-}
-
-#[cfg(windows)]
-async fn same_windows_file_identity(src: &Path, dest: &Path, no_follow: bool) -> bool {
-    use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT,
-    };
-
-    fn identity(path: &Path, no_follow: bool) -> Option<(u32, u64)> {
-        let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
-        if no_follow {
-            flags |= FILE_FLAG_OPEN_REPARSE_POINT;
-        }
-        let file = std::fs::OpenOptions::new()
-            .access_mode(0)
-            .custom_flags(flags)
-            .open(path)
-            .ok()?;
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
-        if ok == 0 {
-            return None;
-        }
-        Some((
-            info.dwVolumeSerialNumber,
-            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-        ))
-    }
-
-    let src = src.to_path_buf();
-    let dest = dest.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        match (identity(&src, no_follow), identity(&dest, no_follow)) {
-            (Some(src), Some(dest)) => src == dest,
-            _ => false,
-        }
-    })
-    .await
-    .unwrap_or(false)
 }
 
 /// Whether `path` is a symlink, or a directory containing one at any depth.

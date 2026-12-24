@@ -5,6 +5,7 @@ mod http_logger;
 mod http_utils;
 mod logger;
 mod noscript;
+mod path_utils;
 mod server;
 mod utils;
 

@@ -2,6 +2,7 @@
 use crate::args::DEFAULT_DIGEST_AUTH_TIMEOUT;
 use crate::{
     args::Args,
+    path_utils::{is_symlink_entry, path_identity, resolve_target_rel, ResolvedTarget},
     server::Response,
     utils::{
         contains_ntfs_stream_syntax, is_valid_new_component, name_collision_key, names_conflict,
@@ -21,7 +22,7 @@ use sha_crypt::PasswordVerifier;
 use std::{
     collections::HashMap,
     fmt,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     time::Duration,
 };
 use uuid::Uuid;
@@ -1403,197 +1404,6 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
-}
-
-/// Where a request path resolves to after following symbolic links.
-#[derive(Debug, PartialEq, Eq)]
-enum ResolvedTarget {
-    /// The target is inside the served root, as a `/`-separated relative path.
-    Inside(String),
-    /// The target is outside the served root, where no path rule applies.
-    Outside,
-    /// The target cannot be resolved, for example because of a link loop, a
-    /// dangling intermediate component, or invalid components.
-    Unresolved,
-}
-
-/// Resolve `path` (relative to `root`) to its canonical target.
-///
-/// Missing paths are resolved through their nearest existing ancestor so that
-/// uploads and directory creation are checked against the directory they will
-/// actually land in. A dangling final symlink is resolved through its link
-/// text, since creating a file through it writes to the link target.
-async fn resolve_target_rel(path: &str, root: &Path) -> ResolvedTarget {
-    let path = path.trim_matches('/');
-    if path.is_empty() {
-        return ResolvedTarget::Inside(String::new());
-    }
-    if Path::new(path)
-        .components()
-        .any(|component| !matches!(component, Component::Normal(_)))
-    {
-        return ResolvedTarget::Unresolved;
-    }
-    let abs = root.join(path);
-    if let Ok(target) = tokio::fs::canonicalize(&abs).await {
-        return match target.strip_prefix(root) {
-            Ok(rel) => match path_to_rel(rel) {
-                Some(rel) => ResolvedTarget::Inside(rel),
-                None => ResolvedTarget::Unresolved,
-            },
-            Err(_) => ResolvedTarget::Outside,
-        };
-    }
-
-    // `canonicalize` fails for a dangling final symlink. Resolve its text
-    // against the canonical parent directory so that `..` and any further
-    // links in the text are resolved by the filesystem, not lexically.
-    if let Ok(meta) = tokio::fs::symlink_metadata(&abs).await {
-        if meta.is_symlink() {
-            let link = match tokio::fs::read_link(&abs).await {
-                Ok(link) => link,
-                Err(_) => return ResolvedTarget::Unresolved,
-            };
-            let parent = match abs.parent() {
-                Some(parent) => parent,
-                None => return ResolvedTarget::Unresolved,
-            };
-            let parent = match tokio::fs::canonicalize(parent).await {
-                Ok(parent) => parent,
-                Err(_) => return ResolvedTarget::Unresolved,
-            };
-            return resolve_missing_rel(&parent.join(link), root).await;
-        }
-    }
-
-    resolve_missing_rel(&abs, root).await
-}
-
-/// Whether the final component of `path` is itself a symbolic link.
-///
-/// Unlike [`resolve_target_rel`], this deliberately does not follow the final
-/// component: a delete or move of a link acts on the link entry, while a path
-/// whose intermediate components contain a link still names the real target.
-async fn is_symlink_entry(path: &str, root: &Path) -> bool {
-    tokio::fs::symlink_metadata(root.join(path.trim_matches('/')))
-        .await
-        .map(|meta| meta.file_type().is_symlink())
-        .unwrap_or(false)
-}
-
-/// Resolve an absolute path whose tail may not exist yet.
-///
-/// The nearest existing ancestor is canonicalized so that every symlink in the
-/// existing prefix is honored, then the missing components are appended. The
-/// input is deliberately not normalized lexically: `..` components must be
-/// resolved by the filesystem, after any preceding symlinks have been followed.
-async fn resolve_missing_rel(abs: &Path, root: &Path) -> ResolvedTarget {
-    let mut ancestor = abs;
-    let mut missing: Vec<&std::ffi::OsStr> = vec![];
-    while tokio::fs::symlink_metadata(ancestor).await.is_err() {
-        let name = match ancestor.file_name() {
-            Some(name) => name,
-            None => return ResolvedTarget::Unresolved,
-        };
-        missing.push(name);
-        ancestor = match ancestor.parent() {
-            Some(parent) => parent,
-            None => return ResolvedTarget::Unresolved,
-        };
-    }
-    let canonical = match tokio::fs::canonicalize(ancestor).await {
-        Ok(canonical) => canonical,
-        Err(_) => return ResolvedTarget::Unresolved,
-    };
-    let mut target = match canonical.strip_prefix(root) {
-        Ok(target) => target.to_path_buf(),
-        Err(_) => return ResolvedTarget::Outside,
-    };
-    for name in missing.into_iter().rev() {
-        target.push(name);
-    }
-    match path_to_rel(&target) {
-        Some(rel) => ResolvedTarget::Inside(rel),
-        None => ResolvedTarget::Unresolved,
-    }
-}
-
-fn path_to_rel(path: &Path) -> Option<String> {
-    let mut parts = vec![];
-    for component in path.components() {
-        if let Component::Normal(name) = component {
-            parts.push(name.to_str()?.to_string());
-        }
-    }
-    Some(parts.join("/"))
-}
-
-/// Identity of a directory entry itself. Unlike `canonicalize`, this does not
-/// follow a symbolic link in the final component, so a rule configured for a
-/// link cannot be matched to the link's target (or vice versa).
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum EntryIdentity {
-    #[cfg(unix)]
-    Unix { dev: u64, ino: u64 },
-    #[cfg(windows)]
-    Windows { volume: u32, index: u64 },
-    #[cfg(not(any(unix, windows)))]
-    Unsupported,
-}
-
-#[cfg(unix)]
-fn entry_identity(path: &Path) -> Option<EntryIdentity> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    Some(EntryIdentity::Unix {
-        dev: meta.dev(),
-        ino: meta.ino(),
-    })
-}
-
-#[cfg(windows)]
-fn entry_identity(path: &Path) -> Option<EntryIdentity> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT,
-    };
-    // Open the entry itself rather than a symlink target. `access_mode(0)` is
-    // enough to query metadata, while the flags let directories and reparse
-    // points be opened without following them.
-    let file = std::fs::OpenOptions::new()
-        .access_mode(0)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-        .ok()?;
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
-    if ok == 0 {
-        return None;
-    }
-    Some(EntryIdentity::Windows {
-        volume: info.dwVolumeSerialNumber,
-        index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-    })
-}
-
-#[cfg(not(any(unix, windows)))]
-fn entry_identity(_path: &Path) -> Option<EntryIdentity> {
-    None
-}
-
-/// Resolve the on-disk entry identity of `root/<prefix...>/<name>`.
-async fn path_identity(root: &Path, prefix: &[&str], name: &str) -> Option<EntryIdentity> {
-    let mut path = root.to_path_buf();
-    for part in prefix {
-        path.push(part);
-    }
-    path.push(name);
-    tokio::task::spawn_blocking(move || entry_identity(&path))
-        .await
-        .ok()
-        .flatten()
 }
 
 enum AliasMatch<'a> {
