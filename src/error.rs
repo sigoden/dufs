@@ -24,6 +24,7 @@ pub enum DufsErrorCode {
     InvalidUploadOffset,
     InvalidDepth,
     InvalidDestination,
+    InvalidOverwrite,
     PartialPutNotSupported,
     // 403
     Forbidden,
@@ -53,6 +54,7 @@ impl DufsErrorCode {
             InvalidUploadOffset => "invalid-upload-offset",
             InvalidDepth => "invalid-depth",
             InvalidDestination => "invalid-destination",
+            InvalidOverwrite => "invalid-overwrite",
             PartialPutNotSupported => "partial-put-not-supported",
             Forbidden => "forbidden",
             ReadonlyDescendant => "readonly-descendant",
@@ -77,6 +79,7 @@ impl DufsErrorCode {
             | InvalidUploadOffset
             | InvalidDepth
             | InvalidDestination
+            | InvalidOverwrite
             | PartialPutNotSupported => StatusCode::BAD_REQUEST,
             Forbidden | ReadonlyDescendant | UploadDisabled | DeleteDisabled | HashDisabled
             | IsADirectory | InternalError => StatusCode::FORBIDDEN,
@@ -96,6 +99,7 @@ impl DufsErrorCode {
             InvalidUploadOffset => "Invalid X-Update-Range Header",
             InvalidDepth => "Invalid depth: only 0 and 1 are allowed.",
             InvalidDestination => "Invalid Destination",
+            InvalidOverwrite => "Invalid Overwrite header",
             PartialPutNotSupported => "Partial PUT is not supported",
             Forbidden => "Forbidden",
             ReadonlyDescendant => "Forbidden: the target directory contains read-only entries",
@@ -135,11 +139,12 @@ mod tests {
     #[test]
     fn codes_are_unique() {
         use DufsErrorCode::*;
-        const ALL: [DufsErrorCode; 18] = [
+        const ALL: [DufsErrorCode; 19] = [
             InvalidPath,
             InvalidUploadOffset,
             InvalidDepth,
             InvalidDestination,
+            InvalidOverwrite,
             PartialPutNotSupported,
             Forbidden,
             ReadonlyDescendant,
