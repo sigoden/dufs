@@ -692,3 +692,228 @@ fn listing_through_symlink_hides_denied_entries(
     assert_eq!(value["allow_delete"], false);
     Ok(())
 }
+
+/// Two different symlink entries that point at the same target are different
+/// resources for `MOVE`; replacing one with the other must not touch the target.
+#[cfg(unix)]
+#[rstest]
+fn move_onto_symlink_alias_replaces_entry(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    std::fs::write(server.path().join("target.txt"), "TARGET")?;
+    symlink_file("target.txt", server.path().join("a"))?;
+    symlink_file("target.txt", server.path().join("b"))?;
+
+    let resp = fetch!(b"MOVE", format!("{}a", server.url()))
+        .header("Destination", format!("{}b", server.url()))
+        .header("Overwrite", "T")
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    assert!(std::fs::symlink_metadata(server.path().join("a")).is_err());
+    assert!(std::fs::symlink_metadata(server.path().join("b"))?.is_symlink());
+    assert_eq!(
+        std::fs::read_link(server.path().join("b"))?,
+        std::path::PathBuf::from("target.txt")
+    );
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("target.txt"))?,
+        "TARGET"
+    );
+    Ok(())
+}
+
+/// `COPY` must still reject distinct symlink entries that share a target,
+/// because overwriting one would truncate the target read through the other.
+#[cfg(unix)]
+#[rstest]
+fn copy_onto_symlink_alias_rejected(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    std::fs::write(server.path().join("target.txt"), "TARGET")?;
+    symlink_file("target.txt", server.path().join("a"))?;
+    symlink_file("target.txt", server.path().join("b"))?;
+
+    let resp = fetch!(b"COPY", format!("{}a", server.url()))
+        .header("Destination", format!("{}b", server.url()))
+        .header("Overwrite", "T")
+        .send()?;
+    assert_eq!(resp.status(), 403);
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("target.txt"))?,
+        "TARGET"
+    );
+    Ok(())
+}
+
+/// A dangling symlink is still an entry; moving it onto itself must be rejected
+/// instead of turning into a successful no-op `rename`.
+#[cfg(unix)]
+#[rstest]
+fn move_dangling_symlink_onto_itself_rejected(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    symlink_file("missing", server.path().join("broken"))?;
+
+    let resp = fetch!(b"MOVE", format!("{}broken", server.url()))
+        .header("Destination", format!("{}broken", server.url()))
+        .header("Overwrite", "T")
+        .send()?;
+    assert_eq!(resp.status(), 403);
+    assert!(std::fs::symlink_metadata(server.path().join("broken"))?.is_symlink());
+
+    let resp = fetch!(b"COPY", format!("{}broken", server.url()))
+        .header("Destination", format!("{}broken", server.url()))
+        .header("Overwrite", "T")
+        .send()?;
+    assert_eq!(resp.status(), 403);
+    assert!(std::fs::symlink_metadata(server.path().join("broken"))?.is_symlink());
+    Ok(())
+}
+
+/// A case-only rename of a dangling symlink is valid on case-insensitive
+/// filesystems, where destination resolution sees the same entry as an alias.
+#[cfg(unix)]
+#[rstest]
+fn move_dangling_symlink_case_only_rename(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    symlink_file("missing", server.path().join("broken"))?;
+
+    let resp = fetch!(b"MOVE", format!("{}broken", server.url()))
+        .header("Destination", format!("{}BROKEN", server.url()))
+        .header("Overwrite", "T")
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    let names: Vec<String> = std::fs::read_dir(server.path())?
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(names.iter().any(|name| name == "BROKEN"));
+    assert!(!names.iter().any(|name| name == "broken"));
+    Ok(())
+}
+
+/// Dangling symlinks are entries for MOVE/DELETE/COPY, but methods that need a
+/// readable target must still treat them as missing.
+#[cfg(unix)]
+#[rstest]
+fn dangling_symlink_target_dependent_methods(
+    #[with(&["--external-symlinks", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    symlink_file("missing", server.path().join("broken"))?;
+    let url = format!("{}broken", server.url());
+
+    let resp = fetch!(b"PATCH", &url)
+        .header("X-Update-Range", "append")
+        .body("data")
+        .send()?;
+    assert_eq!(resp.status(), 404);
+    let resp = fetch!(b"PATCH", &url)
+        .header("X-Update-Range", "bytes=0-")
+        .body("data")
+        .send()?;
+    assert_eq!(resp.status(), 404);
+    let resp = fetch!(b"PATCH", &url).body("data").send()?;
+    assert_eq!(resp.status(), 404);
+    let resp = fetch!(b"PROPPATCH", &url).send()?;
+    assert_eq!(resp.status(), 404);
+    let resp = fetch!(b"UNLOCK", &url).send()?;
+    assert_eq!(resp.status(), 404);
+    let resp = fetch!(b"MKCOL", &url).send()?;
+    assert_eq!(resp.status(), 405);
+    assert!(std::fs::symlink_metadata(server.path().join("broken"))?.is_symlink());
+    Ok(())
+}
+
+/// A symlink loop is still an existing directory entry; MKCOL must reject it
+/// as already existing instead of failing inside `create_dir_all`.
+#[cfg(unix)]
+#[rstest]
+fn mkcol_on_symlink_loop_rejected(
+    #[with(&["--external-symlinks", "--allow-upload"])] server: TestServer,
+) -> Result<(), Error> {
+    symlink_file("loop", server.path().join("loop"))?;
+
+    let resp = fetch!(b"MKCOL", format!("{}loop", server.url())).send()?;
+    assert_eq!(resp.status(), 405);
+    assert!(std::fs::symlink_metadata(server.path().join("loop"))?.is_symlink());
+    Ok(())
+}
+
+/// Renaming a directory over a dangling symlink fails with ENOTDIR on Unix;
+/// reject it as an invalid destination instead of returning a server error.
+#[cfg(unix)]
+#[rstest]
+fn move_dir_onto_dangling_symlink_rejected(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir(server.path().join("srcdir"))?;
+    std::fs::write(server.path().join("srcdir/file.txt"), "DATA")?;
+    symlink_file("missing", server.path().join("broken"))?;
+
+    let resp = fetch!(b"MOVE", format!("{}srcdir", server.url()))
+        .header("Destination", format!("{}broken", server.url()))
+        .header("Overwrite", "T")
+        .send()?;
+    assert_eq!(resp.status(), 400);
+    assert!(server.path().join("srcdir/file.txt").is_file());
+    assert!(std::fs::symlink_metadata(server.path().join("broken"))?.is_symlink());
+    Ok(())
+}
+
+/// MKCOL must distinguish an existing final entry from an unusable ancestor.
+/// A dangling symlink or non-directory ancestor conflicts instead of returning
+/// AlreadyExists for a path that does not exist.
+#[cfg(unix)]
+#[rstest]
+fn mkcol_with_unusable_ancestor_conflict(
+    #[with(&["--external-symlinks", "--allow-upload"])] server: TestServer,
+) -> Result<(), Error> {
+    symlink_file("missing", server.path().join("broken"))?;
+    std::fs::write(server.path().join("file"), "DATA")?;
+
+    let resp = fetch!(b"MKCOL", format!("{}broken/child", server.url())).send()?;
+    assert_eq!(resp.status(), 409);
+    assert!(std::fs::symlink_metadata(server.path().join("broken/child")).is_err());
+
+    let resp = fetch!(b"MKCOL", format!("{}file/child", server.url())).send()?;
+    assert_eq!(resp.status(), 409);
+
+    let resp = fetch!(b"MKCOL", format!("{}new/child", server.url())).send()?;
+    assert_eq!(resp.status(), 201);
+    assert!(server.path().join("new/child").is_dir());
+    Ok(())
+}
+
+/// A symlink moved across directories may change its relative target. If it
+/// starts pointing outside the root, it is still an entry that DELETE can
+/// remove without touching the external target.
+#[cfg(unix)]
+#[rstest]
+fn moved_external_symlink_can_be_deleted(
+    #[with(&["-A"])] server: TestServer,
+    tmpdir: TempDir,
+) -> Result<(), Error> {
+    let secret = tmpdir.path().join("secret.txt");
+    std::fs::write(&secret, "SECRET")?;
+    let tmp_name = tmpdir.path().file_name().unwrap().to_str().unwrap();
+    std::fs::create_dir(server.path().join("move-src"))?;
+    symlink_file(
+        format!("../{tmp_name}/secret.txt"),
+        server.path().join("move-src/link"),
+    )?;
+    assert!(std::fs::metadata(server.path().join("move-src/link")).is_err());
+
+    let resp = fetch!(b"MOVE", format!("{}move-src/link", server.url()))
+        .header("Destination", format!("{}link", server.url()))
+        .header("Overwrite", "T")
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    assert!(std::fs::metadata(server.path().join("link")).is_ok());
+
+    let resp = reqwest::blocking::get(format!("{}link", server.url()))?;
+    assert_eq!(resp.status(), 404);
+
+    let resp = fetch!(b"DELETE", format!("{}link", server.url())).send()?;
+    assert_eq!(resp.status(), 204);
+    assert!(std::fs::symlink_metadata(server.path().join("link")).is_err());
+    assert_eq!(std::fs::read_to_string(&secret)?, "SECRET");
+    Ok(())
+}
