@@ -8,8 +8,8 @@ use crate::http_utils::{body_full, drain_or_close_body, IncomingStream, LengthLi
 use crate::noscript::{detect_noscript, generate_noscript_html};
 use crate::utils::{
     contains_ntfs_stream_syntax, decode_uri, encode_uri, get_file_name, glob,
-    is_valid_new_component, join_within, parse_range, to_last_modified, try_get_file_name,
-    ArchivePathMapper,
+    is_valid_new_component, join_within, names_case_equivalent, parse_range, to_last_modified,
+    try_get_file_name, ArchivePathMapper,
 };
 use crate::Args;
 
@@ -72,6 +72,11 @@ enum FsPathResolution {
     Found(PathBuf),
     Alias,
     Invalid,
+}
+
+struct DestPath {
+    path: PathBuf,
+    case_rename: bool,
 }
 
 pub struct Server {
@@ -1555,7 +1560,7 @@ impl Server {
         user: Option<&str>,
         res: &mut Response,
     ) -> Result<()> {
-        let dest = match self.extract_dest(req, user, res).await {
+        let dest = match self.extract_dest(req, path, user, res).await {
             Some(dest) => dest,
             None => {
                 return Ok(());
@@ -1568,14 +1573,8 @@ impl Server {
             return Ok(());
         }
 
-        if self.guard_root_contained(&dest).await {
+        if self.guard_root_contained(&dest.path).await {
             DufsErrorCode::InvalidDestination.respond(res);
-            return Ok(());
-        }
-
-        if is_same_resource(path, &dest).await {
-            DufsErrorCode::Forbidden
-                .respond_with(res, "Forbidden: source and destination are the same");
             return Ok(());
         }
 
@@ -1583,7 +1582,12 @@ impl Server {
             DufsErrorCode::InvalidOverwrite.respond(res);
             return Ok(());
         };
-        if fs::symlink_metadata(&dest).await.is_ok() {
+        if is_same_resource(path, &dest.path).await {
+            DufsErrorCode::Forbidden
+                .respond_with(res, "Forbidden: source and destination are the same");
+            return Ok(());
+        }
+        if fs::symlink_metadata(&dest.path).await.is_ok() {
             if !overwrite {
                 DufsErrorCode::DestinationExists.respond(res);
                 return Ok(());
@@ -1594,12 +1598,12 @@ impl Server {
             }
         }
 
-        ensure_path_parent(&dest).await?;
+        ensure_path_parent(&dest.path).await?;
 
         if self.args.allow_delete && overwrite {
-            fs::copy(path, &dest).await?;
+            fs::copy(path, &dest.path).await?;
         } else {
-            match copy_new_file(path, &dest).await {
+            match copy_new_file(path, &dest.path).await {
                 Ok(()) => {}
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                     if overwrite {
@@ -1624,7 +1628,7 @@ impl Server {
         user: Option<&str>,
         res: &mut Response,
     ) -> Result<()> {
-        let dest = match self.extract_dest(req, user, res).await {
+        let dest = match self.extract_dest(req, path, user, res).await {
             Some(dest) => dest,
             None => {
                 return Ok(());
@@ -1644,7 +1648,7 @@ impl Server {
                 .await
                 .map(|meta| meta.file_type().is_symlink())
                 .unwrap_or(false);
-            if path.parent() != dest.parent() || !is_final_symlink {
+            if path.parent() != dest.path.parent() || !is_final_symlink {
                 DufsErrorCode::Forbidden.respond_with(
                     res,
                     "Forbidden: cannot move symlinks when access rules are enabled",
@@ -1653,14 +1657,8 @@ impl Server {
             }
         }
 
-        if self.guard_root_contained(&dest).await {
+        if self.guard_root_contained(&dest.path).await {
             DufsErrorCode::InvalidDestination.respond(res);
-            return Ok(());
-        }
-
-        if is_same_resource(path, &dest).await {
-            DufsErrorCode::Forbidden
-                .respond_with(res, "Forbidden: source and destination are the same");
             return Ok(());
         }
 
@@ -1668,14 +1666,19 @@ impl Server {
             DufsErrorCode::InvalidOverwrite.respond(res);
             return Ok(());
         };
-        if fs::symlink_metadata(&dest).await.is_ok() && !overwrite {
+        if !dest.case_rename && is_same_resource(path, &dest.path).await {
+            DufsErrorCode::Forbidden
+                .respond_with(res, "Forbidden: source and destination are the same");
+            return Ok(());
+        }
+        if fs::symlink_metadata(&dest.path).await.is_ok() && !overwrite {
             DufsErrorCode::DestinationExists.respond(res);
             return Ok(());
         }
 
-        ensure_path_parent(&dest).await?;
+        ensure_path_parent(&dest.path).await?;
 
-        fs::rename(path, &dest).await?;
+        fs::rename(path, &dest.path).await?;
 
         status_no_content(res);
         Ok(())
@@ -1868,9 +1871,10 @@ impl Server {
     async fn extract_dest(
         &self,
         req: &HeadRequest,
+        src: &Path,
         user: Option<&str>,
         res: &mut Response,
-    ) -> Option<PathBuf> {
+    ) -> Option<DestPath> {
         let headers = req.headers();
         let dest_path = match self
             .extract_destination_header(headers)
@@ -1899,7 +1903,22 @@ impl Server {
         }
 
         let dest = match self.resolve_fs_path(&dest_path).await {
-            FsPathResolution::Found(dest) => dest,
+            FsPathResolution::Found(path) => DestPath {
+                path,
+                case_rename: false,
+            },
+            FsPathResolution::Alias if req.method().as_str() == "MOVE" => {
+                match self.resolve_case_rename(&dest_path, src).await {
+                    Some(path) => DestPath {
+                        path,
+                        case_rename: true,
+                    },
+                    None => {
+                        DufsErrorCode::Forbidden.respond(res);
+                        return None;
+                    }
+                }
+            }
             FsPathResolution::Alias => {
                 DufsErrorCode::Forbidden.respond(res);
                 return None;
@@ -1911,6 +1930,41 @@ impl Server {
         };
 
         Some(dest)
+    }
+
+    /// Resolve a MOVE destination that names the same directory entry as `src`
+    /// in the same directory, differing only by case or Unicode normalization.
+    ///
+    /// Every parent component must still match an exact directory entry so
+    /// this does not reopen alias-based authorization bypasses. The requested
+    /// spelling is returned so the rename updates the entry name.
+    async fn resolve_case_rename(&self, relative: &str, src: &Path) -> Option<PathBuf> {
+        let (parent_relative, name) = match relative.rsplit_once('/') {
+            Some((parent, name)) => (parent, name),
+            None => ("", relative),
+        };
+        if name.is_empty() || !is_valid_new_component(name) {
+            return None;
+        }
+        let parent = match self.resolve_fs_path(parent_relative).await {
+            FsPathResolution::Found(path) => path,
+            _ => return None,
+        };
+        if src.parent() != Some(parent.as_path()) {
+            return None;
+        }
+        let src_name = src.file_name()?.to_str()?;
+        if src_name == name || !names_case_equivalent(src_name, name) {
+            return None;
+        }
+        let candidate = parent.join(name);
+        if fs::symlink_metadata(&candidate).await.is_err() {
+            return None;
+        }
+        if !is_same_resource(src, &candidate).await {
+            return None;
+        }
+        Some(candidate)
     }
 
     fn extract_destination_header(&self, headers: &HeaderMap<HeaderValue>) -> Option<String> {

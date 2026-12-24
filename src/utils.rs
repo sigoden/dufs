@@ -111,10 +111,20 @@ pub fn is_windows_reserved_name(value: &str) -> bool {
 /// Default_Ignorable_Code_Point characters), and those limits are documented
 /// in SECURITY.md.
 pub fn name_collision_key(value: &str) -> String {
+    fold_uname(value).trim_end_matches(['.', ' ']).to_string()
+}
+
+/// Whether `a` and `b` are case- or normalization-equivalent spellings of the
+/// same path component on common case-insensitive / normalization-insensitive
+/// filesystems.
+pub fn names_case_equivalent(a: &str, b: &str) -> bool {
+    fold_uname(a) == fold_uname(b)
+}
+
+fn fold_uname(value: &str) -> String {
     let normalized: String = value.nfc().collect();
     let folded: String = normalized.as_str().case_fold().collect();
-    let normalized: String = folded.nfc().collect();
-    normalized.trim_end_matches(['.', ' ']).to_string()
+    folded.nfc().collect()
 }
 
 /// Whether two path component names may collide under the best-effort key
