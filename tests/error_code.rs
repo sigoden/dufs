@@ -178,6 +178,31 @@ fn move_destination_exists(#[with(&["-A"])] server: TestServer) -> Result<(), Er
         .send()?;
     assert_eq!(resp.status(), 412);
     assert_eq!(error_code(&resp), Some("destination-exists"));
+    assert_eq!(
+        resp.headers()
+            .get("x-dufs-destination-is-dir")
+            .and_then(|v| v.to_str().ok()),
+        Some("false")
+    );
+    Ok(())
+}
+
+#[rstest]
+fn move_destination_exists_directory(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    let resp = fetch!(b"MOVE", format!("{}test.txt", server.url()))
+        .header("Destination", format!("{}dir1/", server.url()))
+        .header("Overwrite", "F")
+        .send()?;
+    assert_eq!(resp.status(), 412);
+    assert_eq!(error_code(&resp), Some("destination-exists"));
+    assert_eq!(
+        resp.headers()
+            .get("x-dufs-destination-is-dir")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    assert!(server.path().join("test.txt").is_file());
+    assert!(server.path().join("dir1/index.html").is_file());
     Ok(())
 }
 
@@ -204,6 +229,46 @@ fn move_directory_onto_non_empty_directory(
     assert_eq!(error_code(&resp), Some("conflict"));
     assert!(server.path().join("dir1/test.txt").is_file());
     assert!(server.path().join("dir2/test.txt").is_file());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[rstest]
+fn move_directory_onto_unreadable_empty_directory(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let src = server.path().join("move-src");
+    let dst = server.path().join("move-dst");
+    std::fs::create_dir(&src)?;
+    std::fs::write(src.join("a.txt"), "DATA")?;
+    std::fs::create_dir(&dst)?;
+    std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o300))?;
+    if std::fs::read_dir(&dst).is_ok() {
+        // Privileged users bypass directory permissions.
+        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o700))?;
+        return Ok(());
+    }
+    let resp = fetch!(b"MOVE", format!("{}move-src", server.url()))
+        .header("Destination", format!("{}move-dst/", server.url()))
+        .header("Overwrite", "F")
+        .send()?;
+    assert_eq!(resp.status(), 412);
+    assert_eq!(error_code(&resp), Some("destination-exists"));
+    assert_eq!(
+        resp.headers()
+            .get("x-dufs-destination-is-dir")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    let resp = fetch!(b"MOVE", format!("{}move-src", server.url()))
+        .header("Destination", format!("{}move-dst/", server.url()))
+        .header("Overwrite", "T")
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    assert_eq!(std::fs::read_to_string(dst.join("a.txt"))?, "DATA");
+    assert!(!src.exists());
     Ok(())
 }
 

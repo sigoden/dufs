@@ -2,7 +2,7 @@
 
 use crate::args::{SortBy, SortOrder};
 use crate::auth::{www_authenticate, AccessControl, AccessPerm, EntryAccess, GuardedAccess};
-use crate::error::DufsErrorCode;
+use crate::error::{DufsErrorCode, DESTINATION_IS_DIR_HEADER};
 use crate::http_logger::sanitize_log_value;
 use crate::http_utils::{body_full, drain_or_close_body, IncomingStream, LengthLimitedStream};
 use crate::noscript::{detect_noscript, generate_noscript_html};
@@ -1440,16 +1440,18 @@ impl Server {
         access_paths: &GuardedAccess,
         res: &mut Response,
     ) -> Result<()> {
-        let (file, meta) = tokio::join!(fs::File::open(path), fs::metadata(path),);
-        let (file, meta) = (file?, meta?);
+        let meta = fs::metadata(path).await?;
         let href = format!(
             "/{}",
             normalize_path(path.strip_prefix(&self.args.serve_path)?)
         );
-        let mut buffer: Vec<u8> = vec![];
-        file.take(1024).read_to_end(&mut buffer).await?;
-        let editable = meta.len() <= self.args.set.edit_max_size
-            && content_inspector::inspect(&buffer).is_text();
+        let mut editable = false;
+        if meta.is_file() && meta.len() <= self.args.set.edit_max_size {
+            let file = fs::File::open(path).await?;
+            let mut buffer: Vec<u8> = vec![];
+            file.take(1024).read_to_end(&mut buffer).await?;
+            editable = content_inspector::inspect(&buffer).is_text();
+        }
         let readwrite =
             access_paths.perm().readwrite() && self.path_readwrite(path, user.as_deref()).await;
         let edit_data = EditData {
@@ -1788,28 +1790,50 @@ impl Server {
             );
             return Ok(());
         }
-        if !dest.case_rename && fs::symlink_metadata(&dest.path).await.is_ok() && !overwrite {
-            DufsErrorCode::DestinationExists.respond(res);
-            return Ok(());
+        let dest_meta = if dest.case_rename {
+            None
+        } else {
+            fs::symlink_metadata(&dest.path).await.ok()
+        };
+        if let Some(dest_meta) = &dest_meta {
+            if !overwrite {
+                DufsErrorCode::DestinationExists.respond(res);
+                res.headers_mut().insert(
+                    DESTINATION_IS_DIR_HEADER,
+                    HeaderValue::from_static(if dest_meta.is_dir() { "true" } else { "false" }),
+                );
+                return Ok(());
+            }
         }
         let src_is_dir = fs::symlink_metadata(path)
             .await
             .map(|meta| meta.is_dir())
             .unwrap_or(false);
-        if let Ok(dest_meta) = fs::symlink_metadata(&dest.path).await {
+        // A case-only rename resolves to the same directory entry as the
+        // source, so its contents belong to the source rather than to an
+        // existing destination being overwritten.
+        if let Some(dest_meta) = &dest_meta {
             if src_is_dir != dest_meta.is_dir() {
                 DufsErrorCode::InvalidDestination.respond(res);
-                return Ok(());
-            }
-            if src_is_dir && !is_dir_empty(&dest.path).await? {
-                DufsErrorCode::Conflict.respond(res);
                 return Ok(());
             }
         }
 
         ensure_path_parent(&dest.path).await?;
 
-        fs::rename(path, &dest.path).await?;
+        match fs::rename(path, &dest.path).await {
+            Ok(()) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::AlreadyExists
+                ) =>
+            {
+                DufsErrorCode::Conflict.respond(res);
+                return Ok(());
+            }
+            Err(err) => return Err(err.into()),
+        }
 
         status_no_content(res);
         Ok(())
@@ -2383,6 +2407,10 @@ impl Server {
             return Ok(None);
         }
         let is_dir = meta.is_dir();
+        let is_file = meta.is_file();
+        if !is_dir && !is_file {
+            return Ok(None);
+        }
         let path_type = match (is_symlink, is_dir) {
             (true, true) => PathType::SymlinkDir,
             (false, true) => PathType::Dir,
@@ -2400,12 +2428,12 @@ impl Server {
                 while let Some(entry) = entries.next_entry().await? {
                     let entry_path = entry.path();
                     let base_name = get_file_name(&entry_path);
-                    let is_dir = entry
-                        .file_type()
-                        .await
-                        .map(|v| v.is_dir())
-                        .unwrap_or_default();
-                    if is_hidden(&self.args.hidden, base_name, is_dir) {
+                    let file_type = entry.file_type().await.ok();
+                    let is_dir = file_type.as_ref().is_some_and(|v| v.is_dir());
+                    let is_skipped = file_type
+                        .as_ref()
+                        .is_some_and(|v| !v.is_dir() && !v.is_file() && !v.is_symlink());
+                    if is_skipped || is_hidden(&self.args.hidden, base_name, is_dir) {
                         continue;
                     }
                     count += 1;
@@ -2426,12 +2454,6 @@ impl Server {
             return Ok(None);
         }
         let name = normalize_path(rel_path);
-        let editable = match path_type {
-            PathType::File | PathType::SymlinkFile => {
-                is_editable_file(path, size, self.args.set.edit_max_size).await
-            }
-            PathType::Dir | PathType::SymlinkDir => false,
-        };
         Ok(Some(PathItem {
             path_type,
             name,
@@ -2441,7 +2463,6 @@ impl Server {
             allow_upload: false,
             allow_delete: false,
             readonly_descendant: false,
-            editable,
         }))
     }
 }
@@ -2504,7 +2525,6 @@ pub struct PathItem {
     pub allow_upload: bool,
     pub allow_delete: bool,
     pub readonly_descendant: bool,
-    pub editable: bool,
 }
 
 impl PathItem {
@@ -2672,20 +2692,6 @@ fn normalize_path<P: AsRef<Path>>(path: P) -> String {
     }
 }
 
-async fn is_editable_file(path: &Path, size: u64, edit_max_size: u64) -> bool {
-    if size > edit_max_size {
-        return false;
-    }
-    let Ok(file) = fs::File::open(path).await else {
-        return false;
-    };
-    let mut buffer = Vec::new();
-    if file.take(1024).read_to_end(&mut buffer).await.is_err() {
-        return false;
-    }
-    content_inspector::inspect(&buffer).is_text()
-}
-
 async fn ensure_path_parent(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         if fs::symlink_metadata(parent).await.is_err() {
@@ -2693,11 +2699,6 @@ async fn ensure_path_parent(path: &Path) -> Result<()> {
         }
     }
     Ok(())
-}
-
-async fn is_dir_empty(path: &Path) -> Result<bool> {
-    let mut entries = fs::read_dir(path).await?;
-    Ok(entries.next_entry().await?.is_none())
 }
 
 /// Parse the WebDAV `Overwrite` header (RFC 4918 section 10.6). The `T`/`F`

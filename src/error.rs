@@ -7,6 +7,10 @@ use hyper::StatusCode;
 /// Response header carrying the machine-readable error reason.
 pub const ERROR_CODE_HEADER: &str = "x-dufs-error-code";
 
+/// Response header on `destination-exists` for `MOVE`, indicating whether the
+/// existing destination is a directory.
+pub const DESTINATION_IS_DIR_HEADER: &str = "x-dufs-destination-is-dir";
+
 /// Machine-readable reason for an error response.
 ///
 /// Several different situations share the same HTTP status code (for example

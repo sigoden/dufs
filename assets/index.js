@@ -227,6 +227,7 @@ class Uploader {
     this.currentSpeed = 0;
     this.uploadOffset = 0;
     this.uploadEtag = null;
+    this.sentBytes = 0;
     this.resumable = false;
     this.active = false;
     this.lastUptime = 0;
@@ -279,6 +280,7 @@ class Uploader {
   ajax() {
     const { url } = this;
 
+    this.sentBytes = 0;
     this.startTime = Date.now();
     this.lastUptime = this.startTime;
     this.speedRecords = 1;
@@ -296,27 +298,33 @@ class Uploader {
         } else {
           if (ajax.status != 0) {
             const code = ajax.getResponseHeader("x-dufs-error-code");
-            let reason;
-            if (code === "upload-disabled") {
-              reason = "upload is disabled";
-            } else if (code === "delete-disabled") {
-              reason = "overwriting is disabled";
-            } else if (code === "readonly-descendant") {
-              reason = "directory contains read-only entries";
-            } else {
-              reason = `${ajax.status} ${ajax.statusText}`;
-            }
+            const hadData = this.sentBytes > 0 || this.uploadOffset > 0;
             const canResume =
-              ajax.status >= 500 ||
-              ajax.status === 408 ||
-              (ajax.status === 412 && this.uploadOffset > 0);
-            this.fail(reason, canResume);
+              hadData &&
+              (ajax.status === 408 ||
+                ajax.status >= 500 ||
+                (ajax.status === 412 && this.uploadOffset > 0));
+            if (code === "upload-disabled") {
+              this.fail("upload is disabled");
+            } else if (code === "delete-disabled") {
+              this.fail("overwriting is disabled");
+            } else if (code === "readonly-descendant") {
+              this.fail("directory contains read-only entries");
+            } else {
+              this.fail(`${ajax.status} ${ajax.statusText}`, canResume);
+            }
           }
         }
       }
     })
-    ajax.addEventListener("error", () => this.fail("", true), false);
-    ajax.addEventListener("abort", () => this.fail("", true), false);
+    ajax.addEventListener("error", () => {
+      const canResume = this.sentBytes > 0 || this.uploadOffset > 0;
+      this.fail("", canResume);
+    }, false);
+    ajax.addEventListener("abort", () => {
+      const canResume = this.sentBytes > 0 || this.uploadOffset > 0;
+      this.fail("", canResume);
+    }, false);
     if (this.uploadOffset > 0) {
       ajax.open("PATCH", url);
       ajax.setRequestHeader("X-Update-Range", "append");
@@ -331,64 +339,105 @@ class Uploader {
     }
   }
 
+  async retry() {
+    failUploaders.delete(this.idx);
+    this.$status.innerHTML = `<span title="Retrying">…</span>`;
+    const resumable = this.resumable;
+    this.resumable = false;
+    this.uploadOffset = 0;
+    this.uploadEtag = null;
+    if (resumable) {
+      try {
+        const point = await this.findResumePoint();
+        if (point) {
+          this.uploadOffset = point.offset;
+          this.uploadEtag = point.etag;
+        }
+      } catch {
+        // Verify failures fall back to uploading from the beginning.
+      }
+    }
+    Uploader.queues.push(this);
+    Uploader.runQueue();
+  }
+
   async findResumePoint() {
     const { url } = this;
     const res = await fetch(url, {
       method: "HEAD",
     });
     if (res.status !== 200) return null;
+    const etag = res.headers.get("etag");
     const remoteSize = Number.parseInt(res.headers.get("content-length") ?? "", 10);
-    if (!Number.isSafeInteger(remoteSize) || remoteSize <= 0 || remoteSize > this.file.size) {
+    if (
+      !etag ||
+      !Number.isSafeInteger(remoteSize) ||
+      remoteSize <= 0 ||
+      remoteSize > this.file.size
+    ) {
       return null;
     }
     const rangeRes = await fetch(url, {
       headers: {
         Range: `bytes=0-${remoteSize - 1}`,
+        "If-Range": etag,
       },
     });
-    if (rangeRes.status !== 206 && rangeRes.status !== 200) return null;
-    if (rangeRes.status === 206) {
-      const contentRange = rangeRes.headers.get("content-range");
-      if (!contentRange || !contentRange.startsWith(`bytes 0-${remoteSize - 1}/`)) {
-        return null;
+    if (rangeRes.status !== 206) return null;
+    const rangeEtag = rangeRes.headers.get("etag");
+    if (!rangeEtag || rangeEtag !== etag) return null;
+    const contentRange = rangeRes.headers.get("content-range");
+    if (
+      !contentRange ||
+      contentRange.trim() !== `bytes 0-${remoteSize - 1}/${remoteSize}`
+    ) {
+      return null;
+    }
+    const reader = rangeRes.body?.getReader();
+    if (!reader) return null;
+    let offset = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.length === 0) continue;
+        if (offset + value.length > remoteSize) {
+          await reader.cancel();
+          return null;
+        }
+        const local = new Uint8Array(
+          await this.file.slice(offset, offset + value.length).arrayBuffer(),
+        );
+        if (local.length !== value.length) {
+          await reader.cancel();
+          return null;
+        }
+        for (let i = 0; i < value.length; i++) {
+          if (local[i] !== value[i]) {
+            await reader.cancel();
+            return null;
+          }
+        }
+        offset += value.length;
       }
+    } catch {
+      await reader.cancel().catch(() => {});
+      return null;
     }
-    const remote = new Uint8Array(await rangeRes.arrayBuffer());
-    if (remote.length !== remoteSize) return null;
-    const local = new Uint8Array(await this.file.slice(0, remoteSize).arrayBuffer());
-    if (local.length !== remote.length) return null;
-    for (let i = 0; i < remote.length; i++) {
-      if (remote[i] !== local[i]) return null;
-    }
+    if (offset !== remoteSize) return null;
     return {
       offset: remoteSize,
-      etag: rangeRes.headers.get("etag") || res.headers.get("etag"),
+      etag: rangeEtag,
     };
   }
 
-  async retry() {
-    failUploaders.delete(this.idx);
-    this.uploadOffset = 0;
-    this.uploadEtag = null;
-    if (this.resumable) {
-      try {
-        const resumePoint = await this.findResumePoint();
-        if (resumePoint) {
-          this.uploadOffset = resumePoint.offset;
-          this.uploadEtag = resumePoint.etag;
-        }
-      } catch { }
-    }
-    Uploader.queues.push(this);
-    Uploader.runQueue();
-  }
-
   progress(event) {
+    this.sentBytes = Math.max(this.sentBytes, event.loaded);
     const now = Date.now();
     this.calcSpeed(now - this.startTime, event.loaded);
     if (now - this.lastUptime < 300) return; // throttle update for safari
     this.lastUptime = now;
-    const uploadedSize = event.loaded + this.uploadOffset;
+    const uploadedSize = this.uploadOffset + event.loaded;
     const [speedValue, speedUnit] = formatFileSize(this.currentSpeed);
     this.$status.textContent = "↑";
     this.$percent.textContent = formatPercent((uploadedSize / this.file.size) * 100);
@@ -420,6 +469,7 @@ class Uploader {
   }
 
   complete() {
+    if (!this.active) return;
     this.$status.textContent = "✓";
     this.$percent.textContent = formatPercent(100);
     this.$size.textContent = formatUploadSize(this.file.size, this.file.size);
@@ -433,6 +483,7 @@ class Uploader {
   }
 
   fail(reason = "", resumable = false) {
+    if (!this.active) return;
     this.resumable = resumable;
     this.$status.innerHTML = `<span title="${reason}">✗</span><span class="retry-btn" id="retry${this.idx}" title="Retry">↻</span>`;
     this.$speed.textContent = "";
@@ -715,7 +766,7 @@ function addPath(file, index, showMove, showDelete) {
     }
   }
   if (!isDir) {
-    if (canEdit && file.editable !== false) {
+    if (canEdit) {
       actionEditOrView = `<a class="action-btn" title="Edit file" target="_blank" href="${url}?edit">${ICONS.edit}</a>`;
     } else {
       actionEditOrView = `<a class="action-btn" title="View file" target="_blank" href="${url}?view">${ICONS.view}</a>`;
@@ -1028,33 +1079,47 @@ async function doMovePath(fileUrl) {
   }
   if (filePath === newPath) return;
   const encodePath = path => path.split("/").map(encodeURIComponent).join("/");
+  const sourceName = filePath.split("/").pop();
   let targetPath = newPath;
   let targetUrl = fileUrlObj.origin + prefix + encodePath(targetPath);
 
   try {
     await checkAuth();
-    let info = await getPathInfo(targetUrl);
-    if (info.isDir) {
-      const sourceName = filePath.split("/").pop();
-      targetPath = targetPath.endsWith("/") ? `${targetPath}${sourceName}` : `${targetPath}/${sourceName}`;
-      if (filePath === targetPath) return;
-      targetUrl = fileUrlObj.origin + prefix + encodePath(targetPath);
-      info = await getPathInfo(targetUrl);
-    }
-    if (info.exists) {
-      if (!confirm("Override existing file?")) {
-        return;
+    let appended = false;
+    while (true) {
+      const res = await fetch(fileUrl, {
+        method: "MOVE",
+        headers: {
+          "Destination": targetUrl,
+          "Overwrite": "F",
+        }
+      });
+      try {
+        await assertResOK(res);
+        return targetUrl;
+      } catch (err) {
+        if (err.code !== "destination-exists") throw err;
+        if (err.destinationIsDir && !appended) {
+          targetPath = targetPath.endsWith("/") ? `${targetPath}${sourceName}` : `${targetPath}/${sourceName}`;
+          if (filePath === targetPath) return;
+          targetUrl = fileUrlObj.origin + prefix + encodePath(targetPath);
+          appended = true;
+          continue;
+        }
+        if (!confirm(err.destinationIsDir ? "Override existing directory?" : "Override existing file?")) {
+          return;
+        }
+        const res2 = await fetch(fileUrl, {
+          method: "MOVE",
+          headers: {
+            "Destination": targetUrl,
+            "Overwrite": "T",
+          }
+        });
+        await assertResOK(res2);
+        return targetUrl;
       }
     }
-    const res2 = await fetch(fileUrl, {
-      method: "MOVE",
-      headers: {
-        "Destination": targetUrl,
-        "Overwrite": "T",
-      }
-    });
-    await assertResOK(res2);
-    return targetUrl;
   } catch (err) {
     if (err.code === "readonly-descendant") {
       alert(`Cannot move \`${filePath}\`: the directory contains read-only entries`);
@@ -1066,28 +1131,6 @@ async function doMovePath(fileUrl) {
       alert(`Cannot move \`${filePath}\` to \`${targetPath}\`, ${err.message}`);
     }
   }
-}
-
-async function getPathInfo(url) {
-  try {
-    const res = await fetch(url, {
-      method: "PROPFIND",
-      headers: {
-        "Depth": "0",
-      },
-    });
-    if (res.status === 207) {
-      const body = await res.text();
-      return {
-        exists: true,
-        isDir: /<(?:\w+:)?collection[\s/>]/i.test(body),
-      };
-    }
-  } catch (_) {
-    // Fall through to treating the destination as new; MOVE will report any
-    // actual error.
-  }
-  return { exists: false, isDir: false };
 }
 
 
@@ -1320,6 +1363,7 @@ async function assertResOK(res) {
     const status = res.statusText ? `${res.status} ${res.statusText}` : `Invalid status ${res.status}`;
     const err = new Error(text || status);
     err.code = res.headers.get("x-dufs-error-code");
+    err.destinationIsDir = res.headers.get("x-dufs-destination-is-dir") === "true";
     throw err;
   }
 }
