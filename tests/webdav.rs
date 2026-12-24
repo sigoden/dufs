@@ -341,6 +341,19 @@ fn copy_onto_itself(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
 }
 
 #[rstest]
+fn copy_onto_itself_overwrite_false(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    let url = format!("{}test.txt", server.url());
+    let resp = fetch!(b"COPY", &url)
+        .header("Destination", &url)
+        .header("Overwrite", "F")
+        .send()?;
+    assert_eq!(resp.status(), 412);
+    let resp = reqwest::blocking::get(url)?;
+    assert_eq!(resp.text()?, "This is test.txt");
+    Ok(())
+}
+
+#[rstest]
 fn copy_onto_itself_invalid_overwrite(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     let url = format!("{}test.txt", server.url());
     let resp = fetch!(b"COPY", &url)
@@ -482,6 +495,19 @@ fn move_onto_itself(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
 }
 
 #[rstest]
+fn move_onto_itself_overwrite_false(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    let url = format!("{}test.txt", server.url());
+    let resp = fetch!(b"MOVE", &url)
+        .header("Destination", &url)
+        .header("Overwrite", "F")
+        .send()?;
+    assert_eq!(resp.status(), 412);
+    let resp = reqwest::blocking::get(url)?;
+    assert_eq!(resp.text()?, "This is test.txt");
+    Ok(())
+}
+
+#[rstest]
 fn move_onto_itself_invalid_overwrite(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     let url = format!("{}test.txt", server.url());
     let resp = fetch!(b"MOVE", &url)
@@ -553,6 +579,27 @@ fn move_case_only_rename_overwrite_false(#[with(&["-A"])] server: TestServer) ->
         .collect();
     assert!(names.iter().any(|name| name == "TEST.TXT"));
     assert!(!names.iter().any(|name| name == "test.txt"));
+    Ok(())
+}
+
+#[rstest]
+fn move_overwrite_nonempty_directory(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    let src = server.path().join("src-dir");
+    let dest = server.path().join("dest-dir");
+    std::fs::create_dir(&src)?;
+    std::fs::write(src.join("src.txt"), b"source")?;
+    std::fs::create_dir(&dest)?;
+    std::fs::write(dest.join("dest.txt"), b"destination")?;
+
+    let resp = fetch!(b"MOVE", format!("{}src-dir", server.url()))
+        .header("Destination", format!("{}dest-dir", server.url()))
+        .header("Overwrite", "T")
+        .send()?;
+    assert_eq!(resp.status(), 409);
+    assert_eq!(resp.headers().get("x-dufs-error-code").unwrap(), "conflict");
+    assert_eq!(resp.text()?, "Conflict: destination directory is not empty");
+    assert_eq!(std::fs::read(src.join("src.txt"))?, b"source");
+    assert_eq!(std::fs::read(dest.join("dest.txt"))?, b"destination");
     Ok(())
 }
 

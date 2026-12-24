@@ -1360,12 +1360,28 @@ const NONCE_HASH_LEN: usize = 26;
 const NONCE_HASH_OFFSET: usize = NONCE_TIME_LEN + NONCE_RANDOM_LEN;
 const NONCE_LEN: usize = NONCE_HASH_OFFSET + NONCE_HASH_LEN;
 
+const NONCE_MAX_CLOCK_SKEW_SECS: i64 = 2;
+
 /// Check if a nonce is still valid.
 /// Return an error if it was never valid
 fn validate_nonce(
     nonce: &[u8],
     nonce_secret: &NonceSecret,
     digest_auth_timeout: Duration,
+) -> Result<bool> {
+    validate_nonce_at(
+        nonce,
+        nonce_secret,
+        digest_auth_timeout,
+        unix_now().as_secs() as i64,
+    )
+}
+
+fn validate_nonce_at(
+    nonce: &[u8],
+    nonce_secret: &NonceSecret,
+    digest_auth_timeout: Duration,
+    secs_now: i64,
 ) -> Result<bool> {
     if nonce.len() != NONCE_LEN || !nonce.iter().all(u8::is_ascii_hexdigit) {
         bail!("invalid nonce");
@@ -1377,19 +1393,20 @@ fn validate_nonce(
         u32::from_str_radix(&n[..NONCE_TIME_LEN], 16),
         u64::from_str_radix(&n[NONCE_TIME_LEN..NONCE_HASH_OFFSET], 16),
     ) {
-        //check time
-        let now = unix_now();
-        let secs_now = now.as_secs() as u32;
-
-        if let Some(dur) = secs_now.checked_sub(secs_nonce) {
-            //check tag
-            let tag = hex::encode(nonce_secret.tag(secs_nonce, random));
-            if constant_time_eq(
-                &tag.as_bytes()[..NONCE_HASH_LEN],
-                &n.as_bytes()[NONCE_HASH_OFFSET..],
-            ) {
-                return Ok(Duration::from_secs(dur as u64) < digest_auth_timeout);
+        //check tag before evaluating time so clock skew never turns an authentic nonce into an invalid one
+        let tag = hex::encode(nonce_secret.tag(secs_nonce, random));
+        if constant_time_eq(
+            &tag.as_bytes()[..NONCE_HASH_LEN],
+            &n.as_bytes()[NONCE_HASH_OFFSET..],
+        ) {
+            let age = secs_now - i64::from(secs_nonce);
+            if age < -NONCE_MAX_CLOCK_SKEW_SECS {
+                bail!("nonce timestamp too far in future");
             }
+            if age < 0 {
+                return Ok(true);
+            }
+            return Ok(Duration::from_secs(age as u64) < digest_auth_timeout);
         }
     }
     bail!("invalid nonce");
@@ -2258,6 +2275,28 @@ mod tests {
         let nonce = build_nonce(&a, unix_now().as_secs() as u32, 42);
         assert!(validate_nonce(nonce.as_bytes(), &b, DEFAULT_DIGEST_AUTH_TIMEOUT).unwrap());
         assert!(validate_nonce(nonce.as_bytes(), &other, DEFAULT_DIGEST_AUTH_TIMEOUT).is_err());
+    }
+
+    #[test]
+    fn test_validate_nonce_clock_skew() {
+        let secret = test_nonce_secret();
+        let now: i64 = 1_700_000_000;
+        let timeout = Duration::from_secs(300);
+
+        for skew in 0..=NONCE_MAX_CLOCK_SKEW_SECS {
+            let nonce = build_nonce(&secret, (now + skew) as u32, 42);
+            assert!(validate_nonce_at(nonce.as_bytes(), &secret, timeout, now).unwrap());
+        }
+
+        let far_future = build_nonce(&secret, (now + NONCE_MAX_CLOCK_SKEW_SECS + 1) as u32, 42);
+        assert!(validate_nonce_at(far_future.as_bytes(), &secret, timeout, now).is_err());
+
+        let forged_future =
+            build_nonce(&NonceSecret::from_str("other-secret"), (now + 1) as u32, 42);
+        assert!(validate_nonce_at(forged_future.as_bytes(), &secret, timeout, now).is_err());
+
+        let expired = build_nonce(&secret, (now - timeout.as_secs() as i64) as u32, 42);
+        assert!(!validate_nonce_at(expired.as_bytes(), &secret, timeout, now).unwrap());
     }
 
     #[test]

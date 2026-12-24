@@ -1683,7 +1683,8 @@ impl Server {
             DufsErrorCode::InvalidOverwrite.respond(res);
             return Ok(());
         };
-        if same_entry(path, &dest.path).await || same_target(path, &dest.path).await {
+        if overwrite && (same_entry(path, &dest.path).await || same_target(path, &dest.path).await)
+        {
             DufsErrorCode::Forbidden
                 .respond_with(res, "Forbidden: source and destination are the same");
             return Ok(());
@@ -1699,17 +1700,10 @@ impl Server {
             DufsErrorCode::InvalidDestination.respond(res);
             return Ok(());
         }
-        if fs::symlink_metadata(&dest.path).await.is_ok() {
-            if !overwrite {
-                DufsErrorCode::DestinationExists.respond(res);
-                return Ok(());
-            }
-            if !self.args.allow_delete {
-                DufsErrorCode::DeleteDisabled.respond(res);
-                return Ok(());
-            }
+        if !overwrite && fs::symlink_metadata(&dest.path).await.is_ok() {
+            DufsErrorCode::DestinationExists.respond(res);
+            return Ok(());
         }
-
         ensure_path_parent(&dest.path).await?;
 
         if self.args.allow_delete && overwrite {
@@ -1778,18 +1772,6 @@ impl Server {
             DufsErrorCode::InvalidOverwrite.respond(res);
             return Ok(());
         };
-        if !dest.case_rename && same_entry(path, &dest.path).await {
-            DufsErrorCode::Forbidden
-                .respond_with(res, "Forbidden: source and destination are the same");
-            return Ok(());
-        }
-        if !dest.case_rename && symlink_targets_entry(path, &dest.path).await {
-            DufsErrorCode::Forbidden.respond_with(
-                res,
-                "Forbidden: destination is the target of the source symlink",
-            );
-            return Ok(());
-        }
         let dest_meta = if dest.case_rename {
             None
         } else {
@@ -1804,6 +1786,18 @@ impl Server {
                 );
                 return Ok(());
             }
+        }
+        if !dest.case_rename && same_entry(path, &dest.path).await {
+            DufsErrorCode::Forbidden
+                .respond_with(res, "Forbidden: source and destination are the same");
+            return Ok(());
+        }
+        if !dest.case_rename && symlink_targets_entry(path, &dest.path).await {
+            DufsErrorCode::Forbidden.respond_with(
+                res,
+                "Forbidden: destination is the target of the source symlink",
+            );
+            return Ok(());
         }
         let src_is_dir = fs::symlink_metadata(path)
             .await
@@ -1823,12 +1817,12 @@ impl Server {
 
         match fs::rename(path, &dest.path).await {
             Ok(()) => {}
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::AlreadyExists
-                ) =>
-            {
+            Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => {
+                DufsErrorCode::Conflict
+                    .respond_with(res, "Conflict: destination directory is not empty");
+                return Ok(());
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 DufsErrorCode::Conflict.respond(res);
                 return Ok(());
             }

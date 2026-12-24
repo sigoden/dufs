@@ -46,6 +46,49 @@ fn allow_all_does_not_follow_external_symlinks(
 }
 
 #[rstest]
+fn copy_overwrite_false_still_enforces_root_containment(
+    #[with(&["-A"])] server: TestServer,
+    tmpdir: TempDir,
+) -> Result<(), Error> {
+    std::fs::write(tmpdir.path().join("secret.txt"), "OUTSIDE")?;
+    symlink_dir(tmpdir.path(), server.path().join("foo")).expect("Couldn't create symlink");
+
+    for target in ["foo/secret.txt", "foo/missing.txt"] {
+        let resp = fetch!(b"COPY", format!("{}test.txt", server.url()))
+            .header("Destination", format!("{}{}", server.url(), target))
+            .header("Overwrite", "F")
+            .send()?;
+        assert_eq!(resp.status(), 400);
+        assert_eq!(
+            resp.headers().get("x-dufs-error-code").unwrap(),
+            "invalid-destination"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(tmpdir.path().join("secret.txt"))?,
+        "OUTSIDE"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[rstest]
+fn copy_dangling_symlink_overwrite_false_reports_missing_source(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    symlink_file("missing-target", server.path().join("broken"))?;
+
+    for dest in ["copy.txt", "test.txt"] {
+        let resp = fetch!(b"COPY", format!("{}broken", server.url()))
+            .header("Destination", format!("{}{}", server.url(), dest))
+            .header("Overwrite", "F")
+            .send()?;
+        assert_eq!(resp.status(), 404);
+    }
+    Ok(())
+}
+
+#[rstest]
 fn external_symlinks(
     #[with(&["--external-symlinks"])] server: TestServer,
     tmpdir: TempDir,
@@ -944,10 +987,16 @@ fn new_file_editor_rejects_dangling_symlink_paths(
     assert_eq!(resp.status(), 409);
     assert_eq!(resp.headers().get("x-dufs-error-code").unwrap(), "conflict");
 
+    let resp = fetch!(b"HEAD", format!("{}broken?edit&new", server.url())).send()?;
+    assert_eq!(resp.status(), 404);
+
     let resp = fetch!(b"GET", format!("{}link/child?edit&new", server.url())).send()?;
     assert_eq!(resp.status(), 200);
     let json = utils::retrieve_json(&resp.text()?).unwrap();
     assert_eq!(json["kind"].as_str(), Some("New"));
+
+    let resp = fetch!(b"HEAD", format!("{}link/child?edit&new", server.url())).send()?;
+    assert_eq!(resp.status(), 200);
     Ok(())
 }
 
