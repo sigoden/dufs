@@ -84,6 +84,23 @@ fn new_file_editor_existing_file_keeps_overwrite_rules(
 }
 
 #[rstest]
+fn new_file_editor_rejects_unusable_ancestor(
+    #[with(&["--allow-upload"])] server: TestServer,
+) -> Result<(), Error> {
+    let url = format!("{}test.txt/child?edit&new", server.url());
+    let resp = fetch!(b"GET", &url).send()?;
+    assert_eq!(resp.status(), 409);
+    assert_eq!(resp.headers().get("x-dufs-error-code").unwrap(), "conflict");
+
+    let url = format!("{}new-dir/child?edit&new", server.url());
+    let resp = fetch!(b"GET", &url).send()?;
+    assert_eq!(resp.status(), 200);
+    let json = utils::retrieve_json(&resp.text()?).unwrap();
+    assert_eq!(json["kind"].as_str(), Some("New"));
+    Ok(())
+}
+
+#[rstest]
 fn allow_upload_not_exist_dir(
     #[with(&["--allow-upload"])] server: TestServer,
 ) -> Result<(), Error> {

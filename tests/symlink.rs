@@ -882,6 +882,32 @@ fn mkcol_with_unusable_ancestor_conflict(
     Ok(())
 }
 
+/// The new-file editor must not be opened for an existing dangling symlink or
+/// through a dangling symlink ancestor, while a valid directory symlink remains
+/// usable as an ancestor.
+#[cfg(unix)]
+#[rstest]
+fn new_file_editor_rejects_dangling_symlink_paths(
+    #[with(&["--external-symlinks", "--allow-upload"])] server: TestServer,
+) -> Result<(), Error> {
+    symlink_file("missing", server.path().join("broken"))?;
+    std::fs::create_dir(server.path().join("target"))?;
+    symlink_dir("target", server.path().join("link"))?;
+
+    let resp = fetch!(b"GET", format!("{}broken?edit&new", server.url())).send()?;
+    assert_eq!(resp.status(), 404);
+
+    let resp = fetch!(b"GET", format!("{}broken/child?edit&new", server.url())).send()?;
+    assert_eq!(resp.status(), 409);
+    assert_eq!(resp.headers().get("x-dufs-error-code").unwrap(), "conflict");
+
+    let resp = fetch!(b"GET", format!("{}link/child?edit&new", server.url())).send()?;
+    assert_eq!(resp.status(), 200);
+    let json = utils::retrieve_json(&resp.text()?).unwrap();
+    assert_eq!(json["kind"].as_str(), Some("New"));
+    Ok(())
+}
+
 /// A symlink moved across directories may change its relative target. If it
 /// starts pointing outside the root, it is still an entry that DELETE can
 /// remove without touching the external target.
