@@ -1231,7 +1231,13 @@ async function createFile(name) {
       alert(`Cannot create file \`${name}\`: it already exists`);
       return;
     }
-    location.href = url + "?edit&new";
+    const editorRes = await fetch(`${url}?edit&new`, {
+      method: "HEAD",
+    });
+    if (!editorRes.ok) {
+      await assertResOK(editorRes);
+    }
+    location.href = `${url}?edit&new`;
   } catch (err) {
     if (err.code === "upload-disabled") {
       alert(`Cannot create file \`${name}\`: upload is disabled`);

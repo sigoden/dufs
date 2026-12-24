@@ -97,6 +97,14 @@ fn new_file_editor_rejects_unusable_ancestor(
     assert_eq!(resp.status(), 200);
     let json = utils::retrieve_json(&resp.text()?).unwrap();
     assert_eq!(json["kind"].as_str(), Some("New"));
+
+    let resp = fetch!(b"HEAD", &url).send()?;
+    assert_eq!(resp.status(), 200);
+
+    let url = format!("{}test.txt/child?edit&new", server.url());
+    let resp = fetch!(b"HEAD", &url).send()?;
+    assert_eq!(resp.status(), 409);
+    assert_eq!(resp.headers().get("x-dufs-error-code").unwrap(), "conflict");
     Ok(())
 }
 

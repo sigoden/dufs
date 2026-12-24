@@ -944,10 +944,16 @@ fn new_file_editor_rejects_dangling_symlink_paths(
     assert_eq!(resp.status(), 409);
     assert_eq!(resp.headers().get("x-dufs-error-code").unwrap(), "conflict");
 
+    let resp = fetch!(b"HEAD", format!("{}broken?edit&new", server.url())).send()?;
+    assert_eq!(resp.status(), 404);
+
     let resp = fetch!(b"GET", format!("{}link/child?edit&new", server.url())).send()?;
     assert_eq!(resp.status(), 200);
     let json = utils::retrieve_json(&resp.text()?).unwrap();
     assert_eq!(json["kind"].as_str(), Some("New"));
+
+    let resp = fetch!(b"HEAD", format!("{}link/child?edit&new", server.url())).send()?;
+    assert_eq!(resp.status(), 200);
     Ok(())
 }
 
