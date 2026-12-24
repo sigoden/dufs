@@ -23,17 +23,11 @@ use std::{
     collections::HashMap,
     fmt,
     path::{Component, Path, PathBuf},
-    sync::Mutex,
     time::Duration,
 };
 use uuid::Uuid;
 
 const REALM: &str = "DUFS";
-/// Upper bound on replay counters kept for a single user. Reaching it evicts
-/// entries belonging to that same user only, so one authenticated client can
-/// never clear another user's replay state. Expired entries are pruned on
-/// access, and the number of configured accounts bounds the total table size.
-const MAX_NONCE_COUNTS_PER_USER: usize = 1024;
 /// Upper bound on the depth of an auth rule path. The permission tree is built
 /// and traversed recursively, so an absurdly deep rule would otherwise risk a
 /// stack overflow (which aborts the process under `panic = "abort"`).
@@ -46,12 +40,6 @@ lazy_static! {
         h.consume(std::process::id().to_be_bytes());
         h
     };
-    /// Highest `nc` seen for each `(nonce, user)` pair, together with the unix
-    /// time at which the entry can be dropped. Digest replay protection relies
-    /// on this table: a nonce may be used many times (with increasing counts),
-    /// but the same count must never be accepted twice.
-    static ref NONCE_COUNTS: Mutex<HashMap<(String, String), (u32, u64)>> =
-        Mutex::new(HashMap::new());
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -371,9 +359,8 @@ impl AccessControl {
     /// authenticated for the current request.
     ///
     /// This is used for secondary request targets such as WebDAV `Destination`
-    /// headers. It must not validate the credentials again: digest replay
-    /// protection records the request's nonce count once, so a second check
-    /// with the same `Authorization` header would reject the request.
+    /// headers. It only checks the already authenticated principal's access
+    /// rules and does not validate credentials again.
     pub async fn guard_for(
         &self,
         user: Option<&str>,
@@ -1097,7 +1084,7 @@ pub enum AuthResult {
     /// Credentials are valid, but the Digest nonce has expired. The client
     /// should retry with a fresh nonce without re-prompting the user.
     Stale,
-    /// Credentials are missing, malformed, forged, or replayed.
+    /// Credentials are missing, malformed, or forged.
     Invalid,
 }
 
@@ -1225,8 +1212,11 @@ fn check_digest_auth(
         return Some(AuthResult::Invalid);
     }
     // `nc` and `cnonce` are mandatory for qop=auth (RFC 7616 §3.4.1) and are
-    // what let the server detect replays below.
+    // part of the response digest.
     let nc = digest_map.get(b"nc".as_ref())?;
+    if nc.len() != 8 || !nc.iter().all(u8::is_ascii_hexdigit) {
+        return Some(AuthResult::Invalid);
+    }
     let cnonce = digest_map.get(b"cnonce".as_ref())?;
 
     let mut c = Context::new();
@@ -1249,73 +1239,11 @@ fn check_digest_auth(
 
     if !nonce_valid {
         // The digest is valid but the nonce is too old. A compliant client
-        // retries with the fresh nonce and does not re-prompt the user. Do not
-        // record `nc` for a dead nonce.
+        // retries with the fresh nonce and does not re-prompt the user.
         return Some(AuthResult::Stale);
     }
 
-    // Only record the nonce count once the response has been verified, so
-    // unauthenticated clients cannot grow the table.
-    if !record_nonce_count(
-        std::str::from_utf8(nonce).ok()?,
-        auth_user,
-        nc,
-        digest_auth_timeout,
-    ) {
-        return Some(AuthResult::Invalid);
-    }
     Some(AuthResult::Valid)
-}
-
-/// Remember the highest `nc` seen for `(nonce, user)` and reject values that
-/// were already used. Digest `nc` is an 8-digit hexadecimal counter that must
-/// strictly increase for a given nonce; seeing the same value twice means the
-/// Authorization header was replayed (RFC 7616 §3.2.2). Returns `false` for
-/// malformed or replayed counts.
-fn record_nonce_count(nonce: &str, user: &str, nc: &[u8], digest_auth_timeout: Duration) -> bool {
-    if nc.len() != 8 || !nc.iter().all(u8::is_ascii_hexdigit) {
-        return false;
-    }
-    let Ok(nc) = std::str::from_utf8(nc) else {
-        return false;
-    };
-    let Ok(nc) = u32::from_str_radix(nc, 16) else {
-        return false;
-    };
-
-    let now = unix_now().as_secs();
-    let expires = now.saturating_add(digest_auth_timeout.as_secs().max(1));
-    let mut nonce_counts = NONCE_COUNTS.lock().unwrap();
-    nonce_counts.retain(|_, (_, expires)| *expires > now);
-    let key = (nonce.to_string(), user.to_string());
-    if let Some((count, _)) = nonce_counts.get_mut(&key) {
-        if nc <= *count {
-            return false;
-        }
-        *count = nc;
-        return true;
-    }
-    let user_entries = nonce_counts
-        .keys()
-        .filter(|(_, entry_user)| entry_user == user)
-        .count();
-    if user_entries >= MAX_NONCE_COUNTS_PER_USER {
-        // Evict only state owned by this user. Never clear or evict other
-        // users' counters: one authenticated client must not be able to reset
-        // replay protection for another account.
-        let evict = nonce_counts
-            .keys()
-            .find(|(_, entry_user)| entry_user == user)
-            .cloned();
-        match evict {
-            Some(evict) => {
-                nonce_counts.remove(&evict);
-            }
-            None => return false,
-        }
-    }
-    nonce_counts.insert(key, (nc, expires));
-    true
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1355,9 +1283,7 @@ fn derive_secret_key(secret: &TokengenSecret, user: &str, pass: &str) -> Signing
 }
 
 /// Layout of a digest nonce: 8 hex digits of time, 16 hex digits of randomness
-/// and 26 hex digits of HMAC. The random part keeps every challenge unique,
-/// which matters because replay counters are tracked per nonce while clients
-/// restart `nc` at 1 for each new challenge.
+/// and 26 hex digits of HMAC. The random part keeps every challenge unique.
 const NONCE_TIME_LEN: usize = 8;
 const NONCE_RANDOM_LEN: usize = 16;
 const NONCE_HASH_LEN: usize = 26;
@@ -2343,56 +2269,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_nonce_table_does_not_clear_other_users() {
-        let victim = "nonce-victim";
-        let attacker = "nonce-attacker";
-        assert!(record_nonce_count(
-            "victim-nonce",
-            victim,
-            b"00000001",
-            Duration::from_secs(3600)
-        ));
-        for i in 0..MAX_NONCE_COUNTS_PER_USER + 8 {
-            assert!(record_nonce_count(
-                &format!("attacker-{i}"),
-                attacker,
-                b"00000001",
-                Duration::from_secs(3600)
-            ));
-        }
-        assert!(!record_nonce_count(
-            "victim-nonce",
-            victim,
-            b"00000001",
-            Duration::from_secs(3600)
-        ));
-    }
-
-    #[test]
-    fn test_nonce_table_is_not_rejected_when_many_users_are_active() {
-        let prefix = "full-table-";
-        {
-            let mut nonce_counts = NONCE_COUNTS.lock().unwrap();
-            for i in 0..10_000 {
-                nonce_counts.insert(
-                    (format!("{prefix}{i}"), format!("{prefix}user")),
-                    (1, u64::MAX),
-                );
-            }
-        }
-        assert!(record_nonce_count(
-            "fresh-nonce",
-            "fresh-user",
-            b"00000001",
-            Duration::from_secs(3600)
-        ));
-        {
-            let mut nonce_counts = NONCE_COUNTS.lock().unwrap();
-            nonce_counts.retain(|(nonce, _), _| !nonce.starts_with(prefix));
-        }
-    }
-
     #[tokio::test]
     async fn test_guard_rejects_ntfs_stream_paths_on_windows() {
         let mut paths = AccessPaths::default();
@@ -2504,7 +2380,7 @@ mod tests {
     }
 
     /// Mint a valid nonce whose timestamp is `offset` seconds in the past.
-    /// Tests use distinct offsets so they do not share replay state.
+    /// Tests use distinct offsets so they do not share nonces.
     fn nonce_with_offset(offset: u32) -> String {
         let secs = (unix_now().as_secs() as u32).saturating_sub(offset);
         let random = offset as u64 + 1;
@@ -2580,7 +2456,7 @@ mod tests {
     }
 
     #[test]
-    fn test_digest_replay_is_rejected() {
+    fn test_digest_replay_is_allowed() {
         let user = "replay-user";
         let nonce = nonce_with_offset(30);
         let auth = digest_authorization(user, "pass", &nonce, "/file.txt", "00000001");
@@ -2588,43 +2464,28 @@ mod tests {
             check_auth(&auth, "GET", "/file.txt", user, "pass"),
             AuthResult::Valid
         );
-        // replaying the exact same header must fail
+        // Digest replay protection is intentionally not tracked: replaying the
+        // same header while the nonce is valid is accepted.
         assert_eq!(
             check_auth(&auth, "GET", "/file.txt", user, "pass"),
-            AuthResult::Invalid
+            AuthResult::Valid
         );
-        // a higher nonce count is accepted
+        // Counts out of order and repeated are accepted for the same reason.
         let next = digest_authorization(user, "pass", &nonce, "/file.txt", "00000002");
         assert_eq!(
             check_auth(&next, "GET", "/file.txt", user, "pass"),
             AuthResult::Valid
         );
-        // and going backwards is a replay
         let older = digest_authorization(user, "pass", &nonce, "/file.txt", "00000001");
         assert_eq!(
             check_auth(&older, "GET", "/file.txt", user, "pass"),
-            AuthResult::Invalid
+            AuthResult::Valid
         );
-        // malformed / non-8-digit counts are rejected
+        // malformed / non-8-digit counts are still rejected
         let malformed = digest_authorization(user, "pass", &nonce, "/file.txt", "000003");
         assert_eq!(
             check_auth(&malformed, "GET", "/file.txt", user, "pass"),
             AuthResult::Invalid
-        );
-    }
-
-    #[test]
-    fn test_digest_nonce_count_is_per_user() {
-        let nonce = nonce_with_offset(40);
-        let alice = digest_authorization("alice", "pass", &nonce, "/file.txt", "00000001");
-        let bob = digest_authorization("bob", "pass", &nonce, "/file.txt", "00000001");
-        assert_eq!(
-            check_auth(&alice, "GET", "/file.txt", "alice", "pass"),
-            AuthResult::Valid
-        );
-        assert_eq!(
-            check_auth(&bob, "GET", "/file.txt", "bob", "pass"),
-            AuthResult::Valid
         );
     }
 

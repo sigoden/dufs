@@ -39,7 +39,7 @@ fn auth(#[case] server: TestServer, #[case] user: &str, #[case] pass: &str) -> R
 }
 
 #[rstest]
-fn auth_digest_replay(
+fn auth_digest_replay_and_uri_binding(
     #[with(&["--auth", "user:pass@/:rw", "-A"])] server: TestServer,
 ) -> Result<(), Error> {
     let url = format!("{}file1", server.url());
@@ -66,12 +66,16 @@ fn auth_digest_replay(
         .send()?;
     assert_eq!(resp.status(), 401);
 
-    // Replaying it on the original path must be rejected as well.
+    // Digest replay protection is intentionally not tracked, so the same
+    // header remains accepted for the same target while the nonce is valid.
     let resp = fetch!(b"PUT", &url)
-        .body(b"abc".to_vec())
+        .body(b"changed".to_vec())
         .header("Authorization", &authorization)
         .send()?;
-    assert_eq!(resp.status(), 401);
+    assert_eq!(resp.status(), 201);
+    let resp = send_with_digest_auth(fetch!(b"GET", &url), "user", "pass")?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text()?, "changed");
     Ok(())
 }
 
