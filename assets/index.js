@@ -383,14 +383,20 @@ class Uploader {
         "If-Range": etag,
       },
     });
-    if (rangeRes.status !== 206) return null;
     const rangeEtag = rangeRes.headers.get("etag");
-    if (!rangeEtag || rangeEtag !== etag) return null;
     const contentRange = rangeRes.headers.get("content-range");
     if (
+      rangeRes.status !== 206 ||
+      !rangeEtag ||
+      rangeEtag !== etag ||
       !contentRange ||
       contentRange.trim() !== `bytes 0-${remoteSize - 1}/${remoteSize}`
     ) {
+      try {
+        await rangeRes.body?.cancel();
+      } catch {
+        // The body may already be closed or otherwise uncancellable.
+      }
       return null;
     }
     const reader = rangeRes.body?.getReader();
