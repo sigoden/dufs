@@ -46,6 +46,49 @@ fn allow_all_does_not_follow_external_symlinks(
 }
 
 #[rstest]
+fn copy_overwrite_false_still_enforces_root_containment(
+    #[with(&["-A"])] server: TestServer,
+    tmpdir: TempDir,
+) -> Result<(), Error> {
+    std::fs::write(tmpdir.path().join("secret.txt"), "OUTSIDE")?;
+    symlink_dir(tmpdir.path(), server.path().join("foo")).expect("Couldn't create symlink");
+
+    for target in ["foo/secret.txt", "foo/missing.txt"] {
+        let resp = fetch!(b"COPY", format!("{}test.txt", server.url()))
+            .header("Destination", format!("{}{}", server.url(), target))
+            .header("Overwrite", "F")
+            .send()?;
+        assert_eq!(resp.status(), 400);
+        assert_eq!(
+            resp.headers().get("x-dufs-error-code").unwrap(),
+            "invalid-destination"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(tmpdir.path().join("secret.txt"))?,
+        "OUTSIDE"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[rstest]
+fn copy_dangling_symlink_overwrite_false_reports_missing_source(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    symlink_file("missing-target", server.path().join("broken"))?;
+
+    for dest in ["copy.txt", "test.txt"] {
+        let resp = fetch!(b"COPY", format!("{}broken", server.url()))
+            .header("Destination", format!("{}{}", server.url(), dest))
+            .header("Overwrite", "F")
+            .send()?;
+        assert_eq!(resp.status(), 404);
+    }
+    Ok(())
+}
+
+#[rstest]
 fn external_symlinks(
     #[with(&["--external-symlinks"])] server: TestServer,
     tmpdir: TempDir,

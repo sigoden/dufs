@@ -1683,11 +1683,8 @@ impl Server {
             DufsErrorCode::InvalidOverwrite.respond(res);
             return Ok(());
         };
-        if !overwrite && fs::symlink_metadata(&dest.path).await.is_ok() {
-            DufsErrorCode::DestinationExists.respond(res);
-            return Ok(());
-        }
-        if same_entry(path, &dest.path).await || same_target(path, &dest.path).await {
+        if overwrite && (same_entry(path, &dest.path).await || same_target(path, &dest.path).await)
+        {
             DufsErrorCode::Forbidden
                 .respond_with(res, "Forbidden: source and destination are the same");
             return Ok(());
@@ -1701,6 +1698,10 @@ impl Server {
             .await
         {
             DufsErrorCode::InvalidDestination.respond(res);
+            return Ok(());
+        }
+        if !overwrite && fs::symlink_metadata(&dest.path).await.is_ok() {
+            DufsErrorCode::DestinationExists.respond(res);
             return Ok(());
         }
         ensure_path_parent(&dest.path).await?;
