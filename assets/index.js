@@ -943,7 +943,7 @@ async function setupEditorPage() {
       $moveFile.classList.remove("hidden");
       $moveFile.addEventListener("click", async () => {
         const query = location.href.slice(url.length);
-        const newFileUrl = await doMovePath(url);
+        const newFileUrl = await doMovePath(url, false);
         if (newFileUrl) {
           location.href = newFileUrl + query;
         }
@@ -1059,13 +1059,14 @@ async function movePath(index) {
   const file = DATA.paths[index];
   if (!file) return;
   const fileUrl = newUrl(file.name);
-  const newFileUrl = await doMovePath(fileUrl);
+  const sourceIsDir = file.path_type === "Dir";
+  const newFileUrl = await doMovePath(fileUrl, sourceIsDir);
   if (newFileUrl) {
     location.reload();
   }
 }
 
-async function doMovePath(fileUrl) {
+async function doMovePath(fileUrl, sourceIsDir) {
   const fileUrlObj = new URL(fileUrl);
 
   const prefix = DATA.uri_prefix.slice(0, -1);
@@ -1105,6 +1106,10 @@ async function doMovePath(fileUrl) {
           targetUrl = fileUrlObj.origin + prefix + encodePath(targetPath);
           appended = true;
           continue;
+        }
+        if (sourceIsDir !== err.destinationIsDir) {
+          alert(`Cannot move \`${filePath}\` to \`${targetPath}\`: source and destination types do not match`);
+          return;
         }
         if (!confirm(err.destinationIsDir ? "Override existing directory?" : "Override existing file?")) {
           return;
