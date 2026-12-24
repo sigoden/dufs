@@ -1703,17 +1703,6 @@ impl Server {
             DufsErrorCode::InvalidDestination.respond(res);
             return Ok(());
         }
-        if fs::symlink_metadata(&dest.path).await.is_ok() {
-            if !overwrite {
-                DufsErrorCode::DestinationExists.respond(res);
-                return Ok(());
-            }
-            if !self.args.allow_delete {
-                DufsErrorCode::DeleteDisabled.respond(res);
-                return Ok(());
-            }
-        }
-
         ensure_path_parent(&dest.path).await?;
 
         if self.args.allow_delete && overwrite {
