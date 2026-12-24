@@ -489,16 +489,13 @@ function addBreadcrumb(href, uri_prefix) {
   if (href === "/") {
     parts = [""];
   } else {
-    parts = href.split("/");
+    parts = href.replace(/\/+$/, "").split("/");
   }
   const len = parts.length;
-  let path = uri_prefix;
+  let path = uri_prefix.endsWith("/") ? uri_prefix : uri_prefix + "/";
   for (let i = 0; i < len; i++) {
     const name = parts[i];
     if (i > 0) {
-      if (!path.endsWith("/")) {
-        path += "/";
-      }
       path += encodeURIComponent(name);
     }
     const encodedName = encodedStr(name);
@@ -507,9 +504,12 @@ function addBreadcrumb(href, uri_prefix) {
     } else if (i === len - 1) {
       $breadcrumb.insertAdjacentHTML("beforeend", `<b>${encodedName}</b>`);
     } else {
-      $breadcrumb.insertAdjacentHTML("beforeend", `<a href="${path}">${encodedName}</a>`);
+      $breadcrumb.insertAdjacentHTML("beforeend", `<a href="${path}/">${encodedName}</a>`);
     }
     if (i !== len - 1) {
+      if (i > 0) {
+        path += "/";
+      }
       $breadcrumb.insertAdjacentHTML("beforeend", `<span class="separator">/</span>`);
     }
   }
@@ -715,7 +715,7 @@ function addPath(file, index, showMove, showDelete) {
     }
   }
   if (!isDir) {
-    if (canEdit) {
+    if (canEdit && file.editable !== false) {
       actionEditOrView = `<a class="action-btn" title="Edit file" target="_blank" href="${url}?edit">${ICONS.edit}</a>`;
     } else {
       actionEditOrView = `<a class="action-btn" title="View file" target="_blank" href="${url}?view">${ICONS.view}</a>`;
@@ -818,16 +818,24 @@ function setupDownloadWithToken() {
 function setupSearch() {
   const $searchbar = document.querySelector(".searchbar");
   $searchbar.classList.remove("hidden");
+  const submitSearch = () => {
+    if ($searchbar.requestSubmit) {
+      $searchbar.requestSubmit();
+    } else {
+      $searchbar.dispatchEvent(new Event("submit", { cancelable: true }));
+    }
+  };
+  $searchbar.querySelector(".icon").addEventListener("click", submitSearch);
   $searchbar.addEventListener("submit", event => {
     event.preventDefault();
     const formData = new FormData($searchbar);
     const q = formData.get("q");
-    let href = baseUrl();
-    if (q) {
-      const params = new URLSearchParams({ q });
-      href += "?" + params.toString();
-    }
-    location.href = href;
+    const params = new URLSearchParams();
+    if (q) params.set("q", q);
+    if (PARAMS.sort) params.set("sort", PARAMS.sort);
+    if (PARAMS.order) params.set("order", PARAMS.order);
+    const query = params.toString();
+    location.href = query ? `${baseUrl()}?${query}` : baseUrl();
   });
   if (PARAMS.q) {
     document.getElementById('search').value = PARAMS.q;
@@ -898,7 +906,7 @@ async function setupEditorPage() {
         const url = baseUrl();
         const name = baseName(url);
         await doDeletePath(name, url, () => {
-          location.href = location.href.split("/").slice(0, -1).join("/");
+          location.href = new URL(".", baseUrl()).href;
         });
       });
     }
@@ -921,7 +929,9 @@ async function setupEditorPage() {
       $notEditable.insertAdjacentHTML("afterend", `<iframe src="${url}"${sandbox} width="100%" height="${window.innerHeight - 100}px"></iframe>`);
     } else {
       $notEditable.classList.remove("hidden");
-      $notEditable.textContent = "Cannot edit because file is too large or binary.";
+      $notEditable.textContent = DATA.kind == "View"
+        ? "Cannot preview because file is too large or binary."
+        : "Cannot edit because file is too large or binary.";
     }
     return;
   }
@@ -1120,7 +1130,7 @@ async function createFolder(name) {
       method: "MKCOL",
     });
     await assertResOK(res);
-    location.href = url;
+    location.href = url.endsWith("/") ? url : url + "/";
   } catch (err) {
     if (err.code === "already-exists") {
       alert(`Cannot create folder \`${name}\`: it already exists`);
@@ -1133,6 +1143,9 @@ async function createFolder(name) {
 }
 
 async function createFile(name) {
+  if (name.endsWith("/")) {
+    return createFolder(name);
+  }
   const url = newUrl(name);
   try {
     await checkAuth();

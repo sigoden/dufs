@@ -2424,6 +2424,12 @@ impl Server {
             return Ok(None);
         }
         let name = normalize_path(rel_path);
+        let editable = match path_type {
+            PathType::File | PathType::SymlinkFile => {
+                is_editable_file(path, size, self.args.set.edit_max_size).await
+            }
+            PathType::Dir | PathType::SymlinkDir => false,
+        };
         Ok(Some(PathItem {
             path_type,
             name,
@@ -2433,6 +2439,7 @@ impl Server {
             allow_upload: false,
             allow_delete: false,
             readonly_descendant: false,
+            editable,
         }))
     }
 }
@@ -2495,6 +2502,7 @@ pub struct PathItem {
     pub allow_upload: bool,
     pub allow_delete: bool,
     pub readonly_descendant: bool,
+    pub editable: bool,
 }
 
 impl PathItem {
@@ -2660,6 +2668,20 @@ fn normalize_path<P: AsRef<Path>>(path: P) -> String {
     } else {
         path.to_string()
     }
+}
+
+async fn is_editable_file(path: &Path, size: u64, edit_max_size: u64) -> bool {
+    if size > edit_max_size {
+        return false;
+    }
+    let Ok(file) = fs::File::open(path).await else {
+        return false;
+    };
+    let mut buffer = Vec::new();
+    if file.take(1024).read_to_end(&mut buffer).await.is_err() {
+        return false;
+    }
+    content_inspector::inspect(&buffer).is_text()
 }
 
 async fn ensure_path_parent(path: &Path) -> Result<()> {
