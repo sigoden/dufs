@@ -841,6 +841,7 @@ function setupUploadFile() {
     for (let file of files) {
       new Uploader(file, []).upload();
     }
+    e.target.value = "";
   });
 }
 
@@ -999,7 +1000,7 @@ async function movePath(index) {
   const fileUrl = newUrl(file.name);
   const newFileUrl = await doMovePath(fileUrl);
   if (newFileUrl) {
-    location.href = newFileUrl.split("/").slice(0, -1).join("/");
+    location.reload();
   }
 }
 
@@ -1012,7 +1013,9 @@ async function doMovePath(fileUrl) {
 
   let newPath = prompt("Enter new path", filePath);
   if (!newPath) return;
-  if (!newPath.startsWith("/")) newPath = "/" + newPath;
+  if (!newPath.startsWith("/")) {
+    newPath = filePath.slice(0, filePath.lastIndexOf("/") + 1) + newPath;
+  }
   if (filePath === newPath) return;
   const newFileUrl = fileUrlObj.origin + prefix + newPath.split("/").map(encodeURIComponent).join("/");
 
