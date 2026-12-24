@@ -557,6 +557,30 @@ fn move_case_only_rename_overwrite_false(#[with(&["-A"])] server: TestServer) ->
 }
 
 #[rstest]
+fn move_directory_case_only_rename(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    if !utils::fs_folds_case(server.path()) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(server.path().join("mydir"))?;
+    std::fs::write(server.path().join("mydir/a.txt"), "DATA")?;
+    let resp = fetch!(b"MOVE", format!("{}mydir", server.url()))
+        .header("Destination", format!("{}MYDIR", server.url()))
+        .header("Overwrite", "T")
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("MYDIR/a.txt"))?,
+        "DATA"
+    );
+    let names: Vec<String> = std::fs::read_dir(server.path())?
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(names.iter().any(|name| name == "MYDIR"));
+    assert!(!names.iter().any(|name| name == "mydir"));
+    Ok(())
+}
+
+#[rstest]
 fn move_overwrite_false_missing_destination(
     #[with(&["-A"])] server: TestServer,
 ) -> Result<(), Error> {

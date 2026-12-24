@@ -396,8 +396,11 @@ fn get_file_edit(server: TestServer) -> Result<(), Error> {
 fn get_file_edit_bin(server: TestServer) -> Result<(), Error> {
     let resp = fetch!(b"GET", format!("{}{BIN_FILE}?edit", server.url())).send()?;
     assert_eq!(resp.status(), 200);
-    let editable = retrieve_edit_file(&resp.text().unwrap()).unwrap();
+    let body = resp.text()?;
+    let editable = retrieve_edit_file(&body).unwrap();
     assert!(!editable);
+    let json = utils::retrieve_json(&body).unwrap();
+    assert_eq!(json["kind"].as_str(), Some("Edit"));
     Ok(())
 }
 
@@ -539,6 +542,27 @@ fn resumable_upload(#[with(&["--allow-upload"])] server: TestServer) -> Result<(
     let resp = reqwest::blocking::get(url)?;
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.text().unwrap(), "abc123");
+    Ok(())
+}
+
+#[rstest]
+fn resumable_upload_empty_append(
+    #[with(&["--allow-upload"])] server: TestServer,
+) -> Result<(), Error> {
+    let url = format!("{}file1", server.url());
+    let resp = fetch!(b"PUT", &url).body(b"abc".to_vec()).send()?;
+    assert_eq!(resp.status(), 201);
+    let resp = fetch!(b"HEAD", &url).send()?;
+    let etag = resp.headers().get("etag").unwrap().to_str()?;
+    let resp = fetch!(b"PATCH", &url)
+        .header("X-Update-Range", "append")
+        .header("If-Match", etag)
+        .body(Vec::new())
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    let resp = reqwest::blocking::get(url)?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text().unwrap(), "abc");
     Ok(())
 }
 

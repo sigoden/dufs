@@ -19,6 +19,29 @@ fn get_file_range(server: TestServer) -> Result<(), Error> {
 }
 
 #[rstest]
+fn get_file_range_if_range(server: TestServer) -> Result<(), Error> {
+    let url = format!("{}index.html", server.url());
+    let head = fetch!(b"HEAD", &url).send()?;
+    let etag = head.headers().get("etag").unwrap().clone();
+    let resp = fetch!(b"GET", &url)
+        .header("range", "bytes=0-6")
+        .header("if-range", etag)
+        .send()?;
+    assert_eq!(resp.status(), 206);
+    assert_eq!(resp.headers().get("content-range").unwrap(), "bytes 0-6/18");
+    assert_eq!(resp.text()?, "This is");
+
+    let resp = fetch!(b"GET", &url)
+        .header("range", "bytes=0-6")
+        .header("if-range", "\"stale\"")
+        .send()?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("content-length").unwrap(), "18");
+    assert_eq!(resp.text()?, "This is index.html");
+    Ok(())
+}
+
+#[rstest]
 fn get_file_range_beyond(server: TestServer) -> Result<(), Error> {
     // last-pos beyond EOF is clamped to size - 1 (RFC 9110 §14.1.2)
     let resp = fetch!(b"GET", format!("{}index.html", server.url()))
