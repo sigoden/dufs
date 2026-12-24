@@ -15,7 +15,6 @@ use ed25519_dalek::{ed25519::signature::Signer, Signature, SigningKey};
 use headers::HeaderValue;
 use hyper::{header::WWW_AUTHENTICATE, Method};
 use indexmap::IndexMap;
-use lazy_static::lazy_static;
 use md5::Context;
 use sha2::{Digest, Sha256};
 use sha_crypt::PasswordVerifier;
@@ -33,15 +32,6 @@ const REALM: &str = "DUFS";
 /// stack overflow (which aborts the process under `panic = "abort"`).
 const MAX_ACCESS_PATH_DEPTH: usize = 128;
 
-lazy_static! {
-    static ref NONCESTARTHASH: Context = {
-        let mut h = Context::new();
-        h.consume(Uuid::new_v4().as_bytes());
-        h.consume(std::process::id().to_be_bytes());
-        h
-    };
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct AccessControl {
     empty: bool,
@@ -49,6 +39,7 @@ pub struct AccessControl {
     users: IndexMap<String, (String, AccessPaths)>,
     anonymous: Option<AccessPaths>,
     tokengen_secret: TokengenSecret,
+    nonce_secret: NonceSecret,
 }
 
 impl Default for AccessControl {
@@ -59,6 +50,7 @@ impl Default for AccessControl {
             users: IndexMap::new(),
             anonymous: Some(AccessPaths::new(AccessPerm::ReadWrite)),
             tokengen_secret: TokengenSecret::random(),
+            nonce_secret: NonceSecret::random(),
         }
     }
 }
@@ -130,6 +122,7 @@ impl AccessControl {
             users,
             anonymous,
             tokengen_secret: TokengenSecret::random(),
+            nonce_secret: NonceSecret::random(),
         })
     }
 
@@ -140,6 +133,17 @@ impl AccessControl {
             bail!("Invalid tokengen-secret, must not be empty");
         }
         self.tokengen_secret = TokengenSecret::from_str(secret);
+        Ok(())
+    }
+
+    /// Configure the secret used to sign Digest authentication nonces.
+    /// When not configured, each `AccessControl` instance starts with a random
+    /// secret.
+    pub fn set_nonce_secret(&mut self, secret: &str) -> Result<()> {
+        if secret.trim().is_empty() {
+            bail!("Invalid nonce-secret, must not be empty");
+        }
+        self.nonce_secret = NonceSecret::from_str(secret);
         Ok(())
     }
 
@@ -203,6 +207,7 @@ impl AccessControl {
                         request_target,
                         &user,
                         pass,
+                        &self.nonce_secret,
                         digest_auth_timeout,
                     ) {
                         AuthResult::Valid => {
@@ -1050,7 +1055,7 @@ pub fn www_authenticate(res: &mut Response, args: &Args, stale: bool) -> Result<
         let basic = HeaderValue::from_str(&format!("Basic realm=\"{REALM}\""))?;
         res.headers_mut().insert(WWW_AUTHENTICATE, basic);
     } else {
-        let nonce = create_nonce()?;
+        let nonce = create_nonce(&args.auth.nonce_secret)?;
         let stale = if stale { ", stale=true" } else { "" };
         let digest = HeaderValue::from_str(&format!(
             "Digest realm=\"{REALM}\", nonce=\"{nonce}\", qop=\"auth\"{stale}"
@@ -1089,7 +1094,7 @@ pub enum AuthResult {
 }
 
 #[cfg(test)]
-pub fn check_auth(
+fn check_auth(
     authorization: &HeaderValue,
     method: &str,
     request_target: &str,
@@ -1102,16 +1107,18 @@ pub fn check_auth(
         request_target,
         auth_user,
         auth_pass,
+        &NonceSecret::from_str("test-nonce-secret"),
         DEFAULT_DIGEST_AUTH_TIMEOUT,
     )
 }
 
-pub fn check_auth_with_timeout(
+fn check_auth_with_timeout(
     authorization: &HeaderValue,
     method: &str,
     request_target: &str,
     auth_user: &str,
     auth_pass: &str,
+    nonce_secret: &NonceSecret,
     digest_auth_timeout: Duration,
 ) -> AuthResult {
     if let Some(value) = strip_prefix(authorization.as_bytes(), b"Basic ") {
@@ -1153,6 +1160,7 @@ pub fn check_auth_with_timeout(
             request_target,
             auth_user,
             auth_pass,
+            nonce_secret,
             digest_auth_timeout,
         )
         .unwrap_or(AuthResult::Invalid)
@@ -1169,6 +1177,7 @@ fn check_digest_auth(
     request_target: &str,
     auth_user: &str,
     auth_pass: &str,
+    nonce_secret: &NonceSecret,
     digest_auth_timeout: Duration,
 ) -> Option<AuthResult> {
     let digest_map = to_headermap(value).ok()?;
@@ -1192,7 +1201,7 @@ fn check_digest_auth(
     // `Ok(false)` means the nonce is authentic but expired. The response is
     // still verified below so an expired nonce can be answered with
     // `stale=true` instead of forcing the client to prompt the user again.
-    let nonce_valid = match validate_nonce(nonce, digest_auth_timeout) {
+    let nonce_valid = match validate_nonce(nonce, nonce_secret, digest_auth_timeout) {
         Ok(v) => v,
         Err(_) => return Some(AuthResult::Invalid),
     };
@@ -1255,12 +1264,16 @@ impl fmt::Debug for TokengenSecret {
     }
 }
 
+fn random_secret() -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    bytes[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+    bytes[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+    bytes
+}
+
 impl TokengenSecret {
     fn random() -> Self {
-        let mut bytes = [0u8; 32];
-        bytes[..16].copy_from_slice(Uuid::new_v4().as_bytes());
-        bytes[16..].copy_from_slice(Uuid::new_v4().as_bytes());
-        Self(bytes)
+        Self(random_secret())
     }
 
     fn from_str(secret: &str) -> Self {
@@ -1269,6 +1282,55 @@ impl TokengenSecret {
         hasher.update(secret.as_bytes());
         Self(hasher.finalize().into())
     }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct NonceSecret([u8; 32]);
+
+impl fmt::Debug for NonceSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("NonceSecret(..)")
+    }
+}
+
+impl NonceSecret {
+    fn random() -> Self {
+        Self(random_secret())
+    }
+
+    fn from_str(secret: &str) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(b"dufs-nonce-secret-v1\0");
+        hasher.update(secret.as_bytes());
+        Self(hasher.finalize().into())
+    }
+
+    fn tag(&self, secs: u32, random: u64) -> [u8; 32] {
+        let mut data = [0u8; 12];
+        data[..4].copy_from_slice(&secs.to_be_bytes());
+        data[4..].copy_from_slice(&random.to_be_bytes());
+        hmac_sha256(&self.0, &data)
+    }
+}
+
+fn hmac_sha256(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    key_block[..key.len()].copy_from_slice(key);
+    let mut ipad = [0x36; BLOCK_SIZE];
+    let mut opad = [0x5c; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    outer.finalize().into()
 }
 
 fn derive_secret_key(secret: &TokengenSecret, user: &str, pass: &str) -> SigningKey {
@@ -1292,7 +1354,11 @@ const NONCE_LEN: usize = NONCE_HASH_OFFSET + NONCE_HASH_LEN;
 
 /// Check if a nonce is still valid.
 /// Return an error if it was never valid
-fn validate_nonce(nonce: &[u8], digest_auth_timeout: Duration) -> Result<bool> {
+fn validate_nonce(
+    nonce: &[u8],
+    nonce_secret: &NonceSecret,
+    digest_auth_timeout: Duration,
+) -> Result<bool> {
     if nonce.len() != NONCE_LEN || !nonce.iter().all(u8::is_ascii_hexdigit) {
         bail!("invalid nonce");
     }
@@ -1308,17 +1374,28 @@ fn validate_nonce(nonce: &[u8], digest_auth_timeout: Duration) -> Result<bool> {
         let secs_now = now.as_secs() as u32;
 
         if let Some(dur) = secs_now.checked_sub(secs_nonce) {
-            //check hash
-            let mut h = NONCESTARTHASH.clone();
-            h.consume(secs_nonce.to_be_bytes());
-            h.consume(random.to_be_bytes());
-            let h = format!("{:x}", h.finalize());
-            if h[..NONCE_HASH_LEN] == n[NONCE_HASH_OFFSET..] {
+            //check tag
+            let tag = hex::encode(nonce_secret.tag(secs_nonce, random));
+            if constant_time_eq(
+                &tag.as_bytes()[..NONCE_HASH_LEN],
+                &n.as_bytes()[NONCE_HASH_OFFSET..],
+            ) {
                 return Ok(Duration::from_secs(dur as u64) < digest_auth_timeout);
             }
         }
     }
     bail!("invalid nonce");
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// Where a request path resolves to after following symbolic links.
@@ -1606,17 +1683,17 @@ fn to_headermap(header: &[u8]) -> Result<HashMap<&[u8], &[u8]>, ()> {
     Ok(ret)
 }
 
-fn create_nonce() -> Result<String> {
+fn create_nonce(nonce_secret: &NonceSecret) -> Result<String> {
     let secs = unix_now().as_secs() as u32;
     let mut random_bytes = [0u8; 8];
     random_bytes.copy_from_slice(&Uuid::new_v4().as_bytes()[..8]);
     let random = u64::from_be_bytes(random_bytes);
-    let mut h = NONCESTARTHASH.clone();
-    h.consume(secs.to_be_bytes());
-    h.consume(random.to_be_bytes());
+    Ok(build_nonce(nonce_secret, secs, random))
+}
 
-    let n = format!("{:08x}{:016x}{:032x}", secs, random, h.finalize());
-    Ok(n[..NONCE_LEN].to_string())
+fn build_nonce(nonce_secret: &NonceSecret, secs: u32, random: u64) -> String {
+    let tag = hex::encode(nonce_secret.tag(secs, random));
+    format!("{:08x}{:016x}{}", secs, random, &tag[..NONCE_HASH_LEN])
 }
 
 fn split_account_paths(s: &str) -> Option<(&str, &str)> {
@@ -2324,32 +2401,54 @@ mod tests {
 
     #[test]
     fn test_validate_nonce_no_panic() {
+        let secret = test_nonce_secret();
         // a multi-byte UTF-8 char straddling the byte-8 boundary must not panic
         let mut nonce = b"0000000".to_vec();
         nonce.extend_from_slice("é".as_bytes());
         nonce.extend_from_slice(&[b'A'; NONCE_LEN - 9]);
         assert_eq!(nonce.len(), NONCE_LEN);
-        assert!(validate_nonce(&nonce, DEFAULT_DIGEST_AUTH_TIMEOUT).is_err());
+        assert!(validate_nonce(&nonce, &secret, DEFAULT_DIGEST_AUTH_TIMEOUT).is_err());
 
-        assert!(validate_nonce(b"short", DEFAULT_DIGEST_AUTH_TIMEOUT).is_err());
-        assert!(validate_nonce(&[0xff; NONCE_LEN], DEFAULT_DIGEST_AUTH_TIMEOUT).is_err());
+        assert!(validate_nonce(b"short", &secret, DEFAULT_DIGEST_AUTH_TIMEOUT).is_err());
+        assert!(validate_nonce(&[0xff; NONCE_LEN], &secret, DEFAULT_DIGEST_AUTH_TIMEOUT).is_err());
 
         // a freshly created nonce still validates
-        let nonce = create_nonce().unwrap();
+        let nonce = create_nonce(&secret).unwrap();
         assert!(matches!(
-            validate_nonce(nonce.as_bytes(), DEFAULT_DIGEST_AUTH_TIMEOUT),
+            validate_nonce(nonce.as_bytes(), &secret, DEFAULT_DIGEST_AUTH_TIMEOUT),
             Ok(true)
         ));
 
         // nonces minted back to back must differ, even within the same second
-        assert_ne!(nonce, create_nonce().unwrap());
+        assert_ne!(nonce, create_nonce(&secret).unwrap());
+    }
+
+    #[test]
+    fn test_nonce_secret_cross_instance() {
+        let a = NonceSecret::from_str("shared-nonce-secret");
+        let b = NonceSecret::from_str("shared-nonce-secret");
+        let other = NonceSecret::from_str("other-secret");
+        let nonce = build_nonce(&a, unix_now().as_secs() as u32, 42);
+        assert!(validate_nonce(nonce.as_bytes(), &b, DEFAULT_DIGEST_AUTH_TIMEOUT).unwrap());
+        assert!(validate_nonce(nonce.as_bytes(), &other, DEFAULT_DIGEST_AUTH_TIMEOUT).is_err());
+    }
+
+    #[test]
+    fn test_nonce_secret_default_is_random_and_empty_rejected() {
+        let a = NonceSecret::random();
+        let b = NonceSecret::random();
+        assert_ne!(a, b);
+        let mut auth = AccessControl::new(&["user:pass@/:rw"]).unwrap();
+        assert!(auth.set_nonce_secret("").is_err());
+        assert!(auth.set_nonce_secret("   ").is_err());
     }
 
     #[test]
     fn test_validate_nonce_custom_timeout() {
+        let secret = test_nonce_secret();
         let nonce = nonce_with_offset(120);
-        assert!(!validate_nonce(nonce.as_bytes(), Duration::from_secs(60)).unwrap());
-        assert!(validate_nonce(nonce.as_bytes(), Duration::from_secs(300)).unwrap());
+        assert!(!validate_nonce(nonce.as_bytes(), &secret, Duration::from_secs(60)).unwrap());
+        assert!(validate_nonce(nonce.as_bytes(), &secret, Duration::from_secs(300)).unwrap());
 
         let user = "custom-timeout";
         let auth = digest_authorization(user, "pass", &nonce, "/file.txt", "00000001");
@@ -2360,6 +2459,7 @@ mod tests {
                 "/file.txt",
                 user,
                 "pass",
+                &secret,
                 Duration::from_secs(60)
             ),
             AuthResult::Stale
@@ -2373,10 +2473,15 @@ mod tests {
                 "/file.txt",
                 user,
                 "pass",
+                &secret,
                 Duration::from_secs(300)
             ),
             AuthResult::Valid
         );
+    }
+
+    fn test_nonce_secret() -> NonceSecret {
+        NonceSecret::from_str("test-nonce-secret")
     }
 
     /// Mint a valid nonce whose timestamp is `offset` seconds in the past.
@@ -2384,11 +2489,7 @@ mod tests {
     fn nonce_with_offset(offset: u32) -> String {
         let secs = (unix_now().as_secs() as u32).saturating_sub(offset);
         let random = offset as u64 + 1;
-        let mut h = NONCESTARTHASH.clone();
-        h.consume(secs.to_be_bytes());
-        h.consume(random.to_be_bytes());
-        let n = format!("{:08x}{:016x}{:032x}", secs, random, h.finalize());
-        n[..NONCE_LEN].to_string()
+        build_nonce(&test_nonce_secret(), secs, random)
     }
 
     fn digest_authorization(

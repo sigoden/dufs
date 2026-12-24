@@ -98,6 +98,14 @@ pub fn build_cli() -> Command {
                 .value_name("secret"),
         )
         .arg(
+            Arg::new("nonce-secret")
+                .env("DUFS_NONCE_SECRET")
+                .hide_env(true)
+                .long("nonce-secret")
+                .help("Secret used to sign digest auth nonces; random per start if omitted")
+                .value_name("secret"),
+        )
+        .arg(
             Arg::new("auth-method")
                 .hide(true)
                 .env("DUFS_AUTH_METHOD")
@@ -414,6 +422,7 @@ pub struct Args {
     #[serde(deserialize_with = "deserialize_access_control")]
     pub auth: AccessControl,
     pub tokengen_secret: Option<String>,
+    pub nonce_secret: Option<String>,
     pub allow_all: bool,
     pub allow_upload: bool,
     pub allow_delete: bool,
@@ -509,6 +518,13 @@ impl Args {
         }
         if let Some(secret) = args.tokengen_secret.as_deref() {
             args.auth.set_tokengen_secret(secret)?;
+        }
+
+        if let Some(secret) = matches.get_one::<String>("nonce-secret") {
+            args.nonce_secret = Some(secret.clone());
+        }
+        if let Some(secret) = args.nonce_secret.as_deref() {
+            args.auth.set_nonce_secret(secret)?;
         }
 
         if !args.allow_all {
@@ -1641,6 +1657,65 @@ set:
         let tmpdir = assert_fs::TempDir::new().unwrap();
         let config_file = tmpdir.child("config.yaml");
         config_file.write_str("tokengen-secret: \"\"\n").unwrap();
+        let cli = build_cli();
+        let matches = cli
+            .try_get_matches_from(vec!["", "-c", &config_file.to_string_lossy()])
+            .unwrap();
+        assert!(Args::parse(matches).is_err());
+    }
+
+    #[test]
+    fn test_nonce_secret_from_cli_and_config() {
+        let tmpdir = assert_fs::TempDir::new().unwrap();
+        let config_file = tmpdir.child("config.yaml");
+        config_file
+            .write_str("nonce-secret: config-secret\n")
+            .unwrap();
+
+        let cli = build_cli();
+        let matches = cli
+            .try_get_matches_from(vec!["", "-c", &config_file.to_string_lossy()])
+            .unwrap();
+        let args = Args::parse(matches).unwrap();
+        assert_eq!(args.nonce_secret.as_deref(), Some("config-secret"));
+
+        let cli = build_cli();
+        let matches = cli
+            .try_get_matches_from(vec![
+                "",
+                "-c",
+                &config_file.to_string_lossy(),
+                "--nonce-secret",
+                "cli-secret",
+            ])
+            .unwrap();
+        let args = Args::parse(matches).unwrap();
+        assert_eq!(args.nonce_secret.as_deref(), Some("cli-secret"));
+
+        let cli = build_cli();
+        let matches = cli
+            .try_get_matches_from(vec!["", "--nonce-secret", "cli-secret"])
+            .unwrap();
+        let args = Args::parse(matches).unwrap();
+        assert_eq!(args.nonce_secret.as_deref(), Some("cli-secret"));
+
+        let cli = build_cli();
+        let matches = cli.try_get_matches_from(vec![""]).unwrap();
+        let args = Args::parse(matches).unwrap();
+        assert_eq!(args.nonce_secret, None);
+    }
+
+    #[test]
+    fn test_nonce_secret_empty_rejected() {
+        let cli = build_cli();
+        let matches = cli
+            .try_get_matches_from(vec!["", "--nonce-secret", ""])
+            .unwrap();
+        assert!(Args::parse(matches).is_err());
+
+        let tmpdir = assert_fs::TempDir::new().unwrap();
+        let config_file = tmpdir.child("config.yaml");
+        config_file.write_str("nonce-secret: \"\"\n").unwrap();
         let cli = build_cli();
         let matches = cli
             .try_get_matches_from(vec!["", "-c", &config_file.to_string_lossy()])

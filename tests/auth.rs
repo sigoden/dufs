@@ -39,6 +39,27 @@ fn auth(#[case] server: TestServer, #[case] user: &str, #[case] pass: &str) -> R
 }
 
 #[rstest]
+fn auth_digest_shared_nonce_secret(
+    #[with(&["--auth", "user:pass@/:rw", "--nonce-secret", "shared-nonce-secret"])]
+    #[from(server)]
+    server_a: TestServer,
+    #[with(&["--auth", "user:pass@/:rw", "--nonce-secret", "shared-nonce-secret"])]
+    #[from(server)]
+    server_b: TestServer,
+) -> Result<(), Error> {
+    let url_a = server_a.url();
+    let url_b = server_b.url();
+    let challenge = fetch!(b"GET", url_a.clone()).send()?;
+    assert_eq!(challenge.status(), 401);
+    let authorization = digest_authorization(fetch!(b"GET", url_a), &challenge, "user", "pass")?;
+    let resp = fetch!(b"GET", url_b)
+        .header("Authorization", &authorization)
+        .send()?;
+    assert_eq!(resp.status(), 200);
+    Ok(())
+}
+
+#[rstest]
 fn auth_digest_replay_and_uri_binding(
     #[with(&["--auth", "user:pass@/:rw", "-A"])] server: TestServer,
 ) -> Result<(), Error> {

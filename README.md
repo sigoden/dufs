@@ -63,6 +63,8 @@ Options:
   -a, --auth <rules>         Add auth roles, e.g. user:pass@/dir1:rw,/dir2
       --tokengen-secret <secret>
                              Secret used to sign share tokens; random per start if omitted
+      --nonce-secret <secret>
+                             Secret used to sign digest auth nonces; random per start if omitted
   -A, --allow-all            Allow all operations
       --allow-upload         Allow upload files/folders
       --allow-delete         Allow delete files/folders
@@ -277,6 +279,14 @@ Two important things for hashed passwords:
 1. Dufs only supports sha-512 hashed passwords, so ensure that the password string always starts with `$6$`.
 2. Digest authentication does not function properly with hashed passwords.
 
+#### Digest Nonce Secret
+
+Digest authentication challenges are signed with a dedicated secret, separate from the share-token secret. Configure it with `--nonce-secret`, `DUFS_NONCE_SECRET`, or `nonce-secret` in the configuration file.
+
+If no secret is configured, a random secret is generated at startup. Digest nonces then remain valid until the process restarts, but cannot be verified by other instances. Configure the same long random secret on every instance when Digest challenges need to survive restarts or work across multiple replicas. Keep the `digest-auth-timeout` setting consistent and synchronize clocks across instances. Changing the secret invalidates existing nonce challenges.
+
+Use a long random secret and do not reuse it across environments. Because a nonce challenge is returned to unauthenticated clients, a weak secret can be guessed offline from the challenge.
+
 #### Share Token
 
 Create a share token for a file with `?tokengen` to allow temporary access to that file without credentials:
@@ -379,6 +389,8 @@ All options can be set using environment variables prefixed with `DUFS_`.
 -a, --auth <rules>          DUFS_AUTH="admin:admin@/:rw|@/" 
     --tokengen-secret <secret>
                             DUFS_TOKENGEN_SECRET=...
+    --nonce-secret <secret>
+                            DUFS_NONCE_SECRET=...
 -A, --allow-all             DUFS_ALLOW_ALL=true
     --allow-upload          DUFS_ALLOW_UPLOAD=true
     --allow-delete          DUFS_ALLOW_DELETE=true
@@ -419,6 +431,7 @@ auth:
   - user:pass@/src:rw,/share
   - '@/'  # According to the YAML spec, quoting is required.
 tokengen-secret: change-me-to-a-long-random-string
+nonce-secret: change-me-to-another-long-random-string
 allow-all: false
 allow-upload: true
 allow-delete: true
