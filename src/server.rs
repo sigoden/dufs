@@ -481,6 +481,17 @@ impl Server {
                         self.handle_send_file(path, headers, head_only, &mut res)
                             .await?;
                     }
+                } else if target_miss
+                    && has_query_flag(&query_params, "edit")
+                    && has_query_flag(&query_params, "new")
+                {
+                    if req_path.ends_with('/') {
+                        self.handle_not_found(&query_params, head_only, &mut res)
+                            .await?;
+                    } else {
+                        self.handle_new_file(path, head_only, user, &access_paths, &mut res)
+                            .await?;
+                    }
                 } else if render_spa {
                     self.handle_render_spa(path, &query_params, headers, head_only, user, &mut res)
                         .await?;
@@ -1414,7 +1425,7 @@ impl Server {
             && content_inspector::inspect(&buffer).is_text();
         let readwrite =
             access_paths.perm().readwrite() && self.path_readwrite(path, user.as_deref()).await;
-        let data = EditData {
+        let edit_data = EditData {
             href,
             kind,
             uri_prefix: self.args.uri_prefix.clone(),
@@ -1424,9 +1435,44 @@ impl Server {
             user,
             editable,
         };
+        self.render_edit_page(&edit_data, head_only, res)
+    }
+
+    async fn handle_new_file(
+        &self,
+        path: &Path,
+        head_only: bool,
+        user: Option<String>,
+        access_paths: &GuardedAccess,
+        res: &mut Response,
+    ) -> Result<()> {
+        let readwrite =
+            access_paths.perm().readwrite() && self.path_readwrite(path, user.as_deref()).await;
+        if !self.args.allow_upload || !readwrite {
+            DufsErrorCode::UploadDisabled.respond(res);
+            return Ok(());
+        }
+        let href = format!(
+            "/{}",
+            normalize_path(path.strip_prefix(&self.args.serve_path)?)
+        );
+        let edit_data = EditData {
+            href,
+            kind: DataKind::New,
+            uri_prefix: self.args.uri_prefix.clone(),
+            allow_upload: true,
+            allow_delete: self.args.allow_delete && readwrite,
+            auth: self.args.auth.has_users(),
+            user,
+            editable: true,
+        };
+        self.render_edit_page(&edit_data, head_only, res)
+    }
+
+    fn render_edit_page(&self, data: &EditData, head_only: bool, res: &mut Response) -> Result<()> {
         res.headers_mut()
             .typed_insert(ContentType::from(mime_guess::mime::TEXT_HTML_UTF_8));
-        let index_data = STANDARD.encode(serde_json::to_string(&data)?);
+        let index_data = STANDARD.encode(serde_json::to_string(data)?);
         let output = self
             .render_html(&self.html)
             .replace("__INDEX_DATA__", &index_data);
@@ -2410,6 +2456,7 @@ pub enum DataKind {
     Index,
     Edit,
     View,
+    New,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
