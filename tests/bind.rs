@@ -1,6 +1,8 @@
 mod fixtures;
 
-use fixtures::{port, server, tmpdir, wait_for_port, Error, Port, TestServer};
+use fixtures::{
+    port, server, tmpdir, wait_for_port, with_spawn_lock, CommandSpawn, Error, Port, TestServer,
+};
 
 use assert_cmd::prelude::*;
 use assert_fs::fixture::TempDir;
@@ -12,14 +14,16 @@ use std::process::{Command, Stdio};
 #[rstest]
 #[case(&["-b", "20.205.243.166"])]
 fn bind_fails(tmpdir: TempDir, port: Port, #[case] args: &[&str]) -> Result<(), Error> {
-    Command::new(assert_cmd::cargo::cargo_bin!())
-        .arg(tmpdir.path())
-        .arg("-p")
-        .arg(port.to_string())
-        .args(args)
-        .assert()
-        .stderr(predicates::str::contains("Failed to bind"))
-        .failure();
+    with_spawn_lock(|| {
+        Command::new(assert_cmd::cargo::cargo_bin!())
+            .arg(tmpdir.path())
+            .arg("-p")
+            .arg(port.to_string())
+            .args(args)
+            .assert()
+            .stderr(predicates::str::contains("Failed to bind"))
+            .failure();
+    });
 
     Ok(())
 }
@@ -27,13 +31,15 @@ fn bind_fails(tmpdir: TempDir, port: Port, #[case] args: &[&str]) -> Result<(), 
 #[rstest]
 fn bind_fails_when_port_in_use(server: TestServer, tmpdir: TempDir) -> Result<(), Error> {
     // `server` already holds the port; a second instance must not bind it.
-    Command::new(assert_cmd::cargo::cargo_bin!())
-        .arg(tmpdir.path())
-        .arg("-p")
-        .arg(server.port().to_string())
-        .assert()
-        .stderr(predicates::str::contains("Failed to bind"))
-        .failure();
+    with_spawn_lock(|| {
+        Command::new(assert_cmd::cargo::cargo_bin!())
+            .arg(tmpdir.path())
+            .arg("-p")
+            .arg(server.port().to_string())
+            .assert()
+            .stderr(predicates::str::contains("Failed to bind"))
+            .failure();
+    });
 
     // And the first instance keeps serving requests.
     reqwest::blocking::get(server.url())?.error_for_status()?;
@@ -83,7 +89,7 @@ fn validate_printed_urls(tmpdir: TempDir, port: Port, #[case] args: &[&str]) -> 
         .arg(port.to_string())
         .args(args)
         .stdout(Stdio::piped())
-        .spawn()?;
+        .spawn_locked()?;
 
     wait_for_port(&port);
 
@@ -137,7 +143,7 @@ fn bind_unix_socket(tmpdir: TempDir, port: Port) -> Result<(), Error> {
         .arg("-b")
         .arg(&sock_path)
         .stdout(Stdio::piped())
-        .spawn()?;
+        .spawn_locked()?;
 
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut stream = loop {
@@ -179,7 +185,7 @@ fn bind_abstract_unix_socket(tmpdir: TempDir, port: Port) -> Result<(), Error> {
         .arg(format!("@{name}"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn_locked()?;
 
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut stream = loop {

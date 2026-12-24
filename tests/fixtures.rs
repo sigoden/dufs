@@ -32,6 +32,40 @@ static NEXT_PORT: OnceLock<AtomicU16> = OnceLock::new();
 #[allow(dead_code)]
 static RESERVED_PORTS: Mutex<Vec<u16>> = Mutex::new(Vec::new());
 
+// On macOS there is no `SOCK_CLOEXEC`: socket2 creates sockets with `socket()`
+// and sets `FD_CLOEXEC` in a separate call. If another test spawns a child in
+// that window, the child inherits the descriptor without close-on-exec. The
+// parent then binds and closes the probe socket, but the child still holds the
+// bound socket, so the test's dufs can no longer bind that port. Serialize
+// creating probe sockets and spawning child processes to close that race; the
+// same lock also prevents Rust's non-atomic pipe setup from leaking across
+// concurrent spawns.
+static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
+#[allow(dead_code)]
+fn spawn_guard() -> std::sync::MutexGuard<'static, ()> {
+    SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Run `f` while no other thread is creating a probe socket or spawning a child.
+#[allow(dead_code)]
+pub fn with_spawn_lock<R>(f: impl FnOnce() -> R) -> R {
+    let _guard = spawn_guard();
+    f()
+}
+
+#[allow(dead_code)]
+pub trait CommandSpawn {
+    fn spawn_locked(&mut self) -> std::io::Result<Child>;
+}
+
+impl CommandSpawn for Command {
+    fn spawn_locked(&mut self) -> std::io::Result<Child> {
+        let _guard = spawn_guard();
+        self.spawn()
+    }
+}
+
 #[allow(dead_code)]
 pub const BIN_FILE: &str = "😀.bin";
 
@@ -140,6 +174,7 @@ pub struct Port {
 
 impl Port {
     fn reserve() -> Port {
+        let _spawn_guard = spawn_guard();
         let mut reserved = RESERVED_PORTS.lock().unwrap_or_else(|e| e.into_inner());
         let ipv6_available = is_ipv6_available();
         for _ in 0..PORT_RANGE_LEN {
@@ -223,7 +258,7 @@ where
         .arg(port.to_string())
         .args(args.clone())
         .stdout(Stdio::null())
-        .spawn()
+        .spawn_locked()
         .expect("Couldn't run test binary");
     let is_tls = args
         .into_iter()

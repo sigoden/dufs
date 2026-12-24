@@ -4,7 +4,7 @@ mod utils;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use digest_auth_util::send_with_digest_auth;
-use fixtures::{port, tmpdir, wait_for_port, Error, Port};
+use fixtures::{port, tmpdir, wait_for_port, CommandSpawn, Error, Port};
 
 use assert_fs::fixture::TempDir;
 use rstest::rstest;
@@ -26,7 +26,7 @@ fn log_remote_user(
         .arg(port.to_string())
         .args(args)
         .stdout(Stdio::piped())
-        .spawn()?;
+        .spawn_locked()?;
 
     wait_for_port(&port);
 
@@ -60,7 +60,7 @@ fn log_remote_user_escapes_control_chars(tmpdir: TempDir, port: Port) -> Result<
         .arg(port.to_string())
         .args(["-a", "user:pass@/:rw", "--log-format", "$remote_user"])
         .stdout(Stdio::piped())
-        .spawn()?;
+        .spawn_locked()?;
 
     wait_for_port(&port);
 
@@ -96,7 +96,7 @@ fn no_log(tmpdir: TempDir, port: Port, #[case] args: &[&str]) -> Result<(), Erro
         .arg(port.to_string())
         .args(args)
         .stdout(Stdio::piped())
-        .spawn()?;
+        .spawn_locked()?;
 
     wait_for_port(&port);
 

@@ -4,7 +4,7 @@ mod fixtures;
 mod utils;
 
 use assert_fs::fixture::TempDir;
-use fixtures::{port, tmpdir, wait_for_port, Error, Port};
+use fixtures::{port, tmpdir, wait_for_port, CommandSpawn, Error, Port};
 use rstest::rstest;
 use std::process::{Command, Stdio};
 
@@ -16,7 +16,7 @@ fn single_file(tmpdir: TempDir, port: Port, #[case] file: &str) -> Result<(), Er
         .arg("-p")
         .arg(port.to_string())
         .stdout(Stdio::piped())
-        .spawn()?;
+        .spawn_locked()?;
 
     wait_for_port(&port);
 
@@ -40,7 +40,7 @@ fn single_file_requires_file_permission(tmpdir: TempDir, port: Port) -> Result<(
         .arg("--auth")
         .arg("user:pass@/other:ro")
         .stdout(Stdio::piped())
-        .spawn()?;
+        .spawn_locked()?;
 
     wait_for_port(&port);
 
@@ -69,7 +69,7 @@ fn single_file_rejects_index_only_file_rule(tmpdir: TempDir, port: Port) -> Resu
         .arg("--auth")
         .arg("user:pass@/index.html/child:ro")
         .stdout(Stdio::piped())
-        .spawn()?;
+        .spawn_locked()?;
 
     wait_for_port(&port);
 
@@ -96,7 +96,7 @@ fn path_prefix_single_file(tmpdir: TempDir, port: Port, #[case] file: &str) -> R
         .arg("--path-prefix")
         .arg("xyz")
         .stdout(Stdio::piped())
-        .spawn()?;
+        .spawn_locked()?;
 
     wait_for_port(&port);
 

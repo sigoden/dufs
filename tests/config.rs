@@ -4,7 +4,7 @@ mod utils;
 
 use assert_fs::TempDir;
 use digest_auth_util::send_with_digest_auth;
-use fixtures::{port, tmpdir, wait_for_port, Error, Port};
+use fixtures::{port, tmpdir, wait_for_port, CommandSpawn, Error, Port};
 use rstest::rstest;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -18,7 +18,7 @@ fn use_config_file(tmpdir: TempDir, port: Port) -> Result<(), Error> {
         .arg(port.to_string())
         .args(["--config", &config_path])
         .stdout(Stdio::piped())
-        .spawn()?;
+        .spawn_locked()?;
 
     wait_for_port(&port);
 
