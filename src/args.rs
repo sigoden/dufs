@@ -90,22 +90,6 @@ pub fn build_cli() -> Command {
                 .value_name("rules"),
         )
         .arg(
-            Arg::new("tokengen-secret")
-                .env("DUFS_TOKENGEN_SECRET")
-                .hide_env(true)
-                .long("tokengen-secret")
-                .help("Secret used to sign share tokens; random per start if omitted")
-                .value_name("secret"),
-        )
-        .arg(
-            Arg::new("nonce-secret")
-                .env("DUFS_NONCE_SECRET")
-                .hide_env(true)
-                .long("nonce-secret")
-                .help("Secret used to sign digest auth nonces; random per start if omitted")
-                .value_name("secret"),
-        )
-        .arg(
             Arg::new("auth-method")
                 .hide(true)
                 .env("DUFS_AUTH_METHOD")
@@ -343,6 +327,8 @@ impl std::str::FromStr for SortOrder {
 pub struct AdvancedSettings {
     pub sort: SortBy,
     pub order: SortOrder,
+    pub tokengen_secret: Option<String>,
+    pub nonce_secret: Option<String>,
     #[serde(
         default = "default_token_expiration",
         deserialize_with = "deserialize_duration"
@@ -421,8 +407,6 @@ pub struct Args {
     pub hidden: Vec<String>,
     #[serde(deserialize_with = "deserialize_access_control")]
     pub auth: AccessControl,
-    pub tokengen_secret: Option<String>,
-    pub nonce_secret: Option<String>,
     pub allow_all: bool,
     pub allow_upload: bool,
     pub allow_delete: bool,
@@ -511,20 +495,6 @@ impl Args {
         if let Some(rules) = matches.get_many::<String>("auth") {
             let rules: Vec<_> = rules.map(|v| v.as_str()).collect();
             args.auth = AccessControl::new(&rules)?;
-        }
-
-        if let Some(secret) = matches.get_one::<String>("tokengen-secret") {
-            args.tokengen_secret = Some(secret.clone());
-        }
-        if let Some(secret) = args.tokengen_secret.as_deref() {
-            args.auth.set_tokengen_secret(secret)?;
-        }
-
-        if let Some(secret) = matches.get_one::<String>("nonce-secret") {
-            args.nonce_secret = Some(secret.clone());
-        }
-        if let Some(secret) = args.nonce_secret.as_deref() {
-            args.auth.set_nonce_secret(secret)?;
         }
 
         if !args.allow_all {
@@ -621,6 +591,12 @@ impl Args {
 
         if args.set.upload_concurrency == 0 {
             bail!("Invalid upload-concurrency `0`, expected a positive integer");
+        }
+        if let Some(secret) = args.set.tokengen_secret.as_deref() {
+            args.auth.set_tokengen_secret(secret)?;
+        }
+        if let Some(secret) = args.set.nonce_secret.as_deref() {
+            args.auth.set_nonce_secret(secret)?;
         }
 
         Ok(args)
@@ -729,6 +705,8 @@ Available settings:
   order=<asc|desc>                    Default directory listing order [default: asc]
   token-expiration=<duration>         Share token expiration [default: 3d]
   digest-auth-timeout=<duration>      Digest auth nonce timeout [default: 1h]
+  tokengen-secret=<secret>            Share token signing secret; random per start if omitted
+  nonce-secret=<secret>               Digest auth nonce signing secret; random per start if omitted
   upload-concurrency=<n>              Max concurrent browser uploads [default: 1]
   edit-max-size=<size>                Max editable text file size [default: 4m]
   resumable-upload-min-size=<size>    Min size to retain failed uploads for resuming [default: 20m]
@@ -761,6 +739,8 @@ fn apply_setting(args: &mut Args, setting: &str) -> Result<()> {
         "order" => args.set.order = value.parse()?,
         "token-expiration" => args.set.token_expiration = parse_duration(value)?,
         "digest-auth-timeout" => args.set.digest_auth_timeout = parse_duration(value)?,
+        "tokengen-secret" => args.set.tokengen_secret = Some(value.to_string()),
+        "nonce-secret" => args.set.nonce_secret = Some(value.to_string()),
         "upload-concurrency" => {
             let concurrency: usize = value
                 .parse()
@@ -808,6 +788,10 @@ struct LegacyAdvancedKeys {
     token_expiration: Option<serde::de::IgnoredAny>,
     #[serde(rename = "digest-auth-timeout")]
     digest_auth_timeout: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "tokengen-secret")]
+    tokengen_secret: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "nonce-secret")]
+    nonce_secret: Option<serde::de::IgnoredAny>,
     #[serde(rename = "upload-concurrency")]
     upload_concurrency: Option<serde::de::IgnoredAny>,
     #[serde(rename = "edit-max-size")]
@@ -842,6 +826,12 @@ fn check_legacy_advanced_keys(contents: &str) -> Result<()> {
     }
     if legacy.digest_auth_timeout.is_some() {
         keys.push("digest-auth-timeout");
+    }
+    if legacy.tokengen_secret.is_some() {
+        keys.push("tokengen-secret");
+    }
+    if legacy.nonce_secret.is_some() {
+        keys.push("nonce-secret");
     }
     if legacy.upload_concurrency.is_some() {
         keys.push("upload-concurrency");
@@ -1527,6 +1517,8 @@ set:
                 r#"
 sort: mtime
 token-expiration: 1h
+tokengen-secret: top-level-secret
+nonce-secret: top-level-secret
 search-max-results: 100
 max-connections: 10
 header-read-timeout: 10s
@@ -1543,6 +1535,8 @@ tls-handshake-timeout: 5s
         assert!(message.contains("`set:`"), "{message}");
         assert!(message.contains("sort"), "{message}");
         assert!(message.contains("token-expiration"), "{message}");
+        assert!(message.contains("tokengen-secret"), "{message}");
+        assert!(message.contains("nonce-secret"), "{message}");
         assert!(message.contains("search-max-results"), "{message}");
         assert!(message.contains("max-connections"), "{message}");
         assert!(message.contains("header-read-timeout"), "{message}");
@@ -1606,11 +1600,11 @@ set:
     }
 
     #[test]
-    fn test_tokengen_secret_from_cli_and_config() {
+    fn test_tokengen_secret_from_set() {
         let tmpdir = assert_fs::TempDir::new().unwrap();
         let config_file = tmpdir.child("config.yaml");
         config_file
-            .write_str("tokengen-secret: config-secret\n")
+            .write_str("set:\n  tokengen-secret: config-secret\n")
             .unwrap();
 
         let cli = build_cli();
@@ -1618,7 +1612,7 @@ set:
             .try_get_matches_from(vec!["", "-c", &config_file.to_string_lossy()])
             .unwrap();
         let args = Args::parse(matches).unwrap();
-        assert_eq!(args.tokengen_secret.as_deref(), Some("config-secret"));
+        assert_eq!(args.set.tokengen_secret.as_deref(), Some("config-secret"));
 
         let cli = build_cli();
         let matches = cli
@@ -1626,37 +1620,39 @@ set:
                 "",
                 "-c",
                 &config_file.to_string_lossy(),
-                "--tokengen-secret",
-                "cli-secret",
+                "--set",
+                "tokengen-secret=cli-secret",
             ])
             .unwrap();
         let args = Args::parse(matches).unwrap();
-        assert_eq!(args.tokengen_secret.as_deref(), Some("cli-secret"));
+        assert_eq!(args.set.tokengen_secret.as_deref(), Some("cli-secret"));
 
         let cli = build_cli();
         let matches = cli
-            .try_get_matches_from(vec!["", "--tokengen-secret", "cli-secret"])
+            .try_get_matches_from(vec!["", "--set", "tokengen-secret=cli-secret"])
             .unwrap();
         let args = Args::parse(matches).unwrap();
-        assert_eq!(args.tokengen_secret.as_deref(), Some("cli-secret"));
+        assert_eq!(args.set.tokengen_secret.as_deref(), Some("cli-secret"));
 
         let cli = build_cli();
         let matches = cli.try_get_matches_from(vec![""]).unwrap();
         let args = Args::parse(matches).unwrap();
-        assert_eq!(args.tokengen_secret, None);
+        assert_eq!(args.set.tokengen_secret, None);
     }
 
     #[test]
     fn test_tokengen_secret_empty_rejected() {
         let cli = build_cli();
         let matches = cli
-            .try_get_matches_from(vec!["", "--tokengen-secret", ""])
+            .try_get_matches_from(vec!["", "--set", "tokengen-secret="])
             .unwrap();
         assert!(Args::parse(matches).is_err());
 
         let tmpdir = assert_fs::TempDir::new().unwrap();
         let config_file = tmpdir.child("config.yaml");
-        config_file.write_str("tokengen-secret: \"\"\n").unwrap();
+        config_file
+            .write_str("set:\n  tokengen-secret: \"\"\n")
+            .unwrap();
         let cli = build_cli();
         let matches = cli
             .try_get_matches_from(vec!["", "-c", &config_file.to_string_lossy()])
@@ -1665,11 +1661,11 @@ set:
     }
 
     #[test]
-    fn test_nonce_secret_from_cli_and_config() {
+    fn test_nonce_secret_from_set() {
         let tmpdir = assert_fs::TempDir::new().unwrap();
         let config_file = tmpdir.child("config.yaml");
         config_file
-            .write_str("nonce-secret: config-secret\n")
+            .write_str("set:\n  nonce-secret: config-secret\n")
             .unwrap();
 
         let cli = build_cli();
@@ -1677,7 +1673,7 @@ set:
             .try_get_matches_from(vec!["", "-c", &config_file.to_string_lossy()])
             .unwrap();
         let args = Args::parse(matches).unwrap();
-        assert_eq!(args.nonce_secret.as_deref(), Some("config-secret"));
+        assert_eq!(args.set.nonce_secret.as_deref(), Some("config-secret"));
 
         let cli = build_cli();
         let matches = cli
@@ -1685,37 +1681,39 @@ set:
                 "",
                 "-c",
                 &config_file.to_string_lossy(),
-                "--nonce-secret",
-                "cli-secret",
+                "--set",
+                "nonce-secret=cli-secret",
             ])
             .unwrap();
         let args = Args::parse(matches).unwrap();
-        assert_eq!(args.nonce_secret.as_deref(), Some("cli-secret"));
+        assert_eq!(args.set.nonce_secret.as_deref(), Some("cli-secret"));
 
         let cli = build_cli();
         let matches = cli
-            .try_get_matches_from(vec!["", "--nonce-secret", "cli-secret"])
+            .try_get_matches_from(vec!["", "--set", "nonce-secret=cli-secret"])
             .unwrap();
         let args = Args::parse(matches).unwrap();
-        assert_eq!(args.nonce_secret.as_deref(), Some("cli-secret"));
+        assert_eq!(args.set.nonce_secret.as_deref(), Some("cli-secret"));
 
         let cli = build_cli();
         let matches = cli.try_get_matches_from(vec![""]).unwrap();
         let args = Args::parse(matches).unwrap();
-        assert_eq!(args.nonce_secret, None);
+        assert_eq!(args.set.nonce_secret, None);
     }
 
     #[test]
     fn test_nonce_secret_empty_rejected() {
         let cli = build_cli();
         let matches = cli
-            .try_get_matches_from(vec!["", "--nonce-secret", ""])
+            .try_get_matches_from(vec!["", "--set", "nonce-secret="])
             .unwrap();
         assert!(Args::parse(matches).is_err());
 
         let tmpdir = assert_fs::TempDir::new().unwrap();
         let config_file = tmpdir.child("config.yaml");
-        config_file.write_str("nonce-secret: \"\"\n").unwrap();
+        config_file
+            .write_str("set:\n  nonce-secret: \"\"\n")
+            .unwrap();
         let cli = build_cli();
         let matches = cli
             .try_get_matches_from(vec!["", "-c", &config_file.to_string_lossy()])

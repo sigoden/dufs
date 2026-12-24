@@ -61,10 +61,6 @@ Options:
       --path-prefix <path>   Specify a path prefix
       --hidden <value>       Hide paths from directory listings, e.g. tmp,*.log,*.lock
   -a, --auth <rules>         Add auth roles, e.g. user:pass@/dir1:rw,/dir2
-      --tokengen-secret <secret>
-                             Secret used to sign share tokens; random per start if omitted
-      --nonce-secret <secret>
-                             Secret used to sign digest auth nonces; random per start if omitted
   -A, --allow-all            Allow all operations
       --allow-upload         Allow upload files/folders
       --allow-delete         Allow delete files/folders
@@ -281,7 +277,7 @@ Two important things for hashed passwords:
 
 #### Digest Nonce Secret
 
-Digest authentication challenges are signed with a dedicated secret, separate from the share-token secret. Configure it with `--nonce-secret`, `DUFS_NONCE_SECRET`, or `nonce-secret` in the configuration file.
+Digest authentication challenges are signed with a dedicated secret, separate from the share-token secret. Configure it with `--set nonce-secret=<secret>`, `DUFS_SET="nonce-secret=<secret>"`, or `nonce-secret` under `set:` in the configuration file.
 
 If no secret is configured, a random secret is generated at startup. Digest nonces then remain valid until the process restarts, but cannot be verified by other instances. Configure the same long random secret on every instance when Digest challenges need to survive restarts or work across multiple replicas. Keep the `digest-auth-timeout` setting consistent and synchronize clocks across instances. Changing the secret invalidates existing nonce challenges.
 
@@ -307,7 +303,7 @@ curl "http://127.0.0.1:5000/file.txt?token=$TOKEN"
   sig   = Ed25519-Sign(signing_key, path + ":" + exp)
   token = hex(sig + exp + user)
   ```
-- **Secret**: configure with `--tokengen-secret`, `DUFS_TOKENGEN_SECRET`, or `tokengen-secret`. A random secret is generated at startup if omitted; changing the secret or the account password invalidates existing tokens.
+- **Secret**: configure with `--set tokengen-secret=<secret>`, `DUFS_SET="tokengen-secret=<secret>"`, or `tokengen-secret` under `set:`. A random secret is generated at startup if omitted; changing the secret or the account password invalidates existing tokens.
 
 
 ### Hide Paths
@@ -387,10 +383,6 @@ All options can be set using environment variables prefixed with `DUFS_`.
     --path-prefix <path>    DUFS_PATH_PREFIX=/dufs
     --hidden <value>        DUFS_HIDDEN=tmp,*.log,*.lock
 -a, --auth <rules>          DUFS_AUTH="admin:admin@/:rw|@/" 
-    --tokengen-secret <secret>
-                            DUFS_TOKENGEN_SECRET=...
-    --nonce-secret <secret>
-                            DUFS_NONCE_SECRET=...
 -A, --allow-all             DUFS_ALLOW_ALL=true
     --allow-upload          DUFS_ALLOW_UPLOAD=true
     --allow-delete          DUFS_ALLOW_DELETE=true
@@ -430,8 +422,6 @@ auth:
   - admin:admin@/:rw
   - user:pass@/src:rw,/share
   - '@/'  # According to the YAML spec, quoting is required.
-tokengen-secret: change-me-to-a-long-random-string
-nonce-secret: change-me-to-another-long-random-string
 allow-all: false
 allow-upload: true
 allow-delete: true
@@ -452,6 +442,8 @@ set:
   order: asc
   token-expiration: 3d
   digest-auth-timeout: 1h
+  tokengen-secret: change-me-to-a-long-random-string
+  nonce-secret: change-me-to-another-long-random-string
   upload-concurrency: 1
   edit-max-size: 4m
   resumable-upload-min-size: 20m
@@ -482,6 +474,8 @@ dufs --set help  # list all advanced settings
 | `order` | `asc` | Default directory listing order: `asc`, `desc` |
 | `token-expiration` | `3d` | Share token expiration time |
 | `digest-auth-timeout` | `1h` | Digest auth nonce timeout |
+| `tokengen-secret` | none | Share token signing secret; random per start if omitted |
+| `nonce-secret` | none | Digest auth nonce signing secret; random per start if omitted |
 | `upload-concurrency` | `1` | Max concurrent browser uploads |
 | `edit-max-size` | `4m` | Max editable text file size |
 | `resumable-upload-min-size` | `20m` | Min size to retain failed uploads for resuming |
