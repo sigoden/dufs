@@ -705,8 +705,7 @@ function setupDropzone() {
     if (entries.length > 0) {
       addFileEntries(entries, []);
     } else {
-      const files = Array.from(e.dataTransfer.files).filter(v => v.size > 0);
-      for (const file of files) {
+      for (const file of e.dataTransfer.files) {
         new Uploader(file, []).upload();
       }
     }
@@ -765,7 +764,8 @@ function setupSearch() {
     const q = formData.get("q");
     let href = baseUrl();
     if (q) {
-      href += "?q=" + q;
+      const params = new URLSearchParams({ q });
+      href += "?" + params.toString();
     }
     location.href = href;
   });
@@ -992,8 +992,10 @@ async function doMovePath(fileUrl) {
 async function saveChange() {
   try {
     await checkAuth();
+    const headers = DATA.kind == "New" ? { "If-None-Match": "*" } : {};
     const res = await fetch(baseUrl(), {
       method: "PUT",
+      headers,
       body: $editor.value,
     });
     await assertResOK(res);
@@ -1004,7 +1006,9 @@ async function saveChange() {
     }
   } catch (err) {
     const name = baseName(baseUrl());
-    if (err.code === "delete-disabled") {
+    if (err.code === "precondition-failed" && DATA.kind == "New") {
+      alert(`Cannot create file \`${name}\`: it already exists`);
+    } else if (err.code === "delete-disabled") {
       if (DATA.kind == "New") {
         alert(`Cannot create file \`${name}\`: it already exists`);
       } else {
@@ -1069,6 +1073,13 @@ async function createFile(name) {
   const url = newUrl(name);
   try {
     await checkAuth();
+    const res = await fetch(url, {
+      method: "HEAD",
+    });
+    if (res.status === 200) {
+      alert(`Cannot create file \`${name}\`: it already exists`);
+      return;
+    }
     location.href = url + "?edit&new";
   } catch (err) {
     if (err.code === "upload-disabled") {
@@ -1123,7 +1134,7 @@ function extName(filename) {
     return '';
   }
 
-  return filename.substring(dotIndex);
+  return filename.substring(dotIndex).toLowerCase();
 }
 
 function getPathSvg(path_type) {
