@@ -14,7 +14,7 @@
  * @typedef {object} DATA
  * @property {string} href
  * @property {string} uri_prefix
- * @property {"Index" | "Edit" | "View"} kind
+ * @property {"Index" | "Edit" | "View" | "New"} kind
  * @property {PathItem[]} paths
  * @property {boolean} allow_upload
  * @property {boolean} allow_delete
@@ -180,6 +180,11 @@ async function ready() {
     await setupEditorPage();
   } else if (DATA.kind === "View") {
     document.title = `View ${DATA.href} - Dufs`;
+    document.querySelector(".editor-page").classList.remove("hidden");
+
+    await setupEditorPage();
+  } else if (DATA.kind === "New") {
+    document.title = `New ${DATA.href} - Dufs`;
     document.querySelector(".editor-page").classList.remove("hidden");
 
     await setupEditorPage();
@@ -799,10 +804,18 @@ function setupNewFile() {
 
 async function setupEditorPage() {
   const url = baseUrl();
+  const isNew = DATA.kind == "New";
+  const canSave =
+    DATA.editable &&
+    DATA.kind != "View" &&
+    DATA.allow_upload &&
+    (isNew || DATA.allow_delete);
 
-  const $download = document.querySelector(".download");
-  $download.classList.remove("hidden");
-  $download.href = url;
+  if (!isNew) {
+    const $download = document.querySelector(".download");
+    $download.classList.remove("hidden");
+    $download.href = url;
+  }
 
   if (DATA.kind == "Edit") {
     if (DATA.allow_upload && DATA.allow_delete) {
@@ -828,14 +841,14 @@ async function setupEditorPage() {
         });
       });
     }
-
-    if (DATA.editable && DATA.allow_upload) {
-      const $saveBtn = document.querySelector(".save-btn");
-      $saveBtn.classList.remove("hidden");
-      $saveBtn.addEventListener("click", saveChange);
-    }
   } else if (DATA.kind == "View") {
-    $editor.readonly = true;
+    $editor.readOnly = true;
+  }
+
+  if ((DATA.kind == "Edit" || isNew) && canSave) {
+    const $saveBtn = document.querySelector(".save-btn");
+    $saveBtn.classList.remove("hidden");
+    $saveBtn.addEventListener("click", saveChange);
   }
 
   if (!DATA.editable) {
@@ -853,7 +866,12 @@ async function setupEditorPage() {
   }
 
   $editor.classList.remove("hidden");
-  $editor.readonly = DATA.kind == "View" || !DATA.allow_upload;
+  $editor.readOnly = !canSave;
+  if (isNew) {
+    $editor.value = "";
+    $editor.focus();
+    return;
+  }
   try {
     const res = await fetch(baseUrl());
     await assertResOK(res);
@@ -973,13 +991,30 @@ async function doMovePath(fileUrl) {
  */
 async function saveChange() {
   try {
-    await fetch(baseUrl(), {
+    await checkAuth();
+    const res = await fetch(baseUrl(), {
       method: "PUT",
       body: $editor.value,
     });
-    location.reload();
+    await assertResOK(res);
+    if (DATA.kind == "New") {
+      location.href = baseUrl() + (DATA.allow_delete ? "?edit" : "?view");
+    } else {
+      location.reload();
+    }
   } catch (err) {
-    alert(`Failed to save file, ${err.message}`);
+    const name = baseName(baseUrl());
+    if (err.code === "delete-disabled") {
+      if (DATA.kind == "New") {
+        alert(`Cannot create file \`${name}\`: it already exists`);
+      } else {
+        alert(`Cannot save file \`${name}\`: overwriting is disabled`);
+      }
+    } else if (err.code === "upload-disabled") {
+      alert(`Cannot save file \`${name}\`: upload is disabled`);
+    } else {
+      alert(`Failed to save file, ${err.message}`);
+    }
   }
 }
 
@@ -1034,17 +1069,10 @@ async function createFile(name) {
   const url = newUrl(name);
   try {
     await checkAuth();
-    const res = await fetch(url, {
-      method: "PUT",
-      body: "",
-    });
-    await assertResOK(res);
-    location.href = url + "?edit";
+    location.href = url + "?edit&new";
   } catch (err) {
     if (err.code === "upload-disabled") {
       alert(`Cannot create file \`${name}\`: upload is disabled`);
-    } else if (err.code === "delete-disabled") {
-      alert(`Cannot create file \`${name}\`: delete is disabled`);
     } else {
       alert(`Cannot create file \`${name}\`, ${err.message}`);
     }

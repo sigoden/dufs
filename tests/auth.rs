@@ -736,6 +736,28 @@ fn auth_file_permissions(
 }
 
 #[rstest]
+fn auth_new_file_editor_respects_acl(
+    #[with(&["--auth", "user:pass@/:rw,/dir1:ro", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let resp = send_with_digest_auth(
+        fetch!(b"GET", format!("{}dir1/new.txt?edit&new", server.url())),
+        "user",
+        "pass",
+    )?;
+    assert_eq!(resp.status(), 403);
+
+    let resp = send_with_digest_auth(
+        fetch!(b"GET", format!("{}new.txt?edit&new", server.url())),
+        "user",
+        "pass",
+    )?;
+    assert_eq!(resp.status(), 200);
+    let json = utils::retrieve_json(&resp.text()?).unwrap();
+    assert_eq!(json["kind"].as_str(), Some("New"));
+    Ok(())
+}
+
+#[rstest]
 fn auth_pathitem_respects_global_flags(
     #[with(&["--auth", "user:pass@/:rw"])] server: TestServer,
 ) -> Result<(), Error> {
