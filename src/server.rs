@@ -38,7 +38,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::Metadata;
 use std::io::SeekFrom;
@@ -2523,36 +2523,73 @@ async fn is_same_resource(src: &Path, dest: &Path) -> bool {
     false
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum DirIdentity {
+    #[cfg(unix)]
+    Unix(u64, u64),
+    #[cfg(windows)]
+    Windows(u32, u64),
+    #[cfg(not(any(unix, windows)))]
+    Canonical(PathBuf),
+}
+
+/// Filesystem identity of a directory after following symlinks.
+///
+/// Used to avoid walking the same directory more than once when symlinks form
+/// a DAG, which would otherwise multiply archive/search work exponentially.
+fn dir_identity(entry: &DirEntry) -> Option<DirIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(entry.path()).ok()?;
+        Some(DirIdentity::Unix(meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        windows_file_identity(entry.path())
+            .map(|(volume, index)| DirIdentity::Windows(volume, index))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::fs::canonicalize(entry.path())
+            .ok()
+            .map(DirIdentity::Canonical)
+    }
+}
+
 #[cfg(windows)]
-async fn same_windows_file_identity(src: &Path, dest: &Path) -> bool {
+fn windows_file_identity(path: &Path) -> Option<(u32, u64)> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
     };
 
-    fn identity(path: &Path) -> Option<(u32, u64)> {
-        let file = std::fs::OpenOptions::new()
-            .access_mode(0)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(path)
-            .ok()?;
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
-        if ok == 0 {
-            return None;
-        }
-        Some((
-            info.dwVolumeSerialNumber,
-            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-        ))
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        return None;
     }
+    Some((
+        info.dwVolumeSerialNumber,
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    ))
+}
 
+#[cfg(windows)]
+async fn same_windows_file_identity(src: &Path, dest: &Path) -> bool {
     let src = src.to_path_buf();
     let dest = dest.to_path_buf();
-    tokio::task::spawn_blocking(move || match (identity(&src), identity(&dest)) {
-        (Some(src), Some(dest)) => src == dest,
-        _ => false,
+    tokio::task::spawn_blocking(move || {
+        match (windows_file_identity(&src), windows_file_identity(&dest)) {
+            (Some(src), Some(dest)) => src == dest,
+            _ => false,
+        }
     })
     .await
     .unwrap_or(false)
@@ -2992,6 +3029,7 @@ where
 {
     async_stream::stream! {
         let mut entries_visited = 0usize;
+        let mut visited_dirs = HashSet::new();
         'walk: for dir in access_paths.entry_paths(&path) {
             let mut it = WalkDir::new(&dir).follow_links(true).into_iter();
             it.next();
@@ -3078,6 +3116,17 @@ where
                         }
                         continue;
                     }
+                }
+
+                // Symlink DAGs can reach the same directory through many paths.
+                // Emit each alias entry, but descend into each physical
+                // directory only once so traversal cannot fan out
+                // exponentially. Do this after the access checks so a denied
+                // alias does not mark an allowed target as visited.
+                if is_dir
+                    && dir_identity(&entry).is_some_and(|id| !visited_dirs.insert(id))
+                {
+                    it.skip_current_dir();
                 }
 
                 if !include_entry(&entry) {

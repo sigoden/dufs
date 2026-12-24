@@ -12,6 +12,21 @@ use std::os::unix::fs::symlink as symlink_file;
 #[cfg(windows)]
 use std::os::windows::fs::symlink_dir;
 
+#[cfg(unix)]
+fn create_symlink_dag(root: &std::path::Path, depth: usize) -> Result<(), Error> {
+    for level in 0..=depth {
+        let dir = root.join(format!("d{level}"));
+        std::fs::create_dir_all(&dir)?;
+        if level < depth {
+            symlink_dir(format!("../d{}", level + 1), dir.join("a"))?;
+            symlink_dir(format!("../d{}", level + 1), dir.join("b"))?;
+        } else {
+            std::fs::write(dir.join("payload.txt"), "PAYLOAD")?;
+        }
+    }
+    Ok(())
+}
+
 #[rstest]
 fn default_denies_external_symlinks(server: TestServer, tmpdir: TempDir) -> Result<(), Error> {
     // Create symlink directory "foo" to point outside the root
@@ -690,5 +705,50 @@ fn listing_through_symlink_hides_denied_entries(
     let value: serde_json::Value = serde_json::from_str(&resp.text()?)?;
     assert_eq!(value["allow_upload"], false);
     assert_eq!(value["allow_delete"], false);
+    Ok(())
+}
+
+/// A symlink DAG must be walked once per physical directory rather than once
+/// per path through the DAG, which would grow exponentially with its depth.
+#[cfg(unix)]
+#[rstest]
+fn zip_does_not_expand_symlink_dag(
+    #[with(&["--allow-archive"])] server: TestServer,
+) -> Result<(), Error> {
+    let depth = 10;
+    create_symlink_dag(&server.path().join("dag"), depth)?;
+
+    let resp = reqwest::blocking::get(format!("{}dag/?zip", server.url()))?;
+    assert_eq!(resp.status(), 200);
+    let bytes = resp.bytes()?;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
+    let mut payloads = 0;
+    for index in 0..archive.len() {
+        if archive.by_index(index)?.name()?.ends_with("payload.txt") {
+            payloads += 1;
+        }
+    }
+    assert_eq!(payloads, 1, "payload should only be archived once");
+    assert!(
+        archive.len() <= depth * 3 + 2,
+        "archive expanded to {} entries",
+        archive.len()
+    );
+    Ok(())
+}
+
+/// Search uses the same directory walk and must not expand a symlink DAG.
+#[cfg(unix)]
+#[rstest]
+fn search_does_not_expand_symlink_dag(
+    #[with(&["--allow-search"])] server: TestServer,
+) -> Result<(), Error> {
+    let depth = 10;
+    create_symlink_dag(&server.path().join("dag"), depth)?;
+
+    let resp = reqwest::blocking::get(format!("{}dag/?q=payload&json", server.url()))?;
+    assert_eq!(resp.status(), 200);
+    let json: serde_json::Value = serde_json::from_str(&resp.text()?)?;
+    assert_eq!(json["paths"].as_array().unwrap().len(), 1);
     Ok(())
 }
