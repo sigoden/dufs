@@ -259,6 +259,7 @@ svg {
 }
 
 .editor {
+  box-sizing: border-box;
   width: 100%;
   height: calc(100vh - 5rem);
   border: 1px solid var(--border-secondary);

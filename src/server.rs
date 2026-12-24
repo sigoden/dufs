@@ -1796,12 +1796,14 @@ impl Server {
             .await
             .map(|meta| meta.is_dir())
             .unwrap_or(false);
-        if src_is_dir {
-            if let Ok(dest_meta) = fs::symlink_metadata(&dest.path).await {
-                if !dest_meta.is_dir() {
-                    DufsErrorCode::InvalidDestination.respond(res);
-                    return Ok(());
-                }
+        if let Ok(dest_meta) = fs::symlink_metadata(&dest.path).await {
+            if src_is_dir != dest_meta.is_dir() {
+                DufsErrorCode::InvalidDestination.respond(res);
+                return Ok(());
+            }
+            if src_is_dir && !is_dir_empty(&dest.path).await? {
+                DufsErrorCode::Conflict.respond(res);
+                return Ok(());
             }
         }
 
@@ -2424,6 +2426,12 @@ impl Server {
             return Ok(None);
         }
         let name = normalize_path(rel_path);
+        let editable = match path_type {
+            PathType::File | PathType::SymlinkFile => {
+                is_editable_file(path, size, self.args.set.edit_max_size).await
+            }
+            PathType::Dir | PathType::SymlinkDir => false,
+        };
         Ok(Some(PathItem {
             path_type,
             name,
@@ -2433,6 +2441,7 @@ impl Server {
             allow_upload: false,
             allow_delete: false,
             readonly_descendant: false,
+            editable,
         }))
     }
 }
@@ -2495,6 +2504,7 @@ pub struct PathItem {
     pub allow_upload: bool,
     pub allow_delete: bool,
     pub readonly_descendant: bool,
+    pub editable: bool,
 }
 
 impl PathItem {
@@ -2662,6 +2672,20 @@ fn normalize_path<P: AsRef<Path>>(path: P) -> String {
     }
 }
 
+async fn is_editable_file(path: &Path, size: u64, edit_max_size: u64) -> bool {
+    if size > edit_max_size {
+        return false;
+    }
+    let Ok(file) = fs::File::open(path).await else {
+        return false;
+    };
+    let mut buffer = Vec::new();
+    if file.take(1024).read_to_end(&mut buffer).await.is_err() {
+        return false;
+    }
+    content_inspector::inspect(&buffer).is_text()
+}
+
 async fn ensure_path_parent(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         if fs::symlink_metadata(parent).await.is_err() {
@@ -2669,6 +2693,11 @@ async fn ensure_path_parent(path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+async fn is_dir_empty(path: &Path) -> Result<bool> {
+    let mut entries = fs::read_dir(path).await?;
+    Ok(entries.next_entry().await?.is_none())
 }
 
 /// Parse the WebDAV `Overwrite` header (RFC 4918 section 10.6). The `T`/`F`
