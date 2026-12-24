@@ -40,10 +40,10 @@ fn auth(#[case] server: TestServer, #[case] user: &str, #[case] pass: &str) -> R
 
 #[rstest]
 fn auth_digest_shared_nonce_secret(
-    #[with(&["--auth", "user:pass@/:rw", "--nonce-secret", "shared-nonce-secret"])]
+    #[with(&["--auth", "user:pass@/:rw", "--set", "nonce-secret=shared-nonce-secret"])]
     #[from(server)]
     server_a: TestServer,
-    #[with(&["--auth", "user:pass@/:rw", "--nonce-secret", "shared-nonce-secret"])]
+    #[with(&["--auth", "user:pass@/:rw", "--set", "nonce-secret=shared-nonce-secret"])]
     #[from(server)]
     server_b: TestServer,
 ) -> Result<(), Error> {
@@ -1019,7 +1019,7 @@ fn token_auth(#[with(&["-a", "user:pass@/"])] server: TestServer) -> Result<(), 
 
 #[rstest]
 fn token_auth_with_configured_secret(
-    #[with(&["-a", "user:pass@/", "--tokengen-secret", "test-secret"])] server: TestServer,
+    #[with(&["-a", "user:pass@/", "--set", "tokengen-secret=test-secret"])] server: TestServer,
 ) -> Result<(), Error> {
     let url = format!("{}index.html?tokengen", server.url());
     let token = fetch!(b"GET", &url)

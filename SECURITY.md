@@ -162,10 +162,10 @@ the nonce expires (`digest-auth-timeout`, one hour by default); `qop=auth` also 
 the request body. A `$6$` password-hash account
 cannot verify Digest, so when any account uses one *dufs* advertises only Basic authentication;
 without TLS, the password is then sent in clear text. There is no login rate limiting or account
-lockout. Plaintext passwords and the share-token signing secret (`--tokengen-secret`,
-`DUFS_TOKENGEN_SECRET`, or the configuration file) on the command line or in configuration files can
+lockout. Plaintext passwords and the share-token signing secret (`--set tokengen-secret=...`,
+`DUFS_SET`, or `set:` in the configuration file) on the command line or in configuration files can
 leak through process listings or file permissions. Digest nonce signing uses a dedicated secret
-(`--nonce-secret`, `DUFS_NONCE_SECRET`, or the configuration file), random per process when omitted;
+(`--set nonce-secret=...`, `DUFS_SET`, or `set:` in the configuration file), random per process when omitted;
 a weak configured secret can be guessed offline from an unauthenticated challenge. Reusing a nonce
 secret across environments lets a matching captured `Authorization` header be replayed there until
 the nonce expires.
