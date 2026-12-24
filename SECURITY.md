@@ -164,12 +164,16 @@ cannot verify Digest, so when any account uses one *dufs* advertises only Basic 
 without TLS, the password is then sent in clear text. There is no login rate limiting or account
 lockout. Plaintext passwords and the share-token signing secret (`--tokengen-secret`,
 `DUFS_TOKENGEN_SECRET`, or the configuration file) on the command line or in configuration files can
-leak through process listings or file permissions.
+leak through process listings or file permissions. Digest nonce signing uses a dedicated secret
+(`--nonce-secret`, `DUFS_NONCE_SECRET`, or the configuration file), random per process when omitted;
+a weak configured secret can be guessed offline from an unauthenticated challenge. Reusing a nonce
+secret across environments lets a matching captured `Authorization` header be replayed there until
+the nonce expires.
 
 **How to avoid:** Put TLS in front of *dufs* and use strong, random, long passwords; keep
 `digest-auth-timeout` short; add network-level throttling or access controls; avoid plaintext
-passwords and the signing secret on the command line; protect configuration files; and restrict
-process visibility.
+passwords and signing secrets on the command line; use a long random nonce secret per environment;
+protect configuration files; and restrict process visibility.
 
 ### `--external-symlinks`
 

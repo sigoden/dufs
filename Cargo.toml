@@ -26,7 +26,6 @@ mime_guess = "2.0"
 if-addrs = "0.16"
 tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12", "logging"] }
 md5 = "0.8"
-lazy_static = "1.5"
 uuid = { version = "1.28", features = ["v4", "fast-rng"] }
 urlencoding = "2.1"
 xml-rs = "1.0.0"
