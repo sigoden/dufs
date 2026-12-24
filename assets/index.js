@@ -1027,14 +1027,21 @@ async function doMovePath(fileUrl) {
     newPath = filePath.slice(0, filePath.lastIndexOf("/") + 1) + newPath;
   }
   if (filePath === newPath) return;
-  const newFileUrl = fileUrlObj.origin + prefix + newPath.split("/").map(encodeURIComponent).join("/");
+  const encodePath = path => path.split("/").map(encodeURIComponent).join("/");
+  let targetPath = newPath;
+  let targetUrl = fileUrlObj.origin + prefix + encodePath(targetPath);
 
   try {
     await checkAuth();
-    const res1 = await fetch(newFileUrl, {
-      method: "HEAD",
-    });
-    if (res1.status === 200) {
+    let info = await getPathInfo(targetUrl);
+    if (info.isDir) {
+      const sourceName = filePath.split("/").pop();
+      targetPath = targetPath.endsWith("/") ? `${targetPath}${sourceName}` : `${targetPath}/${sourceName}`;
+      if (filePath === targetPath) return;
+      targetUrl = fileUrlObj.origin + prefix + encodePath(targetPath);
+      info = await getPathInfo(targetUrl);
+    }
+    if (info.exists) {
       if (!confirm("Override existing file?")) {
         return;
       }
@@ -1042,20 +1049,45 @@ async function doMovePath(fileUrl) {
     const res2 = await fetch(fileUrl, {
       method: "MOVE",
       headers: {
-        "Destination": newFileUrl,
+        "Destination": targetUrl,
+        "Overwrite": "T",
       }
     });
     await assertResOK(res2);
-    return newFileUrl;
+    return targetUrl;
   } catch (err) {
     if (err.code === "readonly-descendant") {
       alert(`Cannot move \`${filePath}\`: the directory contains read-only entries`);
     } else if (err.code === "upload-disabled" || err.code === "delete-disabled") {
       alert(`Cannot move \`${filePath}\`: moving is disabled`);
+    } else if (err.code === "destination-exists") {
+      alert(`Cannot move \`${filePath}\` to \`${targetPath}\`: destination already exists`);
     } else {
-      alert(`Cannot move \`${filePath}\` to \`${newPath}\`, ${err.message}`);
+      alert(`Cannot move \`${filePath}\` to \`${targetPath}\`, ${err.message}`);
     }
   }
+}
+
+async function getPathInfo(url) {
+  try {
+    const res = await fetch(url, {
+      method: "PROPFIND",
+      headers: {
+        "Depth": "0",
+      },
+    });
+    if (res.status === 207) {
+      const body = await res.text();
+      return {
+        exists: true,
+        isDir: /<(?:\w+:)?collection[\s/>]/i.test(body),
+      };
+    }
+  } catch (_) {
+    // Fall through to treating the destination as new; MOVE will report any
+    // actual error.
+  }
+  return { exists: false, isDir: false };
 }
 
 
@@ -1284,7 +1316,9 @@ function encodedStr(rawStr) {
 
 async function assertResOK(res) {
   if (!(res.status >= 200 && res.status < 300)) {
-    const err = new Error(await res.text() || `Invalid status ${res.status}`);
+    const text = await res.text();
+    const status = res.statusText ? `${res.status} ${res.statusText}` : `Invalid status ${res.status}`;
+    const err = new Error(text || status);
     err.code = res.headers.get("x-dufs-error-code");
     throw err;
   }

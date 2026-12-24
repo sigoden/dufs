@@ -182,6 +182,32 @@ fn move_destination_exists(#[with(&["-A"])] server: TestServer) -> Result<(), Er
 }
 
 #[rstest]
+fn move_file_onto_directory(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    let resp = fetch!(b"MOVE", format!("{}test.txt", server.url()))
+        .header("Destination", format!("{}dir1/", server.url()))
+        .send()?;
+    assert_eq!(resp.status(), 400);
+    assert_eq!(error_code(&resp), Some("invalid-destination"));
+    assert!(server.path().join("test.txt").is_file());
+    assert!(server.path().join("dir1/index.html").is_file());
+    Ok(())
+}
+
+#[rstest]
+fn move_directory_onto_non_empty_directory(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let resp = fetch!(b"MOVE", format!("{}dir1", server.url()))
+        .header("Destination", format!("{}dir2/", server.url()))
+        .send()?;
+    assert_eq!(resp.status(), 409);
+    assert_eq!(error_code(&resp), Some("conflict"));
+    assert!(server.path().join("dir1/test.txt").is_file());
+    assert!(server.path().join("dir2/test.txt").is_file());
+    Ok(())
+}
+
+#[rstest]
 fn archive_disabled(server: TestServer) -> Result<(), Error> {
     let resp = fetch!(b"GET", format!("{}?zip", server.url())).send()?;
     assert_eq!(resp.status(), 404);

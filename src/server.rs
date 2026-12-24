@@ -1796,12 +1796,14 @@ impl Server {
             .await
             .map(|meta| meta.is_dir())
             .unwrap_or(false);
-        if src_is_dir {
-            if let Ok(dest_meta) = fs::symlink_metadata(&dest.path).await {
-                if !dest_meta.is_dir() {
-                    DufsErrorCode::InvalidDestination.respond(res);
-                    return Ok(());
-                }
+        if let Ok(dest_meta) = fs::symlink_metadata(&dest.path).await {
+            if src_is_dir != dest_meta.is_dir() {
+                DufsErrorCode::InvalidDestination.respond(res);
+                return Ok(());
+            }
+            if src_is_dir && !is_dir_empty(&dest.path).await? {
+                DufsErrorCode::Conflict.respond(res);
+                return Ok(());
             }
         }
 
@@ -2691,6 +2693,11 @@ async fn ensure_path_parent(path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+async fn is_dir_empty(path: &Path) -> Result<bool> {
+    let mut entries = fs::read_dir(path).await?;
+    Ok(entries.next_entry().await?.is_none())
 }
 
 /// Parse the WebDAV `Overwrite` header (RFC 4918 section 10.6). The `T`/`F`
