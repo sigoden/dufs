@@ -1,4 +1,6 @@
-use std::path::{Component, Path};
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
 
 /// Where a request path resolves to after following symbolic links.
 #[derive(Debug, PartialEq, Eq)]
@@ -284,6 +286,148 @@ pub(crate) async fn symlink_targets_entry(link: &Path, dest: &Path) -> bool {
     match (target_identity(link).await, entry_identity(dest).await) {
         (Some(a), Some(b)) => a == b,
         _ => false,
+    }
+}
+
+/// Whether moving symlink `link` onto an existing regular file `dest` would
+/// make the link resolve to `dest` itself, overwriting that file with a loop.
+///
+/// Only existing regular-file destinations are guarded; missing or symlink
+/// destinations do not lose regular file contents and are left allowed. Paths
+/// are compared by OS entry identity (`entry_identity`), so name case folding
+/// and normalization follow filesystem rules rather than string equality.
+///
+/// Intentionally conservative: hard-link aliases to `dest`, pre-existing loops
+/// (including loops seen only via the source's old path), or traversal errors
+/// other than `NotFound` may reject moves that would not actually loop (`true`).
+/// Like other pre-rename checks, this is also subject to TOCTOU races.
+pub(crate) async fn symlink_move_would_loop(link: &Path, dest: &Path) -> bool {
+    if !is_symlink_path(link).await {
+        return false;
+    }
+    let Some(name) = dest.file_name() else {
+        return false;
+    };
+    let Some(parent) = dest.parent() else {
+        return false;
+    };
+    // Canonicalize the destination parent so `..` in the link text resolves
+    // from the real directory after the move.
+    let parent = match tokio::fs::canonicalize(parent).await {
+        Ok(parent) => parent,
+        Err(_) => return true,
+    };
+    let dest_entry = parent.join(name);
+    match tokio::fs::symlink_metadata(&dest_entry).await {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return false,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    }
+    let Some(dest_id) = entry_identity(&dest_entry).await else {
+        return true;
+    };
+    let text = match tokio::fs::read_link(link).await {
+        Ok(text) => text,
+        Err(_) => return true,
+    };
+
+    let mut current = if text.is_absolute() {
+        PathBuf::new()
+    } else {
+        parent
+    };
+    let mut pending = VecDeque::new();
+    push_resolve_steps(&mut pending, &text);
+    let mut expansions = 0usize;
+    // Match the usual kernel limit for symlink expansions.
+    const MAX_SYMLINK_EXPANSIONS: usize = 40;
+
+    while let Some(step) = pending.pop_front() {
+        match step {
+            ResolveStep::Prefix(prefix) => {
+                current = PathBuf::from(prefix);
+            }
+            ResolveStep::Root => {
+                let mut root = PathBuf::new();
+                #[cfg(windows)]
+                if let Some(Component::Prefix(prefix)) = current.components().next() {
+                    root.push(prefix.as_os_str());
+                }
+                root.push(std::path::MAIN_SEPARATOR_STR);
+                current = root;
+            }
+            ResolveStep::Parent => {
+                let was_empty = current.as_os_str().is_empty();
+                if !current.pop() && was_empty {
+                    current = PathBuf::from(std::path::MAIN_SEPARATOR_STR);
+                }
+            }
+            ResolveStep::Normal(name) => {
+                let next = current.join(&name);
+                // Reaching the destination entry (even as an intermediate
+                // component such as `dest/child`) means following the moved
+                // link after the rename. Let the OS resolve `next` so case
+                // folding and normalization follow filesystem rules.
+                if entry_identity(&next).await.as_ref() == Some(&dest_id) {
+                    return true;
+                }
+                match tokio::fs::symlink_metadata(&next).await {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        expansions += 1;
+                        if expansions > MAX_SYMLINK_EXPANSIONS {
+                            return true;
+                        }
+                        let target = match tokio::fs::read_link(&next).await {
+                            Ok(target) => target,
+                            Err(_) => return true,
+                        };
+                        push_resolve_steps(&mut pending, &target);
+                    }
+                    Ok(meta) => {
+                        if !meta.is_dir() && !pending.is_empty() {
+                            // A non-directory cannot be traversed; resolution
+                            // fails without reaching the destination.
+                            return false;
+                        }
+                        current = next;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        // The link text dangles without touching `dest`.
+                        return false;
+                    }
+                    Err(_) => return true,
+                }
+            }
+        }
+    }
+    false
+}
+
+enum ResolveStep {
+    Prefix(OsString),
+    Root,
+    Parent,
+    Normal(OsString),
+}
+
+/// Prepend the components of `path` so they are resolved before whatever is
+/// already pending, matching how the kernel expands a symlink target.
+fn push_resolve_steps(pending: &mut VecDeque<ResolveStep>, path: &Path) {
+    let steps: Vec<ResolveStep> = path
+        .components()
+        .filter_map(|component| match component {
+            Component::Prefix(prefix) => {
+                Some(ResolveStep::Prefix(prefix.as_os_str().to_os_string()))
+            }
+            Component::RootDir => Some(ResolveStep::Root),
+            Component::CurDir => None,
+            Component::ParentDir => Some(ResolveStep::Parent),
+            Component::Normal(name) => Some(ResolveStep::Normal(name.to_os_string())),
+        })
+        .collect();
+    for step in steps.into_iter().rev() {
+        pending.push_front(step);
     }
 }
 

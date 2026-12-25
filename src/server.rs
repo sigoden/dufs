@@ -8,7 +8,7 @@ use crate::http_utils::{body_full, drain_or_close_body, IncomingStream, LengthLi
 use crate::noscript::{detect_noscript, generate_noscript_html};
 use crate::path_utils::{
     has_unusable_ancestor, is_symlink_path, relative_path, resolve_target, resolve_target_rel,
-    same_entry, same_target, symlink_targets_entry, ResolvedTarget,
+    same_entry, same_target, symlink_move_would_loop, symlink_targets_entry, ResolvedTarget,
 };
 use crate::utils::{
     contains_ntfs_stream_syntax, decode_uri, encode_uri, get_file_name, glob,
@@ -1814,6 +1814,18 @@ impl Server {
         }
 
         ensure_path_parent(&dest.path).await?;
+
+        // A relative symlink's text resolves against its new parent after a
+        // move; if that makes it loop back to an existing regular-file
+        // destination, overwrite destroys the file. Missing or symlink
+        // destinations are intentionally allowed.
+        if !dest.case_rename && symlink_move_would_loop(path, &dest.path).await {
+            DufsErrorCode::Forbidden.respond_with(
+                res,
+                "Forbidden: destination would make the source symlink point to itself",
+            );
+            return Ok(());
+        }
 
         match fs::rename(path, &dest.path).await {
             Ok(()) => {}
