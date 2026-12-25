@@ -1308,3 +1308,31 @@ fn move_symlink_chain_onto_next_hop_replaces_link_entry_only(
     assert_eq!(std::fs::read_to_string(server.path().join("c"))?, "DATA");
     Ok(())
 }
+
+/// Moving a directory under a symlink to an unrelated sibling directory is
+/// not a self-move and must not be blocked by the containment check.
+#[cfg(unix)]
+#[rstest]
+fn move_directory_under_sibling_symlink_allowed(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir(server.path().join("realdir"))?;
+    std::fs::write(server.path().join("realdir/file.txt"), "data")?;
+    std::fs::create_dir(server.path().join("other"))?;
+    symlink_dir("other", server.path().join("sibling_link"))?;
+
+    let resp = fetch!(b"MOVE", format!("{}realdir", server.url()))
+        .header(
+            "Destination",
+            format!("{}sibling_link/sub/dir", server.url()),
+        )
+        .header("Overwrite", "T")
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    assert!(std::fs::symlink_metadata(server.path().join("realdir")).is_err());
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("other/sub/dir/file.txt"))?,
+        "data"
+    );
+    Ok(())
+}

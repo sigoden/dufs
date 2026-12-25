@@ -289,6 +289,43 @@ pub(crate) async fn symlink_targets_entry(link: &Path, dest: &Path) -> bool {
     }
 }
 
+/// Whether the parent directory of `dest` lies inside the directory `src_dir`
+/// after resolving symlinks, including through intermediate symlink aliases.
+///
+/// Missing tail components of `dest`'s parent do not exist yet, so they cannot
+/// be symlinks; resolving the nearest existing ancestor through `canonicalize`
+/// gives the real directory under which they would be created. `dest` must not
+/// contain `..` components (already rejected by `resolve_path`), so missing
+/// names cannot climb back out of that ancestor.
+///
+/// Like other pre-rename checks this is subject to TOCTOU races, and
+/// `canonicalize` does not merge bind mounts or firmlinks; see SECURITY.md
+/// ("Local filesystem aliases, mounts, and races"). Returns `false` when the
+/// paths cannot be canonicalized (e.g. dangling links or link loops), leaving
+/// the filesystem operation itself to report the error.
+pub(crate) async fn dest_parent_in_dir(dest: &Path, src_dir: &Path) -> bool {
+    if dest.starts_with(src_dir) {
+        return true;
+    }
+    let Ok(src_real) = tokio::fs::canonicalize(src_dir).await else {
+        return false;
+    };
+    let mut ancestor = dest.parent();
+    while let Some(dir) = ancestor {
+        if dir.as_os_str().is_empty() {
+            return false;
+        }
+        if tokio::fs::symlink_metadata(dir).await.is_ok() {
+            return match tokio::fs::canonicalize(dir).await {
+                Ok(canonical) => canonical.starts_with(&src_real),
+                Err(_) => false,
+            };
+        }
+        ancestor = dir.parent();
+    }
+    false
+}
+
 /// Whether moving symlink `link` onto an existing regular file `dest` would
 /// make the link resolve to `dest` itself, overwriting that file with a loop.
 ///

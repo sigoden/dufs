@@ -7,8 +7,9 @@ use crate::http_logger::sanitize_log_value;
 use crate::http_utils::{body_full, drain_or_close_body, IncomingStream, LengthLimitedStream};
 use crate::noscript::{detect_noscript, generate_noscript_html};
 use crate::path_utils::{
-    has_unusable_ancestor, is_symlink_path, relative_path, resolve_target, resolve_target_rel,
-    same_entry, same_target, symlink_move_would_loop, symlink_targets_entry, ResolvedTarget,
+    dest_parent_in_dir, has_unusable_ancestor, is_symlink_path, relative_path, resolve_target,
+    resolve_target_rel, same_entry, same_target, symlink_move_would_loop, symlink_targets_entry,
+    ResolvedTarget,
 };
 use crate::utils::{
     contains_ntfs_stream_syntax, decode_uri, encode_uri, get_file_name, glob,
@@ -1863,7 +1864,12 @@ impl Server {
         // Renaming a directory into itself fails with EINVAL after creating
         // any missing destination parents. Reject it before touching the
         // filesystem so a bad destination leaves the source tree unchanged.
-        if src_is_dir && !dest.case_rename && dest.path.starts_with(path) {
+        // Boundary: bind mounts/firmlinks and concurrent local symlink changes
+        // are not covered by path checks (see SECURITY.md). `create_dir_all`
+        // also still precedes `rename` for other destinations, so an unrelated
+        // failure (EXDEV, EACCES) can leave empty parents behind, without
+        // partially moving the source or overwriting any file.
+        if src_is_dir && !dest.case_rename && dest_parent_in_dir(&dest.path, path).await {
             DufsErrorCode::Conflict
                 .respond_with(res, "Conflict: destination is inside the source directory");
             return Ok(());

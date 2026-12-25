@@ -303,6 +303,29 @@ fn move_directory_into_itself(#[with(&["-A"])] server: TestServer) -> Result<(),
     Ok(())
 }
 
+#[cfg(unix)]
+#[rstest]
+fn move_directory_into_itself_via_symlink_alias(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir(server.path().join("realdir"))?;
+    std::fs::write(server.path().join("realdir/keep.txt"), "keep")?;
+    std::os::unix::fs::symlink("realdir", server.path().join("linkdir"))?;
+
+    let resp = fetch!(b"MOVE", format!("{}realdir", server.url()))
+        .header("Destination", format!("{}linkdir/newdir/sub", server.url()))
+        .header("Overwrite", "T")
+        .send()?;
+    assert_eq!(resp.status(), 409);
+    assert_eq!(error_code(&resp), Some("conflict"));
+    assert!(!server.path().join("realdir/newdir").exists());
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("realdir/keep.txt"))?,
+        "keep"
+    );
+    Ok(())
+}
+
 #[rstest]
 fn move_directory_onto_non_empty_directory(
     #[with(&["-A"])] server: TestServer,
