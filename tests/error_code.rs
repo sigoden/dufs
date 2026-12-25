@@ -184,6 +184,12 @@ fn move_destination_exists(#[with(&["-A"])] server: TestServer) -> Result<(), Er
             .and_then(|v| v.to_str().ok()),
         Some("false")
     );
+    assert_eq!(
+        resp.headers()
+            .get("x-dufs-destination-entry-is-dir")
+            .and_then(|v| v.to_str().ok()),
+        Some("false")
+    );
     Ok(())
 }
 
@@ -198,6 +204,12 @@ fn move_destination_exists_directory(#[with(&["-A"])] server: TestServer) -> Res
     assert_eq!(
         resp.headers()
             .get("x-dufs-destination-is-dir")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-dufs-destination-entry-is-dir")
             .and_then(|v| v.to_str().ok()),
         Some("true")
     );
