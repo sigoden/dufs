@@ -1035,3 +1035,105 @@ fn moved_external_symlink_can_be_deleted(
     assert_eq!(std::fs::read_to_string(&secret)?, "SECRET");
     Ok(())
 }
+
+/// Moving a relative symlink to another directory can make its text resolve
+/// back to the destination itself, overwriting a regular file with a loop.
+#[cfg(unix)]
+#[rstest]
+fn move_relative_symlink_to_redirected_target_rejected(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir(server.path().join("a"))?;
+    std::fs::create_dir(server.path().join("b"))?;
+    std::fs::write(server.path().join("a/target.txt"), "ORIGINAL")?;
+    std::fs::write(server.path().join("b/target.txt"), "VICTIM")?;
+    symlink_file("target.txt", server.path().join("a/link"))?;
+
+    let resp = fetch!(b"MOVE", format!("{}a/link", server.url()))
+        .header("Destination", format!("{}b/target.txt", server.url()))
+        .header("Overwrite", "T")
+        .send()?;
+    assert_eq!(resp.status(), 403);
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("b/target.txt"))?,
+        "VICTIM"
+    );
+    assert!(std::fs::symlink_metadata(server.path().join("a/link"))?.is_symlink());
+    assert_eq!(
+        std::fs::read_link(server.path().join("a/link"))?,
+        std::path::PathBuf::from("target.txt")
+    );
+    Ok(())
+}
+
+/// Reaching the destination entry in an intermediate component also loops
+/// once `dest` holds the link itself: resolving `b/x` fails with `ENOTDIR`
+/// before the move (since `b` is a regular file), but loops with `ELOOP`
+/// afterwards.
+#[cfg(unix)]
+#[rstest]
+fn move_symlink_child_text_onto_file_target_rejected(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    std::fs::write(server.path().join("b"), "VICTIM")?;
+    symlink_file("b/x", server.path().join("a"))?;
+
+    let resp = fetch!(b"MOVE", format!("{}a", server.url()))
+        .header("Destination", format!("{}b", server.url()))
+        .header("Overwrite", "T")
+        .send()?;
+    assert_eq!(resp.status(), 403);
+    assert_eq!(std::fs::read_to_string(server.path().join("b"))?, "VICTIM");
+    assert!(std::fs::symlink_metadata(server.path().join("a"))?.is_symlink());
+    assert_eq!(
+        std::fs::read_link(server.path().join("a"))?,
+        std::path::PathBuf::from("b/x")
+    );
+    Ok(())
+}
+
+/// A symlink whose text would resolve to a nonexistent destination is only
+/// creating a loop at an unused path, not destroying regular file contents;
+/// this guard intentionally leaves it allowed.
+#[cfg(unix)]
+#[rstest]
+fn move_dangling_symlink_onto_unused_path_allowed(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    symlink_file("b", server.path().join("a"))?;
+
+    let resp = fetch!(b"MOVE", format!("{}a", server.url()))
+        .header("Destination", format!("{}b", server.url()))
+        .header("Overwrite", "T")
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    assert!(std::fs::symlink_metadata(server.path().join("a")).is_err());
+    assert!(std::fs::symlink_metadata(server.path().join("b"))?.is_symlink());
+    Ok(())
+}
+
+/// Replacing a symlink entry at the destination only replaces that link entry;
+/// the final target's contents stay intact, matching #850's semantics.
+#[cfg(unix)]
+#[rstest]
+fn move_symlink_chain_onto_next_hop_replaces_link_entry_only(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    std::fs::write(server.path().join("c"), "DATA")?;
+    symlink_file("c", server.path().join("b"))?;
+    symlink_file("b", server.path().join("a"))?;
+
+    let resp = fetch!(b"MOVE", format!("{}a", server.url()))
+        .header("Destination", format!("{}b", server.url()))
+        .header("Overwrite", "T")
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    assert!(std::fs::symlink_metadata(server.path().join("a")).is_err());
+    assert!(std::fs::symlink_metadata(server.path().join("b"))?.is_symlink());
+    assert_eq!(
+        std::fs::read_link(server.path().join("b"))?,
+        std::path::PathBuf::from("b")
+    );
+    assert_eq!(std::fs::read_to_string(server.path().join("c"))?, "DATA");
+    Ok(())
+}
