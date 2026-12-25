@@ -1777,15 +1777,20 @@ impl Server {
         } else {
             fs::symlink_metadata(&dest.path).await.ok()
         };
-        if let Some(dest_meta) = &dest_meta {
-            if !overwrite {
-                DufsErrorCode::DestinationExists.respond(res);
-                res.headers_mut().insert(
-                    DESTINATION_IS_DIR_HEADER,
-                    HeaderValue::from_static(if dest_meta.is_dir() { "true" } else { "false" }),
-                );
-                return Ok(());
-            }
+        if dest_meta.is_some() && !overwrite {
+            // Report whether the destination should be treated as a
+            // directory container, following a directory symlink even
+            // though overwrite/type checks operate on the link entry.
+            let dest_is_dir = fs::metadata(&dest.path)
+                .await
+                .map(|meta| meta.is_dir())
+                .unwrap_or(false);
+            DufsErrorCode::DestinationExists.respond(res);
+            res.headers_mut().insert(
+                DESTINATION_IS_DIR_HEADER,
+                HeaderValue::from_static(if dest_is_dir { "true" } else { "false" }),
+            );
+            return Ok(());
         }
         if !dest.case_rename && same_entry(path, &dest.path).await {
             DufsErrorCode::Forbidden
