@@ -279,7 +279,7 @@ Two important things for hashed passwords:
 
 Digest authentication challenges are signed with a dedicated secret, separate from the share-token secret. Configure it with `--set nonce-secret=<secret>`, `DUFS_SET="nonce-secret=<secret>"`, or `nonce-secret` under `set:` in the configuration file.
 
-If no secret is configured, a random secret is generated at startup. Digest nonces then remain valid until the process restarts, but cannot be verified by other instances. Configure the same long random secret on every instance when Digest challenges need to survive restarts or work across multiple replicas. Keep the `digest-auth-timeout` setting consistent and synchronize clocks across instances. Changing the secret invalidates existing nonce challenges.
+If no secret is configured, a random secret is generated at startup. Digest nonces are then valid only until they expire according to `digest-auth-timeout` (default 1h), and restarting the process invalidates all existing nonces because the generated secret changes; they also cannot be verified by other instances. Configure the same long random secret on every instance when Digest challenges need to survive restarts or work across multiple replicas. Keep the `digest-auth-timeout` setting consistent and synchronize clocks across instances. Changing the secret invalidates existing nonce challenges.
 
 Use a long random secret and do not reuse it across environments. Because a nonce challenge is returned to unauthenticated clients, a weak secret can be guessed offline from the challenge.
 

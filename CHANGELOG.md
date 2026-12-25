@@ -2,6 +2,44 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.49.0] - 2026-12-25
+
+### Features
+
+- Accept explicit offset ranges at EOF for PATCH ([#831](https://github.com/sigoden/dufs/issues/831))
+- Reject PUT requests with Content-Range ([#834](https://github.com/sigoden/dufs/issues/834))
+- Sign digest nonces with configurable secret ([#838](https://github.com/sigoden/dufs/issues/838))
+- Move tokengen-secret and nonce-secret into set ([#839](https://github.com/sigoden/dufs/issues/839))
+
+### Bug Fixes
+
+- Only sandbox SVG iframes in file view ([#835](https://github.com/sigoden/dufs/issues/835))
+- Remove digest nonce replay tracking ([#837](https://github.com/sigoden/dufs/issues/837))
+- Reject empty path items in auth rules ([#840](https://github.com/sigoden/dufs/issues/840))
+- Reject invalid Overwrite values and self COPY/MOVE ([#841](https://github.com/sigoden/dufs/issues/841))
+- Allow case-only MOVE renames ([#845](https://github.com/sigoden/dufs/issues/845))
+- Handle symlink entries correctly for MOVE, COPY, DELETE, and MKCOL ([#846](https://github.com/sigoden/dufs/issues/846))
+- Preserve new file creation under upload-only mode ([#847](https://github.com/sigoden/dufs/issues/847))
+- Reject new file editor for unusable paths ([#848](https://github.com/sigoden/dufs/issues/848))
+- Reject moving a symlink onto its target ([#850](https://github.com/sigoden/dufs/issues/850))
+- Fix upload retry, file move, and search/editor edge cases ([#851](https://github.com/sigoden/dufs/issues/851))
+- Correct WebDAV, Digest auth, and upload edge cases ([#854](https://github.com/sigoden/dufs/issues/854))
+- Stop symlink moves from overwriting files with loops ([#856](https://github.com/sigoden/dufs/issues/856))
+- Treat directory symlinks as directories on MOVE conflict ([#857](https://github.com/sigoden/dufs/issues/857))
+- Report destination entry type separately on MOVE conflicts ([#858](https://github.com/sigoden/dufs/issues/858))
+- Use PROPFIND to check file existence before creating ([#859](https://github.com/sigoden/dufs/issues/859))
+- Handle COPY, MOVE, and MKCOL path edge cases ([#860](https://github.com/sigoden/dufs/issues/860))
+- Resolve symlink aliases in MOVE self-containment check ([#864](https://github.com/sigoden/dufs/issues/864))
+- Preserve resumable uploads when resume check fails transiently ([#865](https://github.com/sigoden/dufs/issues/865))
+
+### Refactor
+
+- Reorder CLI help and document share tokens ([#833](https://github.com/sigoden/dufs/issues/833))
+- Prevent port probe sockets leaking into child processes on macOS ([#844](https://github.com/sigoden/dufs/issues/844))
+- Share filesystem path and identity helpers ([#849](https://github.com/sigoden/dufs/issues/849))
+- Address regressions introduced in d18234a ([#853](https://github.com/sigoden/dufs/issues/853))
+- Omit Content-Length for dynamic HEAD directory responses ([#861](https://github.com/sigoden/dufs/issues/861))
+
 ## [0.48.0] - 2026-12-22
 
 ### Features
