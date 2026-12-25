@@ -229,6 +229,7 @@ class Uploader {
     this.uploadEtag = null;
     this.sentBytes = 0;
     this.resumable = false;
+    this.probeOnDeleteDisabled = true;
     this.active = false;
     this.lastUptime = 0;
     this.name = [...pathParts, file.name].join("/");
@@ -307,7 +308,7 @@ class Uploader {
             if (code === "upload-disabled") {
               this.fail("upload is disabled");
             } else if (code === "delete-disabled") {
-              this.fail("overwriting is disabled");
+              this.fail("overwriting is disabled", this.probeOnDeleteDisabled);
             } else if (code === "readonly-descendant") {
               this.fail("directory contains read-only entries");
             } else {
@@ -340,23 +341,34 @@ class Uploader {
   }
 
   async retry() {
-    failUploaders.delete(this.idx);
     this.$status.innerHTML = `<span title="Retrying">…</span>`;
-    const resumable = this.resumable;
-    this.resumable = false;
-    this.uploadOffset = 0;
-    this.uploadEtag = null;
-    if (resumable) {
+    if (this.resumable) {
+      let point;
       try {
-        const point = await this.findResumePoint();
-        if (point) {
-          this.uploadOffset = point.offset;
-          this.uploadEtag = point.etag;
-        }
+        point = await this.findResumePoint();
       } catch {
-        // Verify failures fall back to uploading from the beginning.
+        // Transient verification failure: keep resumable state so the next
+        // retry probes again instead of issuing a full PUT.
+        this.$status.innerHTML = `<span title="Resume check failed">✗</span><span class="retry-btn" id="retry${this.idx}" title="Retry">↻</span>`;
+        failUploaders.set(this.idx, this);
+        return;
       }
+      if (point) {
+        this.uploadOffset = point.offset;
+        this.uploadEtag = point.etag;
+      } else {
+        // A full PUT after a failed resume check may still hit delete-disabled;
+        // don't re-arm probing for a file we already verified doesn't match.
+        this.probeOnDeleteDisabled = false;
+        this.resumable = false;
+        this.uploadOffset = 0;
+        this.uploadEtag = null;
+      }
+    } else {
+      this.uploadOffset = 0;
+      this.uploadEtag = null;
     }
+    failUploaders.delete(this.idx);
     Uploader.queues.push(this);
     Uploader.runQueue();
   }
@@ -366,7 +378,10 @@ class Uploader {
     const res = await fetch(url, {
       method: "HEAD",
     });
-    if (res.status !== 200) return null;
+    if (res.status === 404) return null;
+    if (res.status !== 200) {
+      throw new Error(`Resume check HEAD failed with status ${res.status}`);
+    }
     const etag = res.headers.get("etag");
     const remoteSize = Number.parseInt(res.headers.get("content-length") ?? "", 10);
     if (
@@ -383,6 +398,18 @@ class Uploader {
         "If-Range": etag,
       },
     });
+    if (
+      rangeRes.status === 408 ||
+      rangeRes.status === 429 ||
+      rangeRes.status >= 500
+    ) {
+      try {
+        await rangeRes.body?.cancel();
+      } catch {
+        // The body may already be closed or otherwise uncancellable.
+      }
+      throw new Error(`Resume check range failed with status ${rangeRes.status}`);
+    }
     const rangeEtag = rangeRes.headers.get("etag");
     const contentRange = rangeRes.headers.get("content-range");
     if (
@@ -426,9 +453,9 @@ class Uploader {
         }
         offset += value.length;
       }
-    } catch {
+    } catch (err) {
       await reader.cancel().catch(() => {});
-      return null;
+      throw err;
     }
     if (offset !== remoteSize) return null;
     return {
