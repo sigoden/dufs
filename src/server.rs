@@ -2,7 +2,7 @@
 
 use crate::args::{SortBy, SortOrder};
 use crate::auth::{www_authenticate, AccessControl, AccessPerm, EntryAccess, GuardedAccess};
-use crate::error::{DufsErrorCode, DESTINATION_IS_DIR_HEADER};
+use crate::error::{DufsErrorCode, DESTINATION_ENTRY_IS_DIR_HEADER, DESTINATION_IS_DIR_HEADER};
 use crate::http_logger::sanitize_log_value;
 use crate::http_utils::{body_full, drain_or_close_body, IncomingStream, LengthLimitedStream};
 use crate::noscript::{detect_noscript, generate_noscript_html};
@@ -1785,10 +1785,15 @@ impl Server {
                 .await
                 .map(|meta| meta.is_dir())
                 .unwrap_or(false);
+            let dest_entry_is_dir = dest_meta.as_ref().is_some_and(|meta| meta.is_dir());
             DufsErrorCode::DestinationExists.respond(res);
             res.headers_mut().insert(
                 DESTINATION_IS_DIR_HEADER,
                 HeaderValue::from_static(if dest_is_dir { "true" } else { "false" }),
+            );
+            res.headers_mut().insert(
+                DESTINATION_ENTRY_IS_DIR_HEADER,
+                HeaderValue::from_static(if dest_entry_is_dir { "true" } else { "false" }),
             );
             return Ok(());
         }

@@ -8,8 +8,14 @@ use hyper::StatusCode;
 pub const ERROR_CODE_HEADER: &str = "x-dufs-error-code";
 
 /// Response header on `destination-exists` for `MOVE`, indicating whether the
-/// existing destination is a directory.
+/// existing destination resolves to a directory (following symlinks) and
+/// should be treated as a directory container.
 pub const DESTINATION_IS_DIR_HEADER: &str = "x-dufs-destination-is-dir";
+
+/// Response header on `destination-exists` for `MOVE`, indicating whether the
+/// destination entry itself is a directory (not following symlinks), matching
+/// the type check used when overwriting.
+pub const DESTINATION_ENTRY_IS_DIR_HEADER: &str = "x-dufs-destination-entry-is-dir";
 
 /// Machine-readable reason for an error response.
 ///

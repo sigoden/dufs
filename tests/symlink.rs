@@ -38,9 +38,115 @@ fn move_file_to_directory_symlink_reports_destination_is_dir(
             .and_then(|v| v.to_str().ok()),
         Some("true")
     );
+    assert_eq!(
+        resp.headers()
+            .get("x-dufs-destination-entry-is-dir")
+            .and_then(|v| v.to_str().ok()),
+        Some("false")
+    );
     assert!(std::fs::symlink_metadata(server.path().join("linkdir"))?.is_symlink());
     assert!(server.path().join("test.txt").is_file());
 
+    Ok(())
+}
+
+/// Two directory symlink entries can replace each other because the overwrite
+/// type check compares the link entries themselves, not their resolved targets.
+#[cfg(unix)]
+#[rstest]
+fn move_directory_symlink_onto_directory_symlink_replaces_entry(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir(server.path().join("real-src"))?;
+    std::fs::create_dir(server.path().join("real-dst"))?;
+    symlink_dir("real-src", server.path().join("src-link"))?;
+    symlink_dir("real-dst", server.path().join("dst-link"))?;
+
+    let resp = fetch!(b"MOVE", format!("{}src-link", server.url()))
+        .header("Destination", format!("{}dst-link", server.url()))
+        .header("Overwrite", "F")
+        .send()?;
+    assert_eq!(resp.status(), 412);
+    assert_eq!(
+        resp.headers().get("x-dufs-error-code").unwrap(),
+        "destination-exists"
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-dufs-destination-is-dir")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-dufs-destination-entry-is-dir")
+            .and_then(|v| v.to_str().ok()),
+        Some("false")
+    );
+
+    let resp = fetch!(b"MOVE", format!("{}src-link", server.url()))
+        .header("Destination", format!("{}dst-link", server.url()))
+        .header("Overwrite", "T")
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    assert!(std::fs::symlink_metadata(server.path().join("src-link")).is_err());
+    assert_eq!(
+        std::fs::read_link(server.path().join("dst-link"))?,
+        std::path::PathBuf::from("real-src")
+    );
+    assert!(server.path().join("real-src").is_dir());
+    assert!(server.path().join("real-dst").is_dir());
+    Ok(())
+}
+
+/// A real directory cannot replace a directory symlink entry, so the conflict
+/// response must report the entry type separately from its resolved target.
+#[cfg(unix)]
+#[rstest]
+fn move_directory_onto_directory_symlink_rejected(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir(server.path().join("srcdir"))?;
+    std::fs::write(server.path().join("srcdir/file.txt"), "DATA")?;
+    std::fs::create_dir(server.path().join("realdir"))?;
+    symlink_dir("realdir", server.path().join("linkdir"))?;
+
+    let resp = fetch!(b"MOVE", format!("{}srcdir", server.url()))
+        .header("Destination", format!("{}linkdir", server.url()))
+        .header("Overwrite", "F")
+        .send()?;
+    assert_eq!(resp.status(), 412);
+    assert_eq!(
+        resp.headers()
+            .get("x-dufs-destination-is-dir")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-dufs-destination-entry-is-dir")
+            .and_then(|v| v.to_str().ok()),
+        Some("false")
+    );
+
+    let resp = fetch!(b"MOVE", format!("{}srcdir", server.url()))
+        .header("Destination", format!("{}linkdir", server.url()))
+        .header("Overwrite", "T")
+        .send()?;
+    assert_eq!(resp.status(), 400);
+    assert_eq!(
+        resp.headers().get("x-dufs-error-code").unwrap(),
+        "invalid-destination"
+    );
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("srcdir/file.txt"))?,
+        "DATA"
+    );
+    assert!(std::fs::symlink_metadata(server.path().join("linkdir"))?.is_symlink());
+    assert_eq!(
+        std::fs::read_link(server.path().join("linkdir"))?,
+        std::path::PathBuf::from("realdir")
+    );
     Ok(())
 }
 

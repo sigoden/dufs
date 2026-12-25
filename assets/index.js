@@ -1113,11 +1113,11 @@ async function doMovePath(fileUrl, sourceIsDir) {
           appended = true;
           continue;
         }
-        if (sourceIsDir !== err.destinationIsDir) {
+        if (sourceIsDir !== err.destinationEntryIsDir) {
           alert(`Cannot move \`${filePath}\` to \`${targetPath}\`: source and destination types do not match`);
           return;
         }
-        if (!confirm(err.destinationIsDir ? "Override existing directory?" : "Override existing file?")) {
+        if (!confirm(err.destinationEntryIsDir ? "Override existing directory?" : "Override existing file?")) {
           return;
         }
         const res2 = await fetch(fileUrl, {
@@ -1381,6 +1381,7 @@ async function assertResOK(res) {
     const err = new Error(text || status);
     err.code = res.headers.get("x-dufs-error-code");
     err.destinationIsDir = res.headers.get("x-dufs-destination-is-dir") === "true";
+    err.destinationEntryIsDir = res.headers.get("x-dufs-destination-entry-is-dir") === "true";
     throw err;
   }
 }
