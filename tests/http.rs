@@ -248,7 +248,37 @@ fn head_dir_search(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
         resp.headers().get("content-type").unwrap(),
         "text/html; charset=utf-8"
     );
+    assert!(resp.headers().get("x-dufs-search-truncated").is_none());
     assert_eq!(resp.text()?, "");
+    Ok(())
+}
+
+#[rstest]
+fn head_dynamic_dir_omits_content_length(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    for suffix in ["", "?simple", "?json", "?noscript", "?q=test.html"] {
+        let url = format!("{}{}", server.url(), suffix);
+        let get = fetch!(b"GET", &url).send()?;
+        assert_eq!(get.status(), 200);
+        assert!(
+            get.headers().contains_key("content-length"),
+            "GET {suffix} should have Content-Length"
+        );
+        let get_content_type = get.headers().get("content-type").cloned();
+
+        // HEAD does not list/search the directory, so it cannot know the GET
+        // body length and must not advertise a mismatched Content-Length.
+        let head = fetch!(b"HEAD", &url).send()?;
+        assert_eq!(head.status(), 200);
+        assert!(
+            !head.headers().contains_key("content-length"),
+            "HEAD {suffix} should not have Content-Length"
+        );
+        assert_eq!(
+            head.headers().get("content-type").cloned(),
+            get_content_type
+        );
+        assert_eq!(head.text()?, "");
+    }
     Ok(())
 }
 
