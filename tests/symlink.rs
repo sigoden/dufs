@@ -12,6 +12,38 @@ use std::os::unix::fs::symlink as symlink_file;
 #[cfg(windows)]
 use std::os::windows::fs::symlink_dir;
 
+/// Moving a file to a directory symlink with `Overwrite: F` must report the
+/// destination as a directory container so the UI appends the source name
+/// instead of replacing the link entry itself.
+#[cfg(unix)]
+#[rstest]
+fn move_file_to_directory_symlink_reports_destination_is_dir(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir(server.path().join("real-dir"))?;
+    symlink_dir("real-dir", server.path().join("linkdir"))?;
+
+    let resp = fetch!(b"MOVE", format!("{}test.txt", server.url()))
+        .header("Destination", format!("{}linkdir", server.url()))
+        .header("Overwrite", "F")
+        .send()?;
+    assert_eq!(resp.status(), 412);
+    assert_eq!(
+        resp.headers().get("x-dufs-error-code").unwrap(),
+        "destination-exists"
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-dufs-destination-is-dir")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    assert!(std::fs::symlink_metadata(server.path().join("linkdir"))?.is_symlink());
+    assert!(server.path().join("test.txt").is_file());
+
+    Ok(())
+}
+
 #[rstest]
 fn default_denies_external_symlinks(server: TestServer, tmpdir: TempDir) -> Result<(), Error> {
     // Create symlink directory "foo" to point outside the root
