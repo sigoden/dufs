@@ -73,6 +73,24 @@ fn copy_overwrite_false_still_enforces_root_containment(
 
 #[cfg(unix)]
 #[rstest]
+fn listing_uses_symlink_target_metadata(server: TestServer) -> Result<(), Error> {
+    symlink_file("test.txt", server.path().join("link"))?;
+    let resp = reqwest::blocking::get(format!("{}?json", server.url()))?;
+    assert_eq!(resp.status(), 200);
+    let value: serde_json::Value = serde_json::from_str(&resp.text()?)?;
+    let paths = value["paths"].as_array().unwrap();
+    let find = |name: &str| paths.iter().find(|item| item["name"] == name).unwrap();
+    let link = find("link");
+    let target = find("test.txt");
+    assert_eq!(link["path_type"], "SymlinkFile");
+    assert_eq!(link["size"], target["size"]);
+    assert_eq!(link["mtime"], target["mtime"]);
+    assert_eq!(link["etag"], target["etag"]);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[rstest]
 fn copy_dangling_symlink_overwrite_false_reports_missing_source(
     #[with(&["-A"])] server: TestServer,
 ) -> Result<(), Error> {

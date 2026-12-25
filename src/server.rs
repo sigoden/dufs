@@ -2394,9 +2394,17 @@ impl Server {
 
     async fn to_pathitem<P: AsRef<Path>>(&self, path: P, base_path: P) -> Result<Option<PathItem>> {
         let path = path.as_ref();
-        let (meta, meta2) = tokio::join!(fs::metadata(&path), fs::symlink_metadata(&path));
-        let (meta, meta2) = (meta?, meta2?);
-        let is_symlink = meta2.is_symlink();
+        // Fetch the target metadata only for links, in the same blocking task.
+        let entry = path.to_path_buf();
+        let (meta, is_symlink) = tokio::task::spawn_blocking(move || {
+            let meta = entry.symlink_metadata()?;
+            if meta.is_symlink() {
+                entry.metadata().map(|target| (target, true))
+            } else {
+                Ok((meta, false))
+            }
+        })
+        .await??;
         if !self.args.external_symlinks && is_symlink && !self.is_root_contained(path).await {
             return Ok(None);
         }
