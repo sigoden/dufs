@@ -91,8 +91,9 @@ enum RootGuardMode {
     /// COPY sources: an unresolvable final symlink is still a directory entry
     /// inside its containing directory.
     CopyEntry,
-    /// MOVE/DELETE: a final symlink is operated on as an entry regardless of
-    /// where it points, so only the containing directory must be contained.
+    /// MOVE/DELETE/MKCOL: a final symlink is operated on as an entry
+    /// regardless of where it points, so only the containing directory must be
+    /// contained.
     FinalSymlinkEntry,
 }
 
@@ -366,7 +367,7 @@ impl Server {
         let render_try_index = self.args.render_try_index;
 
         let guard_root = match method.as_str() {
-            "MOVE" | "DELETE" => {
+            "MOVE" | "DELETE" | "MKCOL" => {
                 self.guard_root_contained(path, RootGuardMode::FinalSymlinkEntry)
                     .await
             }
@@ -1689,8 +1690,15 @@ impl Server {
                 .respond_with(res, "Forbidden: source and destination are the same");
             return Ok(());
         }
-        if fs::metadata(path).await.is_err() {
-            status_not_found(res);
+        let src_meta = match fs::metadata(path).await {
+            Ok(meta) => meta,
+            Err(_) => {
+                status_not_found(res);
+                return Ok(());
+            }
+        };
+        if src_meta.is_dir() {
+            DufsErrorCode::IsADirectory.respond(res);
             return Ok(());
         }
         if self
@@ -1704,23 +1712,53 @@ impl Server {
             DufsErrorCode::DestinationExists.respond(res);
             return Ok(());
         }
+        // Writing through a directory (including a symlink to one) fails with
+        // EISDIR inside fs::copy. Report it as an invalid destination instead
+        // of a server error.
+        if overwrite
+            && fs::metadata(&dest.path)
+                .await
+                .map(|meta| meta.is_dir())
+                .unwrap_or(false)
+        {
+            DufsErrorCode::InvalidDestination.respond(res);
+            return Ok(());
+        }
         ensure_path_parent(&dest.path).await?;
 
-        if self.args.allow_delete && overwrite {
-            fs::copy(path, &dest.path).await?;
+        let result = if self.args.allow_delete && overwrite {
+            fs::copy(path, &dest.path).await.map(|_| ())
         } else {
-            match copy_new_file(path, &dest.path).await {
-                Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    if overwrite {
-                        DufsErrorCode::DeleteDisabled.respond(res);
-                    } else {
-                        DufsErrorCode::DestinationExists.respond(res);
-                    }
-                    return Ok(());
+            copy_new_file(path, &dest.path).await
+        };
+        match result {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                if overwrite {
+                    DufsErrorCode::DeleteDisabled.respond(res);
+                } else {
+                    DufsErrorCode::DestinationExists.respond(res);
                 }
-                Err(err) => return Err(err.into()),
+                return Ok(());
             }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::IsADirectory | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                if fs::metadata(path)
+                    .await
+                    .map(|meta| meta.is_dir())
+                    .unwrap_or(false)
+                {
+                    DufsErrorCode::IsADirectory.respond(res);
+                } else {
+                    DufsErrorCode::InvalidDestination.respond(res);
+                }
+                return Ok(());
+            }
+            Err(err) => return Err(err.into()),
         }
 
         status_no_content(res);
@@ -1822,6 +1860,14 @@ impl Server {
                 return Ok(());
             }
         }
+        // Renaming a directory into itself fails with EINVAL after creating
+        // any missing destination parents. Reject it before touching the
+        // filesystem so a bad destination leaves the source tree unchanged.
+        if src_is_dir && !dest.case_rename && dest.path.starts_with(path) {
+            DufsErrorCode::Conflict
+                .respond_with(res, "Conflict: destination is inside the source directory");
+            return Ok(());
+        }
 
         ensure_path_parent(&dest.path).await?;
 
@@ -1846,6 +1892,10 @@ impl Server {
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 DufsErrorCode::Conflict.respond(res);
+                return Ok(());
+            }
+            Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
+                DufsErrorCode::Conflict.respond_with(res, "Conflict: invalid destination");
                 return Ok(());
             }
             Err(err) => return Err(err.into()),

@@ -1069,13 +1069,28 @@ fn dangling_symlink_target_dependent_methods(
 #[cfg(unix)]
 #[rstest]
 fn mkcol_on_symlink_loop_rejected(
-    #[with(&["--external-symlinks", "--allow-upload"])] server: TestServer,
+    #[with(&["--allow-upload"])] server: TestServer,
 ) -> Result<(), Error> {
     symlink_file("loop", server.path().join("loop"))?;
 
     let resp = fetch!(b"MKCOL", format!("{}loop", server.url())).send()?;
     assert_eq!(resp.status(), 405);
     assert!(std::fs::symlink_metadata(server.path().join("loop"))?.is_symlink());
+    Ok(())
+}
+
+/// A dangling symlink is still an existing final entry in the default
+/// configuration; MKCOL must not dereference it into a missing path.
+#[cfg(unix)]
+#[rstest]
+fn mkcol_on_dangling_symlink_rejected(
+    #[with(&["--allow-upload"])] server: TestServer,
+) -> Result<(), Error> {
+    symlink_file("missing", server.path().join("broken"))?;
+
+    let resp = fetch!(b"MKCOL", format!("{}broken", server.url())).send()?;
+    assert_eq!(resp.status(), 405);
+    assert!(std::fs::symlink_metadata(server.path().join("broken"))?.is_symlink());
     Ok(())
 }
 

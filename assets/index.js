@@ -1072,18 +1072,24 @@ async function movePath(index) {
   }
 }
 
+function normalizeMovePath(path) {
+  const trimmed = path.replace(/\/+$/, "");
+  return trimmed || "/";
+}
+
 async function doMovePath(fileUrl, sourceIsDir) {
   const fileUrlObj = new URL(fileUrl);
 
   const prefix = DATA.uri_prefix.slice(0, -1);
 
-  const filePath = decodeURIComponent(fileUrlObj.pathname.slice(prefix.length));
+  const filePath = normalizeMovePath(decodeURIComponent(fileUrlObj.pathname.slice(prefix.length)));
 
   let newPath = prompt("Enter new path", filePath);
   if (!newPath) return;
   if (!newPath.startsWith("/")) {
     newPath = filePath.slice(0, filePath.lastIndexOf("/") + 1) + newPath;
   }
+  newPath = normalizeMovePath(newPath);
   if (filePath === newPath) return;
   const encodePath = path => path.split("/").map(encodeURIComponent).join("/");
   const sourceName = filePath.split("/").pop();
@@ -1108,6 +1114,7 @@ async function doMovePath(fileUrl, sourceIsDir) {
         if (err.code !== "destination-exists") throw err;
         if (err.destinationIsDir && !appended) {
           targetPath = targetPath.endsWith("/") ? `${targetPath}${sourceName}` : `${targetPath}/${sourceName}`;
+          targetPath = normalizeMovePath(targetPath);
           if (filePath === targetPath) return;
           targetUrl = fileUrlObj.origin + prefix + encodePath(targetPath);
           appended = true;

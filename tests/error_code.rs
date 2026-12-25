@@ -231,6 +231,79 @@ fn move_file_onto_directory(#[with(&["-A"])] server: TestServer) -> Result<(), E
 }
 
 #[rstest]
+fn copy_file_onto_directory(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    let resp = fetch!(b"COPY", format!("{}test.txt", server.url()))
+        .header("Destination", format!("{}dir1/", server.url()))
+        .header("Overwrite", "T")
+        .send()?;
+    assert_eq!(resp.status(), 400);
+    assert_eq!(error_code(&resp), Some("invalid-destination"));
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("test.txt"))?,
+        "This is test.txt"
+    );
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("dir1/index.html"))?,
+        "This is dir1/index.html"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[rstest]
+fn copy_file_onto_directory_symlink(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    std::fs::create_dir(server.path().join("real-dir"))?;
+    std::os::unix::fs::symlink("real-dir", server.path().join("dirlink"))?;
+
+    let resp = fetch!(b"COPY", format!("{}test.txt", server.url()))
+        .header("Destination", format!("{}dirlink", server.url()))
+        .header("Overwrite", "T")
+        .send()?;
+    assert_eq!(resp.status(), 400);
+    assert_eq!(error_code(&resp), Some("invalid-destination"));
+    assert!(std::fs::symlink_metadata(server.path().join("dirlink"))?.is_symlink());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[rstest]
+fn copy_directory_symlink_source(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    std::fs::create_dir(server.path().join("target-dir"))?;
+    std::os::unix::fs::symlink("target-dir", server.path().join("dirlink"))?;
+
+    let resp = fetch!(b"COPY", format!("{}dirlink", server.url()))
+        .header("Destination", format!("{}copied", server.url()))
+        .header("Overwrite", "T")
+        .send()?;
+    assert_eq!(resp.status(), 403);
+    assert_eq!(error_code(&resp), Some("is-a-directory"));
+    assert!(!server.path().join("copied").exists());
+    Ok(())
+}
+
+#[rstest]
+fn move_directory_into_itself(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    let resp = fetch!(b"MOVE", format!("{}dir1", server.url()))
+        .header("Destination", format!("{}dir1/nested", server.url()))
+        .header("Overwrite", "F")
+        .send()?;
+    assert_eq!(resp.status(), 409);
+    assert_eq!(error_code(&resp), Some("conflict"));
+    assert!(server.path().join("dir1/index.html").is_file());
+    assert!(!server.path().join("dir1/nested").exists());
+
+    let resp = fetch!(b"MOVE", format!("{}dir1", server.url()))
+        .header("Destination", format!("{}dir1/new/nested", server.url()))
+        .header("Overwrite", "T")
+        .send()?;
+    assert_eq!(resp.status(), 409);
+    assert_eq!(error_code(&resp), Some("conflict"));
+    assert!(server.path().join("dir1/index.html").is_file());
+    assert!(!server.path().join("dir1/new").exists());
+    Ok(())
+}
+
+#[rstest]
 fn move_directory_onto_non_empty_directory(
     #[with(&["-A"])] server: TestServer,
 ) -> Result<(), Error> {
