@@ -78,6 +78,33 @@ enum FsPathResolution {
     Invalid,
 }
 
+#[derive(Clone, Copy)]
+enum ServedAs {
+    Resource,
+    DirectoryIndex,
+    SpaFallback,
+}
+
+impl ServedAs {
+    fn as_str(self) -> &'static str {
+        match self {
+            ServedAs::Resource => "resource",
+            ServedAs::DirectoryIndex => "directory-index",
+            ServedAs::SpaFallback => "spa-fallback",
+        }
+    }
+}
+
+fn set_served_as(res: &mut Response, served_as: ServedAs) {
+    let status = res.status();
+    if status.is_success() || status == StatusCode::NOT_MODIFIED {
+        res.headers_mut().insert(
+            "x-dufs-served-as",
+            HeaderValue::from_static(served_as.as_str()),
+        );
+    }
+}
+
 struct DestPath {
     path: PathBuf,
     case_rename: bool,
@@ -401,6 +428,7 @@ impl Server {
                                 &mut res,
                             )
                             .await?;
+                            set_served_as(&mut res, ServedAs::Resource);
                         } else if allow_search && query_params.contains_key("q") {
                             self.handle_search_dir(
                                 path,
@@ -411,6 +439,7 @@ impl Server {
                                 &mut res,
                             )
                             .await?;
+                            set_served_as(&mut res, ServedAs::Resource);
                         } else {
                             self.handle_render_index(
                                 path,
@@ -441,6 +470,7 @@ impl Server {
                         }
                         self.handle_zip_dir(path, head_only, user.clone(), access_paths, &mut res)
                             .await?;
+                        set_served_as(&mut res, ServedAs::Resource);
                     } else if allow_search && query_params.contains_key("q") {
                         self.handle_search_dir(
                             path,
@@ -451,6 +481,7 @@ impl Server {
                             &mut res,
                         )
                         .await?;
+                        set_served_as(&mut res, ServedAs::Resource);
                     } else {
                         self.handle_ls_dir(
                             path,
@@ -462,6 +493,7 @@ impl Server {
                             &mut res,
                         )
                         .await?;
+                        set_served_as(&mut res, ServedAs::Resource);
                     }
                 } else if is_file {
                     if access_paths.perm().indexonly() {
@@ -475,6 +507,7 @@ impl Server {
                             &mut res,
                         )
                         .await?;
+                        set_served_as(&mut res, ServedAs::Resource);
                     } else if has_query_flag(&query_params, "edit") {
                         self.handle_edit_file(
                             path,
@@ -485,6 +518,7 @@ impl Server {
                             &mut res,
                         )
                         .await?;
+                        set_served_as(&mut res, ServedAs::Resource);
                     } else if has_query_flag(&query_params, "view") {
                         self.handle_edit_file(
                             path,
@@ -495,15 +529,18 @@ impl Server {
                             &mut res,
                         )
                         .await?;
+                        set_served_as(&mut res, ServedAs::Resource);
                     } else if has_query_flag(&query_params, "hash") {
                         if self.args.allow_hash {
                             self.handle_hash_file(path, head_only, &mut res).await?;
+                            set_served_as(&mut res, ServedAs::Resource);
                         } else {
                             DufsErrorCode::HashDisabled.respond(&mut res);
                         }
                     } else {
                         self.handle_send_file(path, headers, head_only, &mut res)
                             .await?;
+                        set_served_as(&mut res, ServedAs::Resource);
                     }
                 } else if entry_miss
                     && has_query_flag(&query_params, "edit")
@@ -515,6 +552,7 @@ impl Server {
                     } else {
                         self.handle_new_file(path, head_only, user, &access_paths, &mut res)
                             .await?;
+                        set_served_as(&mut res, ServedAs::Resource);
                     }
                 } else if render_spa {
                     self.handle_render_spa(path, &query_params, headers, head_only, user, &mut res)
@@ -530,6 +568,7 @@ impl Server {
                         &mut res,
                     )
                     .await?;
+                    set_served_as(&mut res, ServedAs::Resource);
                 } else {
                     self.handle_not_found(&query_params, head_only, &mut res)
                         .await?;
@@ -1056,9 +1095,11 @@ impl Server {
         if index_readable {
             self.handle_send_file(&index_path, headers, head_only, res)
                 .await?;
+            set_served_as(res, ServedAs::DirectoryIndex);
         } else if self.args.render_try_index {
             self.handle_ls_dir(path, true, query_params, head_only, user, access_paths, res)
                 .await?;
+            set_served_as(res, ServedAs::Resource);
         } else {
             self.handle_not_found(query_params, head_only, res).await?;
         }
@@ -1126,6 +1167,7 @@ impl Server {
             {
                 self.handle_send_file(&index_path, headers, head_only, res)
                     .await?;
+                set_served_as(res, ServedAs::SpaFallback);
                 return Ok(());
             }
         }

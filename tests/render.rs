@@ -235,3 +235,60 @@ fn render_spa_propfind_missing_file(#[case] render_args: &[&str]) -> Result<(), 
     assert_eq!(resp.status(), 207);
     Ok(())
 }
+
+#[rstest]
+#[case(&["--render-index"], "/", Some("directory-index"))]
+#[case(&["--render-index"], "/index.html", Some("resource"))]
+#[case(&["--render-index"], "/test.txt", Some("resource"))]
+#[case(&["--render-index"], "/dir-no-index/", None)]
+#[case(&["--render-try-index"], "/dir1/", Some("directory-index"))]
+#[case(&["--render-try-index"], "/dir-no-index/", Some("resource"))]
+#[case(&["--render-spa"], "/", Some("directory-index"))]
+#[case(&["--render-spa"], "/index.html", Some("resource"))]
+#[case(&["--render-spa"], "/missing-route", Some("spa-fallback"))]
+#[case(&["--render-spa"], "/missing-route.js", None)]
+#[case(&[], "/", Some("resource"))]
+#[case(&[], "/test.txt", Some("resource"))]
+#[case(&[], "/missing", None)]
+fn served_as_header(
+    #[case] args: &[&str],
+    #[case] path: &str,
+    #[case] expected: Option<&str>,
+) -> Result<(), Error> {
+    let server = server(args);
+    let url = format!("{}{}", server.url(), path);
+    let client = reqwest::blocking::Client::new();
+    for method in ["GET", "HEAD"] {
+        let resp = client
+            .request(reqwest::Method::from_bytes(method.as_bytes())?, &url)
+            .send()?;
+        let actual = resp
+            .headers()
+            .get("x-dufs-served-as")
+            .map(|value| value.to_str().unwrap());
+        assert_eq!(actual, expected, "{method} {path}");
+    }
+    Ok(())
+}
+
+#[rstest]
+fn served_as_header_on_not_modified(
+    #[with(&["--render-index"])] server: TestServer,
+) -> Result<(), Error> {
+    let url = format!("{}dir1/", server.url());
+    let resp = reqwest::blocking::get(&url)?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-dufs-served-as").unwrap(),
+        "directory-index"
+    );
+    let etag = resp.headers().get("etag").unwrap().clone();
+
+    let resp = fetch!(b"GET", &url).header("If-None-Match", etag).send()?;
+    assert_eq!(resp.status(), 304);
+    assert_eq!(
+        resp.headers().get("x-dufs-served-as").unwrap(),
+        "directory-index"
+    );
+    Ok(())
+}
