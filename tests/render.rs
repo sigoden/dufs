@@ -40,6 +40,18 @@ fn render_try_index2(#[with(&["--render-try-index"])] server: TestServer) -> Res
 }
 
 #[rstest]
+fn head_render_try_index_fallback_omits_content_length(
+    #[with(&["--render-try-index"])] server: TestServer,
+) -> Result<(), Error> {
+    let url = format!("{}{}", server.url(), DIR_NO_INDEX);
+    let resp = fetch!(b"HEAD", &url).send()?;
+    assert_eq!(resp.status(), 200);
+    assert!(!resp.headers().contains_key("content-length"));
+    assert_eq!(resp.text()?, "");
+    Ok(())
+}
+
+#[rstest]
 fn render_try_index3(
     #[with(&["--render-try-index", "--allow-archive"])] server: TestServer,
 ) -> Result<(), Error> {

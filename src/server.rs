@@ -1996,12 +1996,15 @@ impl Server {
                 .join("");
             res.headers_mut()
                 .typed_insert(ContentType::from(mime_guess::mime::TEXT_HTML_UTF_8));
+            if head_only {
+                // HEAD skips listing/search, so the generated output does not
+                // represent the GET body. Omit Content-Length instead of
+                // advertising a mismatched one.
+                return Ok(());
+            }
             res.headers_mut()
                 .typed_insert(ContentLength(output.len() as u64));
             *res.body_mut() = body_full(output);
-            if head_only {
-                return Ok(());
-            }
             return Ok(());
         }
         let href = format!(
@@ -2045,16 +2048,19 @@ impl Server {
                 .replace("__INDEX_DATA__", &index_data)
         };
         res.headers_mut()
-            .typed_insert(ContentLength(output.len() as u64));
-        res.headers_mut()
             .typed_insert(CacheControl::new().with_no_cache());
         res.headers_mut().insert(
             "x-content-type-options",
             HeaderValue::from_static("nosniff"),
         );
         if head_only {
+            // HEAD skips listing/search, so the generated output does not
+            // represent the GET body. Omit Content-Length instead of
+            // advertising a mismatched one.
             return Ok(());
         }
+        res.headers_mut()
+            .typed_insert(ContentLength(output.len() as u64));
         *res.body_mut() = body_full(output);
         Ok(())
     }
