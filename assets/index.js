@@ -1236,11 +1236,15 @@ async function createFile(name) {
   try {
     await checkAuth();
     const res = await fetch(url, {
-      method: "HEAD",
+      method: "PROPFIND",
+      headers: { Depth: "0" },
     });
-    if (res.status === 200) {
+    if (res.status === 207) {
       alert(`Cannot create file \`${name}\`: it already exists`);
       return;
+    }
+    if (res.status !== 404) {
+      await assertResOK(res);
     }
     const editorRes = await fetch(`${url}?edit&new`, {
       method: "HEAD",

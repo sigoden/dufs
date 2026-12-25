@@ -202,3 +202,24 @@ fn render_index_explicit_grant(
     assert_eq!(resp.text()?, "This is index.html");
     Ok(())
 }
+
+#[rstest]
+#[case(&["--render-spa"])]
+#[case(&["--render-spa", "--render-try-index"])]
+fn render_spa_propfind_missing_file(#[case] render_args: &[&str]) -> Result<(), Error> {
+    let server = server(render_args);
+    let url = format!("{}Makefile", server.url());
+
+    // GET falls back to the SPA index, but PROPFIND reports the missing entry.
+    let resp = reqwest::blocking::get(&url)?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text()?, "This is index.html");
+
+    let resp = fetch!(b"PROPFIND", &url).header("Depth", "0").send()?;
+    assert_eq!(resp.status(), 404);
+
+    std::fs::write(server.path().join("Makefile"), "")?;
+    let resp = fetch!(b"PROPFIND", &url).header("Depth", "0").send()?;
+    assert_eq!(resp.status(), 207);
+    Ok(())
+}
