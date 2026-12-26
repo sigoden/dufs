@@ -1139,8 +1139,9 @@ where
         where
             S: serde::de::SeqAccess<'de>,
         {
-            let addrs: Vec<&'de str> =
+            let addrs: Vec<String> =
                 Deserialize::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))?;
+            let addrs: Vec<&str> = addrs.iter().map(String::as_str).collect();
             BindAddr::parse_addrs(&addrs).map_err(serde::de::Error::custom)
         }
     }
@@ -1183,7 +1184,9 @@ fn deserialize_access_control<'de, D>(deserializer: D) -> Result<AccessControl, 
 where
     D: Deserializer<'de>,
 {
-    let rules: Vec<&str> = Vec::deserialize(deserializer)?;
+    // Owned: YAML strings with escapes cannot be borrowed
+    let rules: Vec<String> = Vec::deserialize(deserializer)?;
+    let rules: Vec<&str> = rules.iter().map(String::as_str).collect();
     AccessControl::new(&rules).map_err(serde::de::Error::custom)
 }
 
@@ -1343,6 +1346,31 @@ hidden:
             ]
         );
         assert_eq!(args.hidden, ["tmp", "*.log", "*.lock"]);
+    }
+
+    #[test]
+    fn test_args_from_config_file_escaped_strings() {
+        let tmpdir = assert_fs::TempDir::new().unwrap();
+        let config_file = tmpdir.child("config.yaml");
+        let contents = r#"
+bind:
+  - "127\x2E0.0.1"
+auth:
+  - 'admin:it''s@/:rw'
+  - "user:a\\b@/"
+"#;
+        config_file.write_str(contents).unwrap();
+
+        let cli = build_cli();
+        let matches = cli
+            .try_get_matches_from(vec!["", "-c", &config_file.to_string_lossy()])
+            .unwrap();
+        let args = Args::parse(matches).unwrap();
+        assert_eq!(
+            args.addrs,
+            vec![BindAddr::IpAddr("127.0.0.1".parse().unwrap())]
+        );
+        assert!(args.auth.has_users());
     }
 
     #[test]
