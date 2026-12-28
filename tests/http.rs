@@ -158,43 +158,79 @@ fn get_dir_zip_keeps_directories(
 
 #[cfg(unix)]
 #[rstest]
-fn get_dir_zip_sanitizes_portable_names(
+fn get_dir_zip_preserves_names(
     #[with(&["-A", "--allow-archive"])] server: TestServer,
 ) -> Result<(), Error> {
-    use std::collections::HashSet;
+    use std::collections::HashMap;
+    use std::io::Read;
 
-    for (name, content) in [
-        ("normal.txt", "normal"),
-        ("a\\b.txt", "backslash"),
-        ("a:b", "colon"),
-        ("trail.", "dot"),
-        ("CON", "device"),
-        ("foo", "lower"),
-        ("FOO", "upper"),
-        ("café", "nfc"),
-        ("cafe\u{301}", "nfd"),
-    ] {
-        std::fs::write(server.path().join(name), content)?;
+    fn collect_entries(
+        path: &std::path::Path,
+        root: &std::path::Path,
+        entries: &mut HashMap<String, String>,
+    ) -> Result<(), Error> {
+        for entry in std::fs::read_dir(path)? {
+            let path = entry?.path();
+            let relative = path
+                .strip_prefix(root)?
+                .to_str()
+                .unwrap()
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            if path.is_dir() {
+                entries.insert(format!("{relative}/"), String::new());
+                collect_entries(&path, root, entries)?;
+            } else {
+                let content = std::fs::read_to_string(&path)?;
+                entries.insert(relative, content);
+            }
+        }
+        Ok(())
     }
 
-    let resp = reqwest::blocking::get(format!("{}?zip", server.url()))?;
+    let dir = server.path().join("names");
+    std::fs::create_dir_all(dir.join(".config"))?;
+    // Keep names that collide on case-insensitive or normalization-insensitive
+    // filesystems in separate directories so each one exists as its own entry.
+    let files = [
+        (".gitignore", "gitignore"),
+        (".hidden", "hidden"),
+        ("100%", "percent"),
+        ("trail.", "trailing-dot"),
+        ("CON", "device"),
+        ("case-lower/foo", "lower"),
+        ("case-upper/FOO", "upper"),
+        ("unicode-nfc/café", "nfc"),
+        ("unicode-nfd/cafe\u{301}", "nfd"),
+        ("line\nbreak", "control"),
+        (".config/settings.json", "{}"),
+    ];
+    for (name, content) in files {
+        let path = dir.join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, content)?;
+    }
+
+    let resp = reqwest::blocking::get(format!("{}names/?zip", server.url()))?;
     assert_eq!(resp.status(), 200);
     let bytes = resp.bytes()?;
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
-    let mut keys = HashSet::new();
+    let mut entries = HashMap::new();
     for index in 0..archive.len() {
-        let name = archive.by_index(index)?.name()?.to_string();
-        let name = name.trim_end_matches('/');
-        assert!(!name.contains('\\'), "raw backslash in `{name}`");
-        assert!(!name.contains(':'), "colon in `{name}`");
-        assert!(!name.ends_with('.'), "trailing dot in `{name}`");
-        let upper = name.to_ascii_uppercase();
+        let mut entry = archive.by_index(index)?;
+        let name = entry.name()?.to_string();
+        let mut content = String::new();
+        entry.read_to_string(&mut content)?;
         assert!(
-            !matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL"),
-            "reserved device name `{name}`"
+            entries.insert(name.clone(), content).is_none(),
+            "duplicate `{name}`"
         );
-        assert!(keys.insert(name.to_lowercase()), "duplicate name `{name}`");
     }
+
+    let mut expected = HashMap::new();
+    collect_entries(&dir, &dir, &mut expected)?;
+    assert_eq!(entries, expected);
     Ok(())
 }
 

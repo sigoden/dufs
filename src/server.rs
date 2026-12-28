@@ -14,7 +14,7 @@ use crate::path_utils::{
 use crate::utils::{
     contains_ntfs_stream_syntax, decode_uri, encode_uri, get_file_name, glob,
     is_valid_new_component, join_within, names_case_equivalent, parse_range, to_last_modified,
-    try_get_file_name, ArchivePathMapper,
+    try_get_file_name,
 };
 use crate::Args;
 
@@ -2923,12 +2923,11 @@ async fn zip_dir<W: AsyncWrite + Unpin>(
     );
     pin_mut!(entries);
     let mut zip = ZipWriter::new(&mut *writer).with_compression_level(compression);
-    let mut names = ArchivePathMapper::new();
     while let Some(item) = futures_util::StreamExt::next(&mut entries).await {
         let DirEntryStreamItem::Entry(zip_path) = item else {
             break;
         };
-        let relative = match zip_path
+        let filename = match zip_path
             .strip_prefix(dir)
             .ok()
             .and_then(|v| v.to_str())
@@ -2943,12 +2942,7 @@ async fn zip_dir<W: AsyncWrite + Unpin>(
             Ok(v) => v,
             Err(_) => continue,
         };
-        let is_dir = meta.is_dir();
-        let filename = names.map_entry(&relative, is_dir);
-        if filename.is_empty() {
-            continue;
-        }
-        if is_dir {
+        if meta.is_dir() {
             let options = EntryOptions::from_path_following(&zip_path).await?;
             zip.add_directory(&filename, &options).await?;
         } else {
