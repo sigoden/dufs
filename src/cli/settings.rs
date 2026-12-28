@@ -211,87 +211,52 @@ pub(crate) fn apply_setting(args: &mut Args, setting: &str) -> Result<()> {
     Ok(())
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default)]
-pub(crate) struct LegacyAdvancedKeys {
-    sort: Option<serde::de::IgnoredAny>,
-    order: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "token-expiration")]
-    token_expiration: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "digest-auth-timeout")]
-    digest_auth_timeout: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "tokengen-secret")]
-    tokengen_secret: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "nonce-secret")]
-    nonce_secret: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "upload-concurrency")]
-    upload_concurrency: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "edit-max-size")]
-    edit_max_size: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "resumable-upload-min-size")]
-    resumable_upload_min_size: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "search-max-results")]
-    search_max_results: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "search-max-entries")]
-    search_max_entries: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "search-timeout")]
-    search_timeout: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "max-connections")]
-    max_connections: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "header-read-timeout")]
-    header_read_timeout: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "tls-handshake-timeout")]
-    tls_handshake_timeout: Option<serde::de::IgnoredAny>,
+macro_rules! define_legacy_advanced_keys {
+    ($($field:ident => $name:literal),+ $(,)?) => {
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        pub(crate) struct LegacyAdvancedKeys {
+            $(
+                #[serde(rename = $name)]
+                $field: Option<serde::de::IgnoredAny>,
+            )+
+        }
+
+        impl LegacyAdvancedKeys {
+            fn present_keys(&self) -> Vec<&'static str> {
+                let mut keys = Vec::new();
+                $(
+                    if self.$field.is_some() {
+                        keys.push($name);
+                    }
+                )+
+                keys
+            }
+        }
+    };
+}
+
+define_legacy_advanced_keys! {
+    sort => "sort",
+    order => "order",
+    token_expiration => "token-expiration",
+    digest_auth_timeout => "digest-auth-timeout",
+    tokengen_secret => "tokengen-secret",
+    nonce_secret => "nonce-secret",
+    upload_concurrency => "upload-concurrency",
+    edit_max_size => "edit-max-size",
+    resumable_upload_min_size => "resumable-upload-min-size",
+    search_max_results => "search-max-results",
+    search_max_entries => "search-max-entries",
+    search_timeout => "search-timeout",
+    max_connections => "max-connections",
+    header_read_timeout => "header-read-timeout",
+    tls_handshake_timeout => "tls-handshake-timeout",
 }
 
 pub(crate) fn check_legacy_advanced_keys(contents: &str) -> Result<()> {
     let legacy: LegacyAdvancedKeys = serde_saphyr::from_str(contents)?;
-    let mut keys = vec![];
-    if legacy.sort.is_some() {
-        keys.push("sort");
-    }
-    if legacy.order.is_some() {
-        keys.push("order");
-    }
-    if legacy.token_expiration.is_some() {
-        keys.push("token-expiration");
-    }
-    if legacy.digest_auth_timeout.is_some() {
-        keys.push("digest-auth-timeout");
-    }
-    if legacy.tokengen_secret.is_some() {
-        keys.push("tokengen-secret");
-    }
-    if legacy.nonce_secret.is_some() {
-        keys.push("nonce-secret");
-    }
-    if legacy.upload_concurrency.is_some() {
-        keys.push("upload-concurrency");
-    }
-    if legacy.edit_max_size.is_some() {
-        keys.push("edit-max-size");
-    }
-    if legacy.resumable_upload_min_size.is_some() {
-        keys.push("resumable-upload-min-size");
-    }
-    if legacy.search_max_results.is_some() {
-        keys.push("search-max-results");
-    }
-    if legacy.search_max_entries.is_some() {
-        keys.push("search-max-entries");
-    }
-    if legacy.search_timeout.is_some() {
-        keys.push("search-timeout");
-    }
-    if legacy.max_connections.is_some() {
-        keys.push("max-connections");
-    }
-    if legacy.header_read_timeout.is_some() {
-        keys.push("header-read-timeout");
-    }
-    if legacy.tls_handshake_timeout.is_some() {
-        keys.push("tls-handshake-timeout");
-    }
+    let keys = legacy.present_keys();
     if !keys.is_empty() {
         bail!(
             "Advanced settings must be placed under `set:` in config.yaml, found top-level keys: {}",

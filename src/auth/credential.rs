@@ -20,14 +20,14 @@ pub fn www_authenticate(res: &mut Response, args: &Args, stale: bool) -> Result<
 }
 
 pub fn get_auth_user(authorization: &HeaderValue) -> Option<String> {
-    if let Some(value) = strip_prefix(authorization.as_bytes(), b"Basic ") {
+    if let Some(value) = authorization.as_bytes().strip_prefix(b"Basic ".as_slice()) {
         let value: Vec<u8> = STANDARD.decode(value).ok()?;
-        let parts: Vec<&str> = std::str::from_utf8(&value).ok()?.split(':').collect();
-        Some(parts[0].to_string())
-    } else if let Some(value) = strip_prefix(authorization.as_bytes(), b"Digest ") {
+        let user = std::str::from_utf8(&value).ok()?.split(':').next()?;
+        Some(user.to_string())
+    } else if let Some(value) = authorization.as_bytes().strip_prefix(b"Digest ".as_slice()) {
         let digest_map = to_headermap(value).ok()?;
         let username = digest_map.get(b"username".as_ref())?;
-        std::str::from_utf8(username).map(|v| v.to_string()).ok()
+        std::str::from_utf8(username).ok().map(str::to_owned)
     } else {
         None
     }
@@ -59,7 +59,7 @@ pub(crate) fn check_auth(
         request_target,
         auth_user,
         auth_pass,
-        &NonceSecret::from_str("test-nonce-secret"),
+        &NonceSecret::from("test-nonce-secret"),
         DEFAULT_DIGEST_AUTH_TIMEOUT,
     )
 }
@@ -73,7 +73,7 @@ pub(crate) fn check_auth_with_timeout(
     nonce_secret: &NonceSecret,
     digest_auth_timeout: Duration,
 ) -> AuthResult {
-    if let Some(value) = strip_prefix(authorization.as_bytes(), b"Basic ") {
+    if let Some(value) = authorization.as_bytes().strip_prefix(b"Basic ".as_slice()) {
         let Some(value) = STANDARD.decode(value).ok() else {
             return AuthResult::Invalid;
         };
@@ -100,7 +100,7 @@ pub(crate) fn check_auth_with_timeout(
         }
 
         AuthResult::Invalid
-    } else if let Some(value) = strip_prefix(authorization.as_bytes(), b"Digest ") {
+    } else if let Some(value) = authorization.as_bytes().strip_prefix(b"Digest ".as_slice()) {
         // A stored password hash is not a password. In particular it must not
         // be usable as the HA1 secret for Digest authentication.
         if auth_pass.starts_with("$6$") {
@@ -153,9 +153,8 @@ pub(crate) fn check_digest_auth(
     // `Ok(false)` means the nonce is authentic but expired. The response is
     // still verified below so an expired nonce can be answered with
     // `stale=true` instead of forcing the client to prompt the user again.
-    let nonce_valid = match validate_nonce(nonce, nonce_secret, digest_auth_timeout) {
-        Ok(v) => v,
-        Err(_) => return Some(AuthResult::Invalid),
+    let Ok(nonce_valid) = validate_nonce(nonce, nonce_secret, digest_auth_timeout) else {
+        return Some(AuthResult::Invalid);
     };
 
     let mut h = Context::new();
@@ -205,18 +204,6 @@ pub(crate) fn check_digest_auth(
     }
 
     Some(AuthResult::Valid)
-}
-
-pub(crate) fn strip_prefix<'a>(search: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
-    let l = prefix.len();
-    if search.len() < l {
-        return None;
-    }
-    if &search[..l] == prefix {
-        Some(&search[l..])
-    } else {
-        None
-    }
 }
 
 pub(crate) fn to_headermap(header: &[u8]) -> Result<HashMap<&[u8], &[u8]>, ()> {

@@ -6,7 +6,7 @@
 pub(crate) const MAX_RANGES: usize = 32;
 
 pub fn parse_range(range: &str, size: u64) -> Option<Vec<(u64, u64)>> {
-    parse_ranges(range, size, true)
+    parse_ranges(range, size, RangeParseMode::SkipUnsatisfiable)
 }
 
 /// Parse a range set where every range has to be satisfiable.
@@ -15,14 +15,16 @@ pub fn parse_range(range: &str, size: u64) -> Option<Vec<(u64, u64)>> {
 /// others, so reject the header as a whole if any range is out of bounds
 /// instead of silently ignoring it.
 pub fn parse_range_strict(range: &str, size: u64) -> Option<Vec<(u64, u64)>> {
-    parse_ranges(range, size, false)
+    parse_ranges(range, size, RangeParseMode::RequireSatisfiable)
 }
 
-pub(crate) fn parse_ranges(
-    range: &str,
-    size: u64,
-    skip_unsatisfiable: bool,
-) -> Option<Vec<(u64, u64)>> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RangeParseMode {
+    SkipUnsatisfiable,
+    RequireSatisfiable,
+}
+
+fn parse_ranges(range: &str, size: u64, mode: RangeParseMode) -> Option<Vec<(u64, u64)>> {
     let (unit, ranges) = range.split_once('=')?;
     if unit != "bytes" {
         return None;
@@ -35,20 +37,20 @@ pub(crate) fn parse_ranges(
             let offset = end.parse::<u64>().ok()?;
             // A zero-length suffix range is unsatisfiable.
             if offset == 0 {
-                if skip_unsatisfiable {
-                    continue;
+                match mode {
+                    RangeParseMode::SkipUnsatisfiable => continue,
+                    RangeParseMode::RequireSatisfiable => return None,
                 }
-                return None;
             }
             // A zero-length representation has no representable byte range
             // (`size - 1` would also underflow). The file-serving path ignores
             // Range entirely for zero-length representations (RFC 9110 §14.2),
             // so this only affects callers such as X-Update-Range.
             if size == 0 {
-                if skip_unsatisfiable {
-                    continue;
+                match mode {
+                    RangeParseMode::SkipUnsatisfiable => continue,
+                    RangeParseMode::RequireSatisfiable => return None,
                 }
-                return None;
             }
             // RFC 9110 §14.1.2: a suffix longer than the representation
             // selects the whole representation.
@@ -68,10 +70,10 @@ pub(crate) fn parse_ranges(
             // its ranges is, so an unsatisfiable range is skipped rather than
             // failing the whole set.
             if start >= size {
-                if skip_unsatisfiable {
-                    continue;
+                match mode {
+                    RangeParseMode::SkipUnsatisfiable => continue,
+                    RangeParseMode::RequireSatisfiable => return None,
                 }
-                return None;
             }
             // RFC 9110 §14.1.2: clamp last-pos to size - 1
             (start, end.min(size - 1))

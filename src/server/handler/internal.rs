@@ -11,12 +11,9 @@ impl Server {
         if let Some(name) = req_path.strip_prefix(&self.assets_prefix) {
             match self.args.assets.as_ref() {
                 Some(assets_path) => {
-                    let path = match join_within(assets_path, name) {
-                        Some(path) => path,
-                        None => {
-                            status_not_found(res);
-                            return Ok(true);
-                        }
+                    let Some(path) = join_within(assets_path, name) else {
+                        status_not_found(res);
+                        return Ok(true);
                     };
                     if path.exists() {
                         self.handle_send_file(&path, headers, head_only, res)
@@ -94,12 +91,9 @@ impl Server {
         head_only: bool,
         res: &mut Response,
     ) -> Result<()> {
-        let user = match user {
-            Some(user) => user,
-            None => {
-                self.auth_reject(res, false)?;
-                return Ok(());
-            }
+        let Some(user) = user else {
+            self.auth_reject(res, false)?;
+            return Ok(());
         };
         let output =
             self.args

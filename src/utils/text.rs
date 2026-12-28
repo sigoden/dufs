@@ -116,9 +116,8 @@ pub fn try_get_file_name(path: &Path) -> Result<&str> {
 }
 
 pub fn glob(pattern: &str, target: &str) -> bool {
-    let pat = match ::glob::Pattern::new(pattern) {
-        Ok(pat) => pat,
-        Err(_) => return false,
+    let Ok(pat) = ::glob::Pattern::new(pattern) else {
+        return false;
     };
     pat.matches(target)
 }

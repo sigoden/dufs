@@ -87,7 +87,7 @@ impl AccessPaths {
             if !is_valid_access_path(trimmed) {
                 return None;
             }
-            self.try_add(path, perm).ok()?;
+            self.try_add(path, perm)?;
         }
         Some(())
     }
@@ -104,7 +104,7 @@ impl AccessPaths {
         }
         self.children
             .values()
-            .any(|child| child.has_conflicting_names())
+            .any(AccessPaths::has_conflicting_names)
     }
     /// Guard `path` for `method` and return the resolved permission subtree.
     ///
@@ -188,42 +188,39 @@ impl AccessPaths {
     pub(crate) fn add(&mut self, path: &str, perm: AccessPerm) {
         let _ = self.try_add(path, perm);
     }
-    pub(crate) fn try_add(&mut self, path: &str, perm: AccessPerm) -> Result<(), ()> {
+    pub(crate) fn try_add(&mut self, path: &str, perm: AccessPerm) -> Option<()> {
         let path = path.trim_matches('/');
         if path.is_empty() {
             if self.perm != AccessPerm::IndexOnly && self.perm != perm {
-                return Err(());
+                return None;
             }
             self.perm = perm;
-            return Ok(());
+            return Some(());
         }
         let parts: Vec<&str> = path.split('/').collect();
         self.try_add_impl(&parts, perm)
     }
-    pub(crate) fn try_add_impl(&mut self, parts: &[&str], perm: AccessPerm) -> Result<(), ()> {
+    pub(crate) fn try_add_impl(&mut self, parts: &[&str], perm: AccessPerm) -> Option<()> {
         if parts.is_empty() {
             if self.perm != AccessPerm::IndexOnly && self.perm != perm {
-                return Err(());
+                return None;
             }
             self.perm = perm;
-            return Ok(());
+            return Some(());
         }
         let name = parts[0];
         if name.is_empty() || name == "." || name == ".." {
-            return Err(());
+            return None;
         }
-        let key = if self.children.contains_key(name) {
-            name.to_string()
-        } else if self
-            .children
-            .keys()
-            .any(|key| name_collision_key(key) == name_collision_key(name))
+        if !self.children.contains_key(name)
+            && self
+                .children
+                .keys()
+                .any(|key| name_collision_key(key) == name_collision_key(name))
         {
-            return Err(());
-        } else {
-            name.to_string()
-        };
-        let child = self.children.entry(key).or_default();
+            return None;
+        }
+        let child = self.children.entry(name.to_string()).or_default();
         child.try_add_impl(&parts[1..], perm)
     }
     /// Merge anonymous `AccessPaths` into `self` (a user's paths) with "higher perm wins" semantics.
@@ -355,15 +352,10 @@ impl AccessPaths {
         root: Option<&Path>,
         prefix: &[&str],
     ) -> Result<(&'a AccessPaths, AccessPerm), ResolveError> {
-        let parts: Vec<&str> = path
-            .trim_matches('/')
-            .split('/')
-            .filter(|v| !v.is_empty())
-            .collect();
         let mut perm = self.perm;
         let mut paths = self;
         let mut base: Vec<&str> = prefix.to_vec();
-        for name in parts {
+        for name in path.trim_matches('/').split('/').filter(|v| !v.is_empty()) {
             if !paths.perm.indexonly() {
                 perm = paths.perm;
             }

@@ -106,9 +106,8 @@ pub(crate) fn parse_upload_offset(
     headers: &HeaderMap<HeaderValue>,
     size: u64,
 ) -> Result<Option<u64>> {
-    let value = match headers.get("x-update-range") {
-        Some(v) => v,
-        None => return Ok(None),
+    let Some(value) = headers.get("x-update-range") else {
+        return Ok(None);
     };
     let err = || anyhow!("Invalid X-Update-Range Header");
     let value = value.to_str().map_err(|_| err())?;

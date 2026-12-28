@@ -50,6 +50,8 @@ pub(crate) fn identity_sync(path: &Path, follow_final_symlink: bool) -> Option<E
         .open(path)
         .ok()?;
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` owns a valid open handle, and `info` is a valid out-pointer
+    // for the duration of the call.
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
     if ok == 0 {
         return None;
@@ -181,9 +183,8 @@ pub(crate) async fn symlink_move_would_loop(link: &Path, dest: &Path) -> bool {
     };
     // Canonicalize the destination parent so `..` in the link text resolves
     // from the real directory after the move.
-    let parent = match tokio::fs::canonicalize(parent).await {
-        Ok(parent) => parent,
-        Err(_) => return true,
+    let Ok(parent) = tokio::fs::canonicalize(parent).await else {
+        return true;
     };
     let dest_entry = parent.join(name);
     match tokio::fs::symlink_metadata(&dest_entry).await {
@@ -195,9 +196,8 @@ pub(crate) async fn symlink_move_would_loop(link: &Path, dest: &Path) -> bool {
     let Some(dest_id) = entry_identity(&dest_entry).await else {
         return true;
     };
-    let text = match tokio::fs::read_link(link).await {
-        Ok(text) => text,
-        Err(_) => return true,
+    let Ok(text) = tokio::fs::read_link(link).await else {
+        return true;
     };
 
     let mut current = if text.is_absolute() {
@@ -246,9 +246,8 @@ pub(crate) async fn symlink_move_would_loop(link: &Path, dest: &Path) -> bool {
                         if expansions > MAX_SYMLINK_EXPANSIONS {
                             return true;
                         }
-                        let target = match tokio::fs::read_link(&next).await {
-                            Ok(target) => target,
-                            Err(_) => return true,
+                        let Ok(target) = tokio::fs::read_link(&next).await else {
+                            return true;
                         };
                         push_resolve_steps(&mut pending, &target);
                     }

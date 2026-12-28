@@ -65,20 +65,29 @@ pub(crate) enum Precondition {
     Failed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotModifiedPolicy {
+    /// GET/HEAD: a matching `If-None-Match` or an unchanged
+    /// `If-Modified-Since` produces `304 Not Modified`.
+    Allow,
+    /// All other methods: a matching `If-None-Match` produces
+    /// `412 Precondition Failed` instead.
+    Reject,
+}
+
 /// Evaluate the conditional request headers against the current representation.
 ///
 /// `exists` is the existence of the target representation, independent from
 /// whether validators such as `ETag` or `Last-Modified` could be produced.
 /// `*` preconditions only depend on `exists`.
 ///
-/// `allow_not_modified` is true for GET/HEAD, where a matching `If-None-Match`
-/// or an unchanged `If-Modified-Since` produces `304 Not Modified`. For all
-/// other methods it produces `412 Precondition Failed` instead.
+/// `not_modified` controls how a matching `If-None-Match` or an unchanged
+/// `If-Modified-Since` is reported.
 pub(crate) fn evaluate_preconditions(
     headers: &HeaderMap<HeaderValue>,
     exists: bool,
     cache_headers: &CacheHeaders,
-    allow_not_modified: bool,
+    not_modified: NotModifiedPolicy,
 ) -> Precondition {
     let if_match = headers.typed_get::<IfMatch>();
     if let Some(if_match) = &if_match {
@@ -118,16 +127,15 @@ pub(crate) fn evaluate_preconditions(
                 .is_some_and(|etag| !if_none_match.precondition_passes(etag))
         };
         if matched {
-            return if allow_not_modified {
-                Precondition::NotModified
-            } else {
-                Precondition::Failed
+            return match not_modified {
+                NotModifiedPolicy::Allow => Precondition::NotModified,
+                NotModifiedPolicy::Reject => Precondition::Failed,
             };
         }
     }
 
     // If-None-Match takes precedence over If-Modified-Since.
-    if if_none_match.is_none() && allow_not_modified {
+    if if_none_match.is_none() && not_modified == NotModifiedPolicy::Allow {
         if let (Some(if_modified_since), Some(last_modified)) = (
             headers.typed_get::<IfModifiedSince>(),
             cache_headers.last_modified,
@@ -147,10 +155,10 @@ pub(crate) fn check_preconditions(
     headers: &HeaderMap<HeaderValue>,
     exists: bool,
     cache_headers: &CacheHeaders,
-    allow_not_modified: bool,
+    not_modified: NotModifiedPolicy,
     res: &mut Response,
 ) -> bool {
-    match evaluate_preconditions(headers, exists, cache_headers, allow_not_modified) {
+    match evaluate_preconditions(headers, exists, cache_headers, not_modified) {
         Precondition::Passed => true,
         Precondition::NotModified => {
             insert_file_cache_headers(res.headers_mut(), cache_headers);
@@ -178,7 +186,13 @@ pub(crate) fn check_preconditions_for_meta(
     res: &mut Response,
 ) -> bool {
     let cache_headers = meta.map(extract_cache_headers).unwrap_or_default();
-    check_preconditions(headers, exists, &cache_headers, false, res)
+    check_preconditions(
+        headers,
+        exists,
+        &cache_headers,
+        NotModifiedPolicy::Reject,
+        res,
+    )
 }
 
 #[cfg(test)]
@@ -207,11 +221,21 @@ mod tests {
     fn no_condition_headers_pass() {
         let headers = HeaderMap::new();
         assert_eq!(
-            evaluate_preconditions(&headers, false, &CacheHeaders::default(), true),
+            evaluate_preconditions(
+                &headers,
+                false,
+                &CacheHeaders::default(),
+                NotModifiedPolicy::Allow
+            ),
             Precondition::Passed
         );
         assert_eq!(
-            evaluate_preconditions(&headers, true, &cache(Some("\"abc\""), None), false),
+            evaluate_preconditions(
+                &headers,
+                true,
+                &cache(Some("\"abc\""), None),
+                NotModifiedPolicy::Reject
+            ),
             Precondition::Passed
         );
     }
@@ -221,26 +245,51 @@ mod tests {
         let mut any = HeaderMap::new();
         any.insert("if-match", HeaderValue::from_static("*"));
         assert_eq!(
-            evaluate_preconditions(&any, true, &CacheHeaders::default(), false),
+            evaluate_preconditions(
+                &any,
+                true,
+                &CacheHeaders::default(),
+                NotModifiedPolicy::Reject
+            ),
             Precondition::Passed
         );
         assert_eq!(
-            evaluate_preconditions(&any, false, &CacheHeaders::default(), false),
+            evaluate_preconditions(
+                &any,
+                false,
+                &CacheHeaders::default(),
+                NotModifiedPolicy::Reject
+            ),
             Precondition::Failed
         );
 
         let specific = with_if_match("\"abc\"");
         assert_eq!(
-            evaluate_preconditions(&specific, true, &cache(Some("\"abc\""), None), true),
+            evaluate_preconditions(
+                &specific,
+                true,
+                &cache(Some("\"abc\""), None),
+                NotModifiedPolicy::Allow
+            ),
             Precondition::Passed
         );
         assert_eq!(
-            evaluate_preconditions(&specific, true, &cache(Some("\"other\""), None), true),
+            evaluate_preconditions(
+                &specific,
+                true,
+                &cache(Some("\"other\""), None),
+                NotModifiedPolicy::Allow
+            ),
             Precondition::Failed
         );
         // A missing validator cannot satisfy a specific If-Match.
         assert_eq!(
-            evaluate_preconditions(&specific, true, &CacheHeaders::default(), true),
+            evaluate_preconditions(
+                &specific,
+                true,
+                &CacheHeaders::default(),
+                NotModifiedPolicy::Allow
+            ),
             Precondition::Failed
         );
     }
@@ -255,7 +304,7 @@ mod tests {
                 &headers,
                 true,
                 &cache(Some("\"abc\""), Some(modified)),
-                false
+                NotModifiedPolicy::Reject
             ),
             Precondition::Passed
         );
@@ -263,12 +312,22 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.typed_insert(IfUnmodifiedSince::from(time(1_600_000_000)));
         assert_eq!(
-            evaluate_preconditions(&headers, true, &cache(None, Some(modified)), false),
+            evaluate_preconditions(
+                &headers,
+                true,
+                &cache(None, Some(modified)),
+                NotModifiedPolicy::Reject
+            ),
             Precondition::Failed
         );
         headers.typed_insert(IfUnmodifiedSince::from(time(1_800_000_000)));
         assert_eq!(
-            evaluate_preconditions(&headers, true, &cache(None, Some(modified)), false),
+            evaluate_preconditions(
+                &headers,
+                true,
+                &cache(None, Some(modified)),
+                NotModifiedPolicy::Reject
+            ),
             Precondition::Passed
         );
     }
@@ -278,30 +337,60 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("if-none-match", HeaderValue::from_static("*"));
         assert_eq!(
-            evaluate_preconditions(&headers, true, &CacheHeaders::default(), true),
+            evaluate_preconditions(
+                &headers,
+                true,
+                &CacheHeaders::default(),
+                NotModifiedPolicy::Allow
+            ),
             Precondition::NotModified
         );
         assert_eq!(
-            evaluate_preconditions(&headers, true, &CacheHeaders::default(), false),
+            evaluate_preconditions(
+                &headers,
+                true,
+                &CacheHeaders::default(),
+                NotModifiedPolicy::Reject
+            ),
             Precondition::Failed
         );
         assert_eq!(
-            evaluate_preconditions(&headers, false, &CacheHeaders::default(), true),
+            evaluate_preconditions(
+                &headers,
+                false,
+                &CacheHeaders::default(),
+                NotModifiedPolicy::Allow
+            ),
             Precondition::Passed
         );
 
         let mut headers = HeaderMap::new();
         headers.insert("if-none-match", HeaderValue::from_static("\"abc\""));
         assert_eq!(
-            evaluate_preconditions(&headers, true, &cache(Some("\"abc\""), None), true),
+            evaluate_preconditions(
+                &headers,
+                true,
+                &cache(Some("\"abc\""), None),
+                NotModifiedPolicy::Allow
+            ),
             Precondition::NotModified
         );
         assert_eq!(
-            evaluate_preconditions(&headers, true, &cache(Some("\"other\""), None), true),
+            evaluate_preconditions(
+                &headers,
+                true,
+                &cache(Some("\"other\""), None),
+                NotModifiedPolicy::Allow
+            ),
             Precondition::Passed
         );
         assert_eq!(
-            evaluate_preconditions(&headers, true, &CacheHeaders::default(), true),
+            evaluate_preconditions(
+                &headers,
+                true,
+                &CacheHeaders::default(),
+                NotModifiedPolicy::Allow
+            ),
             Precondition::Passed
         );
     }
@@ -318,7 +407,7 @@ mod tests {
                 &headers,
                 true,
                 &cache(Some("\"abc\""), Some(modified)),
-                true
+                NotModifiedPolicy::Allow
             ),
             Precondition::Passed
         );
@@ -330,17 +419,32 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.typed_insert(IfModifiedSince::from(modified));
         assert_eq!(
-            evaluate_preconditions(&headers, true, &cache(None, Some(modified)), true),
+            evaluate_preconditions(
+                &headers,
+                true,
+                &cache(None, Some(modified)),
+                NotModifiedPolicy::Allow
+            ),
             Precondition::NotModified
         );
         assert_eq!(
-            evaluate_preconditions(&headers, true, &cache(None, Some(modified)), false),
+            evaluate_preconditions(
+                &headers,
+                true,
+                &cache(None, Some(modified)),
+                NotModifiedPolicy::Reject
+            ),
             Precondition::Passed
         );
         let mut headers = HeaderMap::new();
         headers.typed_insert(IfModifiedSince::from(time(1_600_000_000)));
         assert_eq!(
-            evaluate_preconditions(&headers, true, &cache(None, Some(modified)), true),
+            evaluate_preconditions(
+                &headers,
+                true,
+                &cache(None, Some(modified)),
+                NotModifiedPolicy::Allow
+            ),
             Precondition::Passed
         );
     }
@@ -355,7 +459,7 @@ mod tests {
             &headers,
             true,
             &cache_headers,
-            true,
+            NotModifiedPolicy::Allow,
             &mut res
         ));
         assert_eq!(res.status(), StatusCode::NOT_MODIFIED);
@@ -374,7 +478,7 @@ mod tests {
             &headers,
             true,
             &cache(Some("\"abc\""), None),
-            true,
+            NotModifiedPolicy::Allow,
             &mut res
         ));
         assert_eq!(res.status(), StatusCode::PRECONDITION_FAILED);

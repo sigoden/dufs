@@ -51,10 +51,7 @@ impl Server {
         pin_mut!(body_reader);
 
         let ret = io::copy(&mut body_reader, &mut file).await;
-        let size = fs::metadata(path)
-            .await
-            .map(|v| v.len())
-            .unwrap_or_default();
+        let size = fs::metadata(path).await.map_or(0, |v| v.len());
         if ret.is_err() {
             if upload_offset.is_none() && size < self.args.set.resumable_upload_min_size {
                 let _ = tokio::fs::remove_file(&path).await;

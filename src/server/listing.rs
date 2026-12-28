@@ -64,9 +64,8 @@ where
                 if !running.load(atomic::Ordering::SeqCst) {
                     break 'walk;
                 }
-                let entry = match entry {
-                    Ok(v) => v,
-                    Err(_) => continue,
+                let Ok(entry) = entry else {
+                    continue;
                 };
                 let entry_path = entry.path();
                 let base_name = get_file_name(entry_path);
@@ -87,9 +86,7 @@ where
                 if !follow_symlinks
                     && !fs::canonicalize(entry_path)
                         .await
-                        .ok()
-                        .map(|v| v.starts_with(&serve_path))
-                        .unwrap_or_default()
+                        .is_ok_and(|v| v.starts_with(&serve_path))
                 {
                     // We walked outside the server's root. This could only have
                     // happened if we followed a symlink, and hence we only allow it
@@ -315,7 +312,7 @@ impl Server {
             }
         } else {
             let mut rd = fs::read_dir(entry_path).await?;
-            while let Ok(Some(entry)) = rd.next_entry().await {
+            while let Some(entry) = rd.next_entry().await? {
                 let entry_path = entry.path();
                 self.add_pathitem(
                     &mut paths,

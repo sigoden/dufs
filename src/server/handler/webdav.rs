@@ -7,9 +7,10 @@ impl Server {
         is_dir: bool,
         res: &mut Response,
     ) -> Result<()> {
-        match is_dir {
-            true => fs::remove_dir_all(path).await?,
-            false => fs::remove_file(path).await?,
+        if is_dir {
+            fs::remove_dir_all(path).await?;
+        } else {
+            fs::remove_file(path).await?;
         }
 
         status_no_content(res);
@@ -115,11 +116,8 @@ impl Server {
         ctx: &RequestContext<'_>,
         res: &mut Response,
     ) -> Result<()> {
-        let dest = match self.extract_dest(req, path, ctx.user(), res).await {
-            Some(dest) => dest,
-            None => {
-                return Ok(());
-            }
+        let Some(dest) = self.extract_dest(req, path, ctx.user(), res).await else {
+            return Ok(());
         };
 
         let meta = fs::symlink_metadata(path).await?;
@@ -138,12 +136,9 @@ impl Server {
                 .respond_with(res, "Forbidden: source and destination are the same");
             return Ok(());
         }
-        let src_meta = match fs::metadata(path).await {
-            Ok(meta) => meta,
-            Err(_) => {
-                status_not_found(res);
-                return Ok(());
-            }
+        let Ok(src_meta) = fs::metadata(path).await else {
+            status_not_found(res);
+            return Ok(());
         };
         if src_meta.is_dir() {
             DufsErrorCode::IsADirectory.respond(res);
@@ -166,8 +161,7 @@ impl Server {
         if overwrite
             && fs::metadata(&dest.path)
                 .await
-                .map(|meta| meta.is_dir())
-                .unwrap_or(false)
+                .is_ok_and(|meta| meta.is_dir())
         {
             DufsErrorCode::InvalidDestination.respond(res);
             return Ok(());
@@ -195,11 +189,7 @@ impl Server {
                     io::ErrorKind::IsADirectory | io::ErrorKind::NotADirectory
                 ) =>
             {
-                if fs::metadata(path)
-                    .await
-                    .map(|meta| meta.is_dir())
-                    .unwrap_or(false)
-                {
+                if fs::metadata(path).await.is_ok_and(|meta| meta.is_dir()) {
                     DufsErrorCode::IsADirectory.respond(res);
                 } else {
                     DufsErrorCode::InvalidDestination.respond(res);
@@ -220,11 +210,8 @@ impl Server {
         ctx: &RequestContext<'_>,
         res: &mut Response,
     ) -> Result<()> {
-        let dest = match self.extract_dest(req, path, ctx.user(), res).await {
-            Some(dest) => dest,
-            None => {
-                return Ok(());
-            }
+        let Some(dest) = self.extract_dest(req, path, ctx.user(), res).await else {
+            return Ok(());
         };
 
         // A relative symlink resolves against its own parent directory, so moving
@@ -269,8 +256,7 @@ impl Server {
             // though overwrite/type checks operate on the link entry.
             let dest_is_dir = fs::metadata(&dest.path)
                 .await
-                .map(|meta| meta.is_dir())
-                .unwrap_or(false);
+                .is_ok_and(|meta| meta.is_dir());
             let dest_entry_is_dir = dest_meta.as_ref().is_some_and(|meta| meta.is_dir());
             DufsErrorCode::DestinationExists.respond(res);
             res.headers_mut().insert(
@@ -297,8 +283,7 @@ impl Server {
         }
         let src_is_dir = fs::symlink_metadata(path)
             .await
-            .map(|meta| meta.is_dir())
-            .unwrap_or(false);
+            .is_ok_and(|meta| meta.is_dir());
         // A case-only rename resolves to the same directory entry as the
         // source, so its contents belong to the source rather than to an
         // existing destination being overwritten.

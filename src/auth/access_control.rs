@@ -52,16 +52,16 @@ impl AccessControl {
         }
         let new_raw_rules = split_rules(raw_rules);
         let mut use_hashed_password = false;
-        let mut annoy_paths = None;
+        let mut anon_paths = None;
         let mut account_paths_pairs = vec![];
         for rule in &new_raw_rules {
             let (account, paths) =
                 split_account_paths(rule).ok_or_else(|| anyhow!("Invalid auth `{rule}`"))?;
             if account.is_empty() {
-                if annoy_paths.is_some() {
+                if anon_paths.is_some() {
                     bail!("Invalid auth, no duplicate anonymous rules");
                 }
-                annoy_paths = Some(paths)
+                anon_paths = Some(paths)
             } else if let Some((user, pass)) = account.split_once(':') {
                 if user.is_empty() || pass.is_empty() {
                     bail!("Invalid auth `{rule}`");
@@ -72,11 +72,11 @@ impl AccessControl {
             }
         }
         let mut anonymous = None;
-        if let Some(paths) = annoy_paths {
+        if let Some(paths) = anon_paths {
             let mut access_paths = AccessPaths::default();
             access_paths
                 .merge(paths)
-                .ok_or_else(|| anyhow!("Invalid auth value `@{paths}"))?;
+                .ok_or_else(|| anyhow!("Invalid auth value `@{paths}`"))?;
             if access_paths.has_conflicting_names() {
                 bail!("Ambiguous auth paths `@{paths}`: names may alias on some filesystems");
             }
@@ -87,7 +87,7 @@ impl AccessControl {
             let mut access_paths = AccessPaths::default();
             access_paths
                 .merge(paths)
-                .ok_or_else(|| anyhow!("Invalid auth value `{user}:{pass}@{paths}"))?;
+                .ok_or_else(|| anyhow!("Invalid auth value `{user}:{pass}@{paths}`"))?;
             if let Some(anon_ap) = &anonymous {
                 let orig_user = access_paths.clone();
                 access_paths.absorb_anon(
@@ -121,7 +121,7 @@ impl AccessControl {
         if secret.trim().is_empty() {
             bail!("Invalid tokengen-secret, must not be empty");
         }
-        self.tokengen_secret = TokengenSecret::from_str(secret);
+        self.tokengen_secret = TokengenSecret::from(secret);
         Ok(())
     }
     /// Configure the secret used to sign Digest authentication nonces.
@@ -131,7 +131,7 @@ impl AccessControl {
         if secret.trim().is_empty() {
             bail!("Invalid nonce-secret, must not be empty");
         }
-        self.nonce_secret = NonceSecret::from_str(secret);
+        self.nonce_secret = NonceSecret::from(secret);
         Ok(())
     }
     pub fn has_users(&self) -> bool {
@@ -272,7 +272,7 @@ impl AccessControl {
         // otherwise a read-only target would make the link undeletable. Moving
         // the link can make it available under a new name, so `MOVE` continues
         // to check the target.
-        let checks_link_entry = method == Method::DELETE || method.as_str() == "MOVE";
+        let checks_link_entry = is_recursive_write(method);
         let is_final_symlink = checks_link_entry && is_symlink_entry(path, root).await;
         let is_final_symlink_delete = is_final_symlink && method == Method::DELETE;
         if is_final_symlink {
@@ -371,15 +371,8 @@ impl AccessControl {
         if self.empty {
             return false;
         }
-        let access_paths = match user {
-            Some(user) => match self.users.get(user) {
-                Some((_, access_paths)) => access_paths,
-                None => return false,
-            },
-            None => match self.anonymous.as_ref() {
-                Some(access_paths) => access_paths,
-                None => return false,
-            },
+        let Some(access_paths) = self.access_paths_for(user) else {
+            return false;
         };
         let resolved = match resolve_target_rel(path, root).await {
             ResolvedTarget::Inside(resolved) => resolved,
@@ -413,10 +406,7 @@ impl AccessControl {
         if self.empty {
             return Some(GuardedAccess::new(AccessPerm::ReadWrite));
         }
-        let access_paths = match user {
-            Some(user) => self.users.get(user).map(|(_, access_paths)| access_paths)?,
-            None => self.anonymous.as_ref()?,
-        };
+        let access_paths = self.access_paths_for(user)?;
         self.guard_with_target(access_paths, path, method, root)
             .await
     }
@@ -432,15 +422,8 @@ impl AccessControl {
         if self.empty {
             return true;
         }
-        let access_paths = match user {
-            Some(user) => match self.users.get(user) {
-                Some((_, access_paths)) => access_paths,
-                None => return false,
-            },
-            None => match self.anonymous.as_ref() {
-                Some(access_paths) => access_paths,
-                None => return false,
-            },
+        let Some(access_paths) = self.access_paths_for(user) else {
+            return false;
         };
         self.guard_with_target(access_paths, path, method, root)
             .await
@@ -463,19 +446,19 @@ impl AccessControl {
         if self.empty {
             return true;
         }
-        let access_paths = match user {
-            Some(user) => match self.users.get(user) {
-                Some((_, access_paths)) => access_paths,
-                None => return false,
-            },
-            None => match self.anonymous.as_ref() {
-                Some(access_paths) => access_paths,
-                None => return false,
-            },
+        let Some(access_paths) = self.access_paths_for(user) else {
+            return false;
         };
         self.guard_with_target(access_paths, path, method, root)
             .await
             .is_some_and(|access_paths| !access_paths.perm().indexonly())
+    }
+
+    fn access_paths_for(&self, user: Option<&str>) -> Option<&AccessPaths> {
+        match user {
+            Some(user) => self.users.get(user).map(|(_, access_paths)| access_paths),
+            None => self.anonymous.as_ref(),
+        }
     }
     /// Whether `user` may read `path` according to the complete rule tree.
     ///
@@ -546,22 +529,18 @@ impl AccessControl {
 }
 
 pub(crate) fn is_readonly_method(method: &Method) -> bool {
-    method == Method::GET
-        || method == Method::OPTIONS
-        || method == Method::HEAD
-        || method.as_str() == "PROPFIND"
-        || method.as_str() == "CHECKAUTH"
-        || method.as_str() == "LOGOUT"
+    matches!(method, &Method::GET | &Method::OPTIONS | &Method::HEAD)
+        || matches!(method.as_str(), "PROPFIND" | "CHECKAUTH" | "LOGOUT")
 }
 
 /// Methods that operate on every descendant of the request path.
 pub(crate) fn is_recursive_write(method: &Method) -> bool {
-    method == Method::DELETE || method.as_str() == "MOVE"
+    matches!(method, &Method::DELETE) || method.as_str() == "MOVE"
 }
 
 pub(crate) fn split_account_paths(s: &str) -> Option<(&str, &str)> {
     let i = s.find("@/")?;
-    Some((&s[0..i], &s[i + 1..]))
+    Some((&s[..i], &s[i + 1..]))
 }
 
 pub(crate) fn split_rules(rules: &[&str]) -> Vec<String> {
@@ -573,9 +552,7 @@ pub(crate) fn split_rules(rules: &[&str]) -> Vec<String> {
         for (i, part) in parts.iter().enumerate() {
             if part.contains("@/") {
                 concated_part.push_str(part);
-                let mut concated_part_tmp = String::new();
-                std::mem::swap(&mut concated_part_tmp, &mut concated_part);
-                rules_list.push(concated_part_tmp);
+                rules_list.push(std::mem::take(&mut concated_part));
                 continue;
             }
             concated_part.push_str(part);

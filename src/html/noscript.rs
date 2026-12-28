@@ -3,8 +3,8 @@ use crate::{
     utils::encode_uri,
 };
 
-use anyhow::Result;
 use jiff::Timestamp;
+use std::fmt::Write as _;
 use xml::escape::escape_str_pcdata;
 
 pub fn detect_noscript(user_agent: &str) -> bool {
@@ -15,16 +15,15 @@ pub fn detect_noscript(user_agent: &str) -> bool {
     .any(|v| user_agent.starts_with(v))
 }
 
-pub fn generate_noscript_html(data: &IndexData) -> Result<String> {
+pub fn generate_noscript_html(data: &IndexData) -> String {
     let mut html = String::new();
-
     let title = format!("Index of {}", escape_str_pcdata(&data.href));
 
-    html.push_str("<html>\n");
-    html.push_str("<head>\n");
-    html.push_str(&format!("<title>{title}</title>\n"));
+    let _ = writeln!(html, "<html>");
+    let _ = writeln!(html, "<head>");
+    let _ = writeln!(html, "<title>{title}</title>");
     html.push_str(
-        r#"<style>
+        r"<style>
   td {
     padding: 0.2rem;
     text-align: left;
@@ -33,11 +32,11 @@ pub fn generate_noscript_html(data: &IndexData) -> Result<String> {
     text-align: right;
   }
 </style>
-"#,
+",
     );
-    html.push_str("</head>\n");
-    html.push_str("<body>\n");
-    html.push_str(&format!("<h1>{title}</h1>\n"));
+    let _ = writeln!(html, "</head>");
+    let _ = writeln!(html, "<body>");
+    let _ = writeln!(html, "<h1>{title}</h1>");
     if data.search_truncated == Some(true) {
         let message = match data.search_truncated_reason {
             Some(SearchTruncationReason::MaxResults) => {
@@ -51,42 +50,41 @@ pub fn generate_noscript_html(data: &IndexData) -> Result<String> {
             }
             None => "Search results may be incomplete because a server search limit was reached.",
         };
-        html.push_str(&format!(
-            "<p class=\"search-notice\">{}</p>\n",
+        let _ = writeln!(
+            html,
+            "<p class=\"search-notice\">{}</p>",
             escape_str_pcdata(message)
-        ));
+        );
     }
-    html.push_str("<table>\n");
-    html.push_str("  <tbody>\n");
-    html.push_str(&format!("    {}\n", render_parent()));
+    let _ = writeln!(html, "<table>");
+    let _ = writeln!(html, "  <tbody>");
+    html.push_str("    <tr><td><a href=\"../?noscript\">../</a></td><td></td><td></td></tr>\n");
 
     for path in &data.paths {
-        html.push_str(&format!("    {}\n", render_path_item(path)));
+        render_path_item(&mut html, path);
     }
 
-    html.push_str("  </tbody>\n");
-    html.push_str("</table>\n");
-    html.push_str("</body>\n");
+    let _ = writeln!(html, "  </tbody>");
+    let _ = writeln!(html, "</table>");
+    let _ = writeln!(html, "</body>");
 
-    Ok(html)
+    html
 }
 
-fn render_parent() -> String {
-    let value = "../";
-    format!("<tr><td><a href=\"{value}?noscript\">{value}</a></td><td></td><td></td></tr>")
-}
-
-fn render_path_item(path: &PathItem) -> String {
+fn render_path_item(html: &mut String, path: &PathItem) {
     let mut href = encode_uri(&path.name);
     let mut name = escape_str_pcdata(&path.name).to_string();
     if path.path_type.is_dir() {
         href.push_str("/?noscript");
         name.push('/');
-    };
+    }
     let mtime = format_mtime(path.mtime).unwrap_or_default();
     let size = format_size(path.size, path.path_type);
 
-    format!("<tr><td><a href=\"{href}\">{name}</a></td><td>{mtime}</td><td>{size}</td></tr>")
+    let _ = writeln!(
+        html,
+        "    <tr><td><a href=\"{href}\">{name}</a></td><td>{mtime}</td><td>{size}</td></tr>"
+    );
 }
 
 fn format_mtime(mtime: u64) -> Option<String> {
@@ -97,15 +95,14 @@ fn format_mtime(mtime: u64) -> Option<String> {
 fn format_size(size: u64, path_type: PathType) -> String {
     if path_type.is_dir() {
         let unit = if size == 1 { "item" } else { "items" };
-        let num = match size >= MAX_SUBPATHS_COUNT {
-            true => format!(">{}", MAX_SUBPATHS_COUNT - 1),
-            false => size.to_string(),
-        };
-        format!("{num} {unit}")
-    } else {
-        if size == 0 {
-            return "0 B".to_string();
+        if size >= MAX_SUBPATHS_COUNT {
+            format!(">{} {unit}", MAX_SUBPATHS_COUNT - 1)
+        } else {
+            format!("{size} {unit}")
         }
+    } else if size == 0 {
+        "0 B".to_string()
+    } else {
         const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
         let i = (size as f64).log2() / 10.0;
         let i = i.floor() as usize;

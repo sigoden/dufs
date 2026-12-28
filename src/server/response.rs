@@ -44,12 +44,21 @@ pub(crate) fn status_no_content(res: &mut Response) {
     *res.status_mut() = StatusCode::NO_CONTENT;
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Disposition {
+    Inline,
+    Attachment,
+}
+
 pub(crate) fn set_content_disposition(
     res: &mut Response,
-    inline: bool,
+    disposition: Disposition,
     filename: &str,
 ) -> Result<()> {
-    let kind = if inline { "inline" } else { "attachment" };
+    let kind = match disposition {
+        Disposition::Inline => "inline",
+        Disposition::Attachment => "attachment",
+    };
     let filename: String = filename
         .chars()
         .map(|ch| {

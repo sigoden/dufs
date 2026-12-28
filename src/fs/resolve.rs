@@ -45,17 +45,14 @@ pub(crate) async fn resolve_target_rel(path: &str, root: &Path) -> ResolvedTarge
     // links in the text are resolved by the filesystem, not lexically.
     if let Ok(meta) = tokio::fs::symlink_metadata(&abs).await {
         if meta.is_symlink() {
-            let link = match tokio::fs::read_link(&abs).await {
-                Ok(link) => link,
-                Err(_) => return ResolvedTarget::Unresolved,
+            let Ok(link) = tokio::fs::read_link(&abs).await else {
+                return ResolvedTarget::Unresolved;
             };
-            let parent = match abs.parent() {
-                Some(parent) => parent,
-                None => return ResolvedTarget::Unresolved,
+            let Some(parent) = abs.parent() else {
+                return ResolvedTarget::Unresolved;
             };
-            let parent = match tokio::fs::canonicalize(parent).await {
-                Ok(parent) => parent,
-                Err(_) => return ResolvedTarget::Unresolved,
+            let Ok(parent) = tokio::fs::canonicalize(parent).await else {
+                return ResolvedTarget::Unresolved;
             };
             return resolve_missing_rel(&parent.join(link), root).await;
         }
@@ -90,8 +87,7 @@ pub(crate) fn relative_path(root: &Path, path: &Path) -> Option<String> {
 pub(crate) async fn is_symlink_path(path: &Path) -> bool {
     tokio::fs::symlink_metadata(path)
         .await
-        .map(|meta| meta.file_type().is_symlink())
-        .unwrap_or(false)
+        .is_ok_and(|meta| meta.file_type().is_symlink())
 }
 
 /// Whether the final component of `path` (relative to `root`) is a symbolic link.
@@ -109,19 +105,17 @@ pub(crate) async fn resolve_missing_rel(abs: &Path, root: &Path) -> ResolvedTarg
     let mut ancestor = abs;
     let mut missing: Vec<&std::ffi::OsStr> = vec![];
     while tokio::fs::symlink_metadata(ancestor).await.is_err() {
-        let name = match ancestor.file_name() {
-            Some(name) => name,
-            None => return ResolvedTarget::Unresolved,
+        let Some(name) = ancestor.file_name() else {
+            return ResolvedTarget::Unresolved;
         };
         missing.push(name);
-        ancestor = match ancestor.parent() {
-            Some(parent) => parent,
-            None => return ResolvedTarget::Unresolved,
+        let Some(parent) = ancestor.parent() else {
+            return ResolvedTarget::Unresolved;
         };
+        ancestor = parent;
     }
-    let canonical = match tokio::fs::canonicalize(ancestor).await {
-        Ok(canonical) => canonical,
-        Err(_) => return ResolvedTarget::Unresolved,
+    let Ok(canonical) = tokio::fs::canonicalize(ancestor).await else {
+        return ResolvedTarget::Unresolved;
     };
     let mut target = match canonical.strip_prefix(root) {
         Ok(target) => target.to_path_buf(),

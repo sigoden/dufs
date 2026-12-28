@@ -41,7 +41,7 @@ mod test_util {
     use super::*;
 
     pub(crate) fn test_nonce_secret() -> NonceSecret {
-        NonceSecret::from_str("test-nonce-secret")
+        NonceSecret::from("test-nonce-secret")
     }
 
     /// Mint a valid nonce whose timestamp is `offset` seconds in the past.

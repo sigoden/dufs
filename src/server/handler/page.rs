@@ -8,12 +8,7 @@ impl Server {
         res: &mut Response,
     ) -> Result<()> {
         let index_path = path.join(INDEX_NAME);
-        let index_readable = if fs::metadata(&index_path)
-            .await
-            .ok()
-            .map(|v| v.is_file())
-            .unwrap_or_default()
-        {
+        let index_readable = if fs::metadata(&index_path).await.is_ok_and(|v| v.is_file()) {
             let prefix = self.relative_parts(path);
             let access = ctx
                 .access_paths
@@ -53,9 +48,7 @@ impl Server {
             let index_path = self.args.serve_path.join(INDEX_NAME);
             let index_is_file = fs::metadata(&index_path)
                 .await
-                .ok()
-                .map(|meta| meta.is_file())
-                .unwrap_or_default();
+                .is_ok_and(|meta| meta.is_file());
             if index_is_file
                 && self
                     .args
@@ -223,7 +216,7 @@ impl Server {
         } else if ctx.query.flag("noscript") {
             res.headers_mut()
                 .typed_insert(ContentType::from(mime_guess::mime::TEXT_HTML_UTF_8));
-            generate_noscript_html(&data)?
+            generate_noscript_html(&data)
         } else {
             res.headers_mut()
                 .typed_insert(ContentType::from(mime_guess::mime::TEXT_HTML_UTF_8));

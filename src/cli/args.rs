@@ -96,68 +96,40 @@ impl Args {
         if let Some(hidden) = matches.get_many::<String>("hidden") {
             self.hidden = hidden.cloned().collect();
         } else if !self.hidden.is_empty() {
-            self.hidden = std::mem::take(&mut self.hidden)
-                .into_iter()
-                .flat_map(|value| {
-                    value
-                        .split(',')
-                        .map(str::to_string)
-                        .collect::<Vec<String>>()
-                })
+            let hidden = std::mem::take(&mut self.hidden);
+            self.hidden = hidden
+                .iter()
+                .flat_map(|value| value.split(','))
+                .map(str::to_string)
                 .collect();
         }
 
-        if !self.enable_cors {
-            self.enable_cors = matches.get_flag("enable-cors");
-        }
+        self.enable_cors |= matches.get_flag("enable-cors");
 
         if let Some(rules) = matches.get_many::<String>("auth") {
             let rules: Vec<_> = rules.map(String::as_str).collect();
             self.auth = AccessControl::new(&rules)?;
         }
 
-        if !self.allow_all {
-            self.allow_all = matches.get_flag("allow-all");
-        }
-
+        self.allow_all |= matches.get_flag("allow-all");
         let allow_all = self.allow_all;
 
-        if !self.allow_upload {
-            self.allow_upload = allow_all || matches.get_flag("allow-upload");
-        }
-        if !self.allow_delete {
-            self.allow_delete = allow_all || matches.get_flag("allow-delete");
-        }
-        if !self.allow_search {
-            self.allow_search = allow_all || matches.get_flag("allow-search");
-        }
-        if !self.external_symlinks {
-            self.external_symlinks = matches.get_flag("external-symlinks");
-        }
-        if !self.allow_hash {
-            self.allow_hash = allow_all || matches.get_flag("allow-hash");
-        }
-        if !self.allow_archive {
-            self.allow_archive = allow_all || matches.get_flag("allow-archive");
-        }
-        if !self.render_index {
-            self.render_index = matches.get_flag("render-index");
-        }
-
-        if !self.render_try_index {
-            self.render_try_index = matches.get_flag("render-try-index");
-        }
-
-        if !self.render_spa {
-            self.render_spa = matches.get_flag("render-spa");
-        }
+        self.allow_upload |= allow_all || matches.get_flag("allow-upload");
+        self.allow_delete |= allow_all || matches.get_flag("allow-delete");
+        self.allow_search |= allow_all || matches.get_flag("allow-search");
+        self.external_symlinks |= matches.get_flag("external-symlinks");
+        self.allow_hash |= allow_all || matches.get_flag("allow-hash");
+        self.allow_archive |= allow_all || matches.get_flag("allow-archive");
+        self.render_index |= matches.get_flag("render-index");
+        self.render_try_index |= matches.get_flag("render-try-index");
+        self.render_spa |= matches.get_flag("render-spa");
 
         if let Some(assets_path) = matches.get_one::<PathBuf>("assets") {
             self.assets = Some(assets_path.clone());
         }
 
-        if let Some(assets_path) = &self.assets {
-            self.assets = Some(Self::sanitize_assets_path(assets_path)?);
+        if let Some(assets_path) = self.assets.take() {
+            self.assets = Some(Self::sanitize_assets_path(&assets_path)?);
         }
 
         if let Some(assets_path) = &self.assets {

@@ -158,7 +158,7 @@ impl Server {
     }
 
     pub async fn call(
-        self: Arc<Self>,
+        &self,
         req: Request,
         addr: Option<SocketAddr>,
     ) -> Result<CallOutcome, hyper::Error> {
@@ -181,7 +181,7 @@ impl Server {
         let mut body = Some(body);
         let mut linger_needed = false;
 
-        let mut res = match self.clone().handle(head_req, &mut body).await {
+        let mut res = match self.handle(head_req, &mut body).await {
             Ok(res) => {
                 http_log_data.insert("status".to_string(), res.status().as_u16().to_string());
                 if !uri.path().starts_with(assets_prefix) {
@@ -223,23 +223,16 @@ impl Server {
         })
     }
 
-    pub async fn handle(
-        self: Arc<Self>,
-        req: HeadRequest,
-        body: &mut Option<Incoming>,
-    ) -> Result<Response> {
+    pub async fn handle(&self, req: HeadRequest, body: &mut Option<Incoming>) -> Result<Response> {
         let mut res = Response::default();
 
         let req_path = req.uri().path();
         let headers = req.headers();
         let method = req.method().clone();
 
-        let relative_path = match self.resolve_path(req_path) {
-            Some(v) => v,
-            None => {
-                DufsErrorCode::InvalidPath.respond(&mut res);
-                return Ok(res);
-            }
+        let Some(relative_path) = self.resolve_path(req_path) else {
+            DufsErrorCode::InvalidPath.respond(&mut res);
+            return Ok(res);
         };
 
         if (method == Method::GET || method == Method::HEAD)
@@ -419,10 +412,6 @@ impl Server {
                 if is_dir {
                     if render_try_index {
                         if allow_archive && ctx.query.flag("zip") {
-                            if !allow_archive {
-                                self.handle_not_found(&ctx, &mut res).await?;
-                                return Ok(res);
-                            }
                             self.handle_zip_dir(path, &ctx, &mut res).await?;
                         } else if allow_search && ctx.query.contains("q") {
                             self.handle_search_dir(path, &ctx, &mut res).await?;

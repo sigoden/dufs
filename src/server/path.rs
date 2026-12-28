@@ -80,15 +80,12 @@ impl Server {
         res: &mut Response,
     ) -> Option<DestPath> {
         let headers = req.headers();
-        let dest_path = match self
+        let Some(dest_path) = self
             .extract_destination_header(headers)
             .and_then(|dest| self.resolve_path(&dest))
-        {
-            Some(dest) => dest,
-            None => {
-                DufsErrorCode::InvalidDestination.respond(res);
-                return None;
-            }
+        else {
+            DufsErrorCode::InvalidDestination.respond(res);
+            return None;
         };
 
         let guard = self
@@ -143,10 +140,7 @@ impl Server {
     /// this does not reopen alias-based authorization bypasses. The requested
     /// spelling is returned so the rename updates the entry name.
     pub(crate) async fn resolve_case_rename(&self, relative: &str, src: &Path) -> Option<PathBuf> {
-        let (parent_relative, name) = match relative.rsplit_once('/') {
-            Some((parent, name)) => (parent, name),
-            None => ("", relative),
-        };
+        let (parent_relative, name) = relative.rsplit_once('/').unwrap_or(("", relative));
         if name.is_empty() || !is_valid_new_component(name) {
             return None;
         }
@@ -214,7 +208,8 @@ impl Server {
             return Some(String::new());
         }
         new_path
-            .strip_prefix(&format!("{path_prefix}/"))
+            .strip_prefix(path_prefix)
+            .and_then(|v| v.strip_prefix('/'))
             .map(|v| v.trim_matches('/').to_string())
     }
 

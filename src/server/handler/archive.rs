@@ -54,20 +54,18 @@ pub(crate) async fn zip_dir<W: AsyncWrite + Unpin>(
         let DirEntryStreamItem::Entry(zip_path) = item else {
             break;
         };
-        let filename = match zip_path
+        let Some(filename) = zip_path
             .strip_prefix(dir)
             .ok()
             .and_then(|v| v.to_str())
             .map(|v| v.replace(MAIN_SEPARATOR, "/"))
-        {
-            Some(v) => v,
-            None => continue,
+        else {
+            continue;
         };
         // Follow symlinks so that a symlinked entry records the permissions
         // and modification time of its target.
-        let meta = match tokio::fs::metadata(&zip_path).await {
-            Ok(v) => v,
-            Err(_) => continue,
+        let Ok(meta) = tokio::fs::metadata(&zip_path).await else {
+            continue;
         };
         if meta.is_dir() {
             let options = EntryOptions::from_path_following(&zip_path).await?;
@@ -89,7 +87,7 @@ impl Server {
     ) -> Result<()> {
         let (mut writer, reader) = tokio::io::duplex(BUF_SIZE);
         let filename = try_get_file_name(path)?;
-        set_content_disposition(res, false, &format!("{filename}.zip"))?;
+        set_content_disposition(res, Disposition::Attachment, &format!("{filename}.zip"))?;
         res.headers_mut()
             .insert("content-type", HeaderValue::from_static("application/zip"));
         if ctx.head_only {

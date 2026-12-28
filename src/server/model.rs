@@ -48,7 +48,7 @@ pub struct IndexData {
     pub search_truncated_reason: Option<SearchTruncationReason>,
 }
 
-#[derive(Debug, Serialize, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Debug, Serialize, Eq, PartialEq)]
 pub struct PathItem {
     pub path_type: PathType,
     pub name: String,
@@ -116,8 +116,20 @@ impl PathItem {
         self.name.split('/').next_back().unwrap_or_default()
     }
 
+    fn compare_group(&self, other: &Self) -> Ordering {
+        // Directories stay grouped ahead of files, with symlink variants sorted
+        // together with their target kind.
+        if self.is_dir() == other.is_dir() {
+            Ordering::Equal
+        } else if self.is_dir() {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        }
+    }
+
     fn compare_name(&self, other: &Self) -> Ordering {
-        match self.path_type.cmp(&other.path_type) {
+        match self.compare_group(other) {
             Ordering::Equal => {
                 alphanumeric_sort::compare_str(self.name.to_lowercase(), other.name.to_lowercase())
             }
@@ -126,14 +138,14 @@ impl PathItem {
     }
 
     fn compare_mtime(&self, other: &Self) -> Ordering {
-        match self.path_type.cmp(&other.path_type) {
+        match self.compare_group(other) {
             Ordering::Equal => self.mtime.cmp(&other.mtime),
             v => v,
         }
     }
 
     fn compare_size(&self, other: &Self) -> Ordering {
-        match self.path_type.cmp(&other.path_type) {
+        match self.compare_group(other) {
             Ordering::Equal => self.size.cmp(&other.size),
             v => v,
         }
@@ -164,25 +176,6 @@ pub enum PathType {
 impl PathType {
     pub fn is_dir(self) -> bool {
         matches!(self, Self::Dir | Self::SymlinkDir)
-    }
-}
-
-impl Ord for PathType {
-    fn cmp(&self, other: &Self) -> Ordering {
-        let to_value = |t: &Self| -> u8 {
-            if matches!(t, Self::Dir | Self::SymlinkDir) {
-                0
-            } else {
-                1
-            }
-        };
-        to_value(self).cmp(&to_value(other))
-    }
-}
-
-impl PartialOrd for PathType {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
     }
 }
 

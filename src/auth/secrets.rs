@@ -20,7 +20,10 @@ impl TokengenSecret {
     pub(crate) fn random() -> Self {
         Self(random_secret())
     }
-    pub(crate) fn from_str(secret: &str) -> Self {
+}
+
+impl From<&str> for TokengenSecret {
+    fn from(secret: &str) -> Self {
         let mut hasher = Sha256::new();
         hasher.update(b"dufs-tokengen-secret-v1\0");
         hasher.update(secret.as_bytes());
@@ -41,17 +44,20 @@ impl NonceSecret {
     pub(crate) fn random() -> Self {
         Self(random_secret())
     }
-    pub(crate) fn from_str(secret: &str) -> Self {
-        let mut hasher = Sha256::new();
-        hasher.update(b"dufs-nonce-secret-v1\0");
-        hasher.update(secret.as_bytes());
-        Self(hasher.finalize().into())
-    }
     pub(crate) fn tag(&self, secs: u32, random: u64) -> [u8; 32] {
         let mut data = [0u8; 12];
         data[..4].copy_from_slice(&secs.to_be_bytes());
         data[4..].copy_from_slice(&random.to_be_bytes());
         hmac_sha256(&self.0, &data)
+    }
+}
+
+impl From<&str> for NonceSecret {
+    fn from(secret: &str) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(b"dufs-nonce-secret-v1\0");
+        hasher.update(secret.as_bytes());
+        Self(hasher.finalize().into())
     }
 }
 
@@ -205,9 +211,9 @@ mod tests {
 
     #[test]
     fn test_nonce_secret_cross_instance() {
-        let a = NonceSecret::from_str("shared-nonce-secret");
-        let b = NonceSecret::from_str("shared-nonce-secret");
-        let other = NonceSecret::from_str("other-secret");
+        let a = NonceSecret::from("shared-nonce-secret");
+        let b = NonceSecret::from("shared-nonce-secret");
+        let other = NonceSecret::from("other-secret");
         let nonce = build_nonce(&a, unix_now().as_secs() as u32, 42);
         assert!(validate_nonce(nonce.as_bytes(), &b, DEFAULT_DIGEST_AUTH_TIMEOUT).unwrap());
         assert!(validate_nonce(nonce.as_bytes(), &other, DEFAULT_DIGEST_AUTH_TIMEOUT).is_err());
@@ -227,8 +233,7 @@ mod tests {
         let far_future = build_nonce(&secret, (now + NONCE_MAX_CLOCK_SKEW_SECS + 1) as u32, 42);
         assert!(validate_nonce_at(far_future.as_bytes(), &secret, timeout, now).is_err());
 
-        let forged_future =
-            build_nonce(&NonceSecret::from_str("other-secret"), (now + 1) as u32, 42);
+        let forged_future = build_nonce(&NonceSecret::from("other-secret"), (now + 1) as u32, 42);
         assert!(validate_nonce_at(forged_future.as_bytes(), &secret, timeout, now).is_err());
 
         let expired = build_nonce(&secret, (now - timeout.as_secs() as i64) as u32, 42);
