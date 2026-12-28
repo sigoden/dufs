@@ -288,44 +288,20 @@ impl AccessControl {
         // otherwise a read-only target would make the link undeletable. Moving
         // the link can make it available under a new name, so `MOVE` continues
         // to check the target.
-        let is_final_symlink_delete =
-            method == Method::DELETE && is_symlink_entry(path, root).await;
-        if is_final_symlink_delete {
-            // Unlinking acts on the real entry, which may be reached through a
-            // symlink parent. Resolve that parent and authorize the canonical
-            // link item itself so explicit rules for it (or a writable child
-            // under a read-only parent) are honored just like a direct request
-            // to the canonical path. This must not depend on where the final
-            // link target resolves, since unlinking never touches that target.
-            let (lexical_parent, link_name) = trimmed
-                .rsplit_once('/')
-                .map_or(("", trimmed), |(parent, name)| (parent, name));
-            match resolve_target_rel(lexical_parent, root).await {
-                ResolvedTarget::Inside(resolved_parent) => {
-                    if resolved_parent != lexical_parent {
-                        let canonical_link = if resolved_parent.is_empty() {
-                            link_name.to_string()
-                        } else {
-                            format!("{resolved_parent}/{link_name}")
-                        };
-                        let canonical_node = access_paths
-                            .guard(&canonical_link, method, Some(root))
-                            .await?;
-                        // A directory symlink still cannot remove a rule that
-                        // protects its canonical link path subtree, matching a
-                        // direct request to the canonical link.
-                        if tokio::fs::metadata(root.join(trimmed))
-                            .await
-                            .is_ok_and(|meta| meta.is_dir())
-                            && canonical_node.has_stricter_descendant(AccessPerm::ReadWrite)
-                        {
-                            return None;
-                        }
-                    }
-                }
-                ResolvedTarget::Outside => {}
-                ResolvedTarget::Unresolved => return None,
-            }
+        let checks_link_entry = method == Method::DELETE || method.as_str() == "MOVE";
+        let is_final_symlink = checks_link_entry && is_symlink_entry(path, root).await;
+        let is_final_symlink_delete = is_final_symlink && method == Method::DELETE;
+        if is_final_symlink {
+            // Both unlinking and renaming a link entry, as a `MOVE` source or
+            // destination, act on the real link entry, which may be reached
+            // through a symlink parent. Resolve that parent and authorize the
+            // canonical link item itself so explicit rules for it (or a
+            // writable child under a read-only parent) are honored just like a
+            // direct request to the canonical path. This must not depend on
+            // where the final link target resolves, since neither operation
+            // touches that target.
+            self.guard_canonical_link_entry(access_paths, trimmed, method, root)
+                .await?;
         }
         match resolve_target_rel(path, root).await {
             ResolvedTarget::Inside(resolved) => {
@@ -357,6 +333,55 @@ impl AccessControl {
             ResolvedTarget::Unresolved => return None,
         }
         Some(GuardedAccess::from_paths(target))
+    }
+
+    /// Authorize a final link entry reached through one or more symlinked
+    /// parent components.
+    ///
+    /// Unlinking a link entry or accessing it as a `MOVE` source or destination
+    /// modifies the real directory entry, which may live under a different
+    /// canonical path than the request path. Apply the rules for that canonical
+    /// link path (including stricter rules below it) so a writable alias cannot
+    /// bypass a rule attached to the actual entry. When the parent is already
+    /// canonical the request path's own check has covered this entry, and
+    /// targets outside the served root have no path rules.
+    async fn guard_canonical_link_entry(
+        &self,
+        access_paths: &AccessPaths,
+        trimmed: &str,
+        method: &Method,
+        root: &Path,
+    ) -> Option<()> {
+        let (lexical_parent, link_name) = trimmed
+            .rsplit_once('/')
+            .map_or(("", trimmed), |(parent, name)| (parent, name));
+        match resolve_target_rel(lexical_parent, root).await {
+            ResolvedTarget::Inside(resolved_parent) => {
+                if resolved_parent != lexical_parent {
+                    let canonical_link = if resolved_parent.is_empty() {
+                        link_name.to_string()
+                    } else {
+                        format!("{resolved_parent}/{link_name}")
+                    };
+                    let canonical_node = access_paths
+                        .guard(&canonical_link, method, Some(root))
+                        .await?;
+                    // A directory symlink still cannot remove a rule that
+                    // protects its canonical link path subtree, matching a
+                    // direct request to the canonical link.
+                    if tokio::fs::metadata(root.join(trimmed))
+                        .await
+                        .is_ok_and(|meta| meta.is_dir())
+                        && canonical_node.has_stricter_descendant(AccessPerm::ReadWrite)
+                    {
+                        return None;
+                    }
+                }
+                Some(())
+            }
+            ResolvedTarget::Outside => Some(()),
+            ResolvedTarget::Unresolved => None,
+        }
     }
 
     /// Whether the canonical target of `path` contains a rule stricter than
