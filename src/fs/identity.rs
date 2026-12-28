@@ -90,22 +90,47 @@ pub(crate) async fn target_identity(path: &Path) -> Option<EntryIdentity> {
     identity_async(path, true).await
 }
 
+/// Entry identities for several paths, queried in one blocking task.
+pub(crate) async fn entry_identities(paths: Vec<PathBuf>) -> Vec<Option<EntryIdentity>> {
+    let len = paths.len();
+    tokio::task::spawn_blocking(move || {
+        paths
+            .iter()
+            .map(|path| identity_sync(path, false))
+            .collect()
+    })
+    .await
+    .unwrap_or_else(|_| (0..len).map(|_| None).collect())
+}
+
 /// Whether both paths name the same directory entry without following a final
 /// symbolic link.
 pub(crate) async fn same_entry(a: &Path, b: &Path) -> bool {
-    match (entry_identity(a).await, entry_identity(b).await) {
-        (Some(a), Some(b)) => a == b,
-        _ => false,
-    }
+    let a = a.to_path_buf();
+    let b = b.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        match (identity_sync(&a, false), identity_sync(&b, false)) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Whether both paths resolve to the same object after following a final
 /// symbolic link.
 pub(crate) async fn same_target(a: &Path, b: &Path) -> bool {
-    match (target_identity(a).await, target_identity(b).await) {
-        (Some(a), Some(b)) => a == b,
-        _ => false,
-    }
+    let a = a.to_path_buf();
+    let b = b.to_path_buf();
+    tokio::task::spawn_blocking(
+        move || match (identity_sync(&a, true), identity_sync(&b, true)) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        },
+    )
+    .await
+    .unwrap_or(false)
 }
 
 /// Whether `dest` names the object itself that the symbolic link `link`
@@ -296,20 +321,6 @@ pub(crate) fn push_resolve_steps(pending: &mut VecDeque<ResolveStep>, path: &Pat
     for step in steps.into_iter().rev() {
         pending.push_front(step);
     }
-}
-
-/// Resolve the on-disk entry identity of `root/<prefix...>/<name>`.
-pub(crate) async fn path_identity(
-    root: &Path,
-    prefix: &[&str],
-    name: &str,
-) -> Option<EntryIdentity> {
-    let mut path = root.to_path_buf();
-    for part in prefix {
-        path.push(part);
-    }
-    path.push(name);
-    entry_identity(&path).await
 }
 
 #[cfg(test)]

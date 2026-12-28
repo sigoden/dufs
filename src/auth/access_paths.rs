@@ -411,21 +411,28 @@ impl AccessPaths {
         prefix: &[&str],
         root: Option<&Path>,
     ) -> AliasMatch<'a> {
+        if self.children.is_empty() {
+            return AliasMatch::None;
+        }
         let Some(root) = root else {
             return AliasMatch::None;
         };
         if contains_ntfs_stream_syntax(name) {
             return AliasMatch::None;
         }
-        let Some(name_ident) = path_identity(root, prefix, name).await else {
+        let mut base = root.to_path_buf();
+        for part in prefix {
+            base.push(part);
+        }
+        let identities = entry_identities(vec![base.join(name)]).await;
+        let Some(name_ident) = identities[0].as_ref() else {
             return AliasMatch::None;
         };
+        let paths: Vec<PathBuf> = self.children.keys().map(|key| base.join(key)).collect();
+        let identities = entry_identities(paths).await;
         let mut matched = None;
-        for (key, child) in &self.children {
-            if path_identity(root, prefix, key)
-                .await
-                .is_some_and(|v| v == name_ident)
-            {
+        for ((_, child), identity) in self.children.iter().zip(identities.iter()) {
+            if identity.as_ref() == Some(name_ident) {
                 if matched.is_some() {
                     // Ambiguous aliases between configured rules must not
                     // silently pick whichever rule happens to come first.

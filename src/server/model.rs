@@ -128,15 +128,6 @@ impl PathItem {
         }
     }
 
-    fn compare_name(&self, other: &Self) -> Ordering {
-        match self.compare_group(other) {
-            Ordering::Equal => {
-                alphanumeric_sort::compare_str(self.name.to_lowercase(), other.name.to_lowercase())
-            }
-            v => v,
-        }
-    }
-
     fn compare_mtime(&self, other: &Self) -> Ordering {
         match self.compare_group(other) {
             Ordering::Equal => self.mtime.cmp(&other.mtime),
@@ -152,12 +143,42 @@ impl PathItem {
     }
 }
 
+struct NameSortKey {
+    is_file: bool,
+    lower_name: String,
+}
+
+impl PartialEq for NameSortKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for NameSortKey {}
+
+impl PartialOrd for NameSortKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for NameSortKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.is_file
+            .cmp(&other.is_file)
+            .then_with(|| alphanumeric_sort::compare_str(&self.lower_name, &other.lower_name))
+    }
+}
+
 pub(crate) fn sort_paths(paths: &mut [PathItem], sort: SortBy, order: SortOrder) {
-    paths.sort_by(|a, b| match sort {
-        SortBy::Name => a.compare_name(b),
-        SortBy::Mtime => a.compare_mtime(b),
-        SortBy::Size => a.compare_size(b),
-    });
+    match sort {
+        SortBy::Name => paths.sort_by_cached_key(|item| NameSortKey {
+            is_file: !item.is_dir(),
+            lower_name: item.name.to_lowercase(),
+        }),
+        SortBy::Mtime => paths.sort_by(|a, b| a.compare_mtime(b)),
+        SortBy::Size => paths.sort_by(|a, b| a.compare_size(b)),
+    }
     if order == SortOrder::Desc {
         paths.reverse();
         // Keep directories grouped on top, in reverse order within each group.
@@ -189,4 +210,93 @@ pub(crate) struct EditData {
     pub(crate) auth: bool,
     pub(crate) user: Option<String>,
     pub(crate) editable: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(name: &str, is_dir: bool) -> PathItem {
+        PathItem {
+            path_type: if is_dir {
+                PathType::Dir
+            } else {
+                PathType::File
+            },
+            name: name.to_string(),
+            mtime: 0,
+            size: 0,
+            etag: None,
+            allow_upload: false,
+            allow_delete: false,
+            readonly_descendant: false,
+        }
+    }
+
+    fn names(paths: &[PathItem]) -> Vec<&str> {
+        paths.iter().map(|item| item.name.as_str()).collect()
+    }
+
+    #[test]
+    fn sort_paths_name_is_case_insensitive_and_alphanumeric() {
+        let mut paths = vec![
+            item("file10", false),
+            item("Beta", false),
+            item("dir2", true),
+            item("alpha", false),
+            item("Alpha", false),
+            item("file2", false),
+            item("Dir10", true),
+            item("dir1", true),
+        ];
+        sort_paths(&mut paths, SortBy::Name, SortOrder::Asc);
+        assert_eq!(
+            names(&paths),
+            ["dir1", "dir2", "Dir10", "alpha", "Alpha", "Beta", "file2", "file10"]
+        );
+
+        sort_paths(&mut paths, SortBy::Name, SortOrder::Desc);
+        assert_eq!(
+            names(&paths),
+            ["Dir10", "dir2", "dir1", "file10", "file2", "Beta", "Alpha", "alpha"]
+        );
+    }
+
+    #[test]
+    fn sort_paths_name_uses_full_unicode_lowercase() {
+        let mut paths = vec![
+            item("Äpfel", false),
+            item("äpfel", false),
+            item("zebra", false),
+            item("Σ", false),
+            item("ς", false),
+            item("β", false),
+        ];
+        sort_paths(&mut paths, SortBy::Name, SortOrder::Asc);
+        // The existing comparator lowercases each name with Unicode `to_lowercase`
+        // (which leaves final sigma ς distinct from σ) and then compares
+        // alphanumerically, so pin the exact result.
+        assert_eq!(names(&paths), ["zebra", "Äpfel", "äpfel", "β", "ς", "Σ"]);
+        // Equal lowercased keys keep their relative input order.
+        let pos = paths.iter().position(|v| v.name == "Äpfel").unwrap();
+        assert_eq!(paths[pos + 1].name, "äpfel");
+    }
+
+    #[test]
+    fn sort_paths_mtime_and_size_keep_directories_grouped() {
+        let mut paths = vec![
+            item("a", false),
+            item("b", false),
+            item("d", true),
+            item("c", true),
+        ];
+        paths[0].size = 2;
+        paths[1].size = 1;
+        paths[2].size = 4;
+        paths[3].size = 3;
+        sort_paths(&mut paths, SortBy::Size, SortOrder::Asc);
+        assert_eq!(names(&paths), ["c", "d", "b", "a"]);
+        sort_paths(&mut paths, SortBy::Size, SortOrder::Desc);
+        assert_eq!(names(&paths), ["d", "c", "a", "b"]);
+    }
 }

@@ -2,7 +2,7 @@
 use crate::cli::DEFAULT_DIGEST_AUTH_TIMEOUT;
 use crate::{
     cli::Args,
-    fs::{is_symlink_entry, path_identity, resolve_target_rel, ResolvedTarget},
+    fs::{entry_identities, is_symlink_entry, resolve_target_rel, ResolvedTarget},
     server::Response,
     utils::{
         contains_ntfs_stream_syntax, is_valid_new_component, name_collision_key, names_conflict,

@@ -96,18 +96,40 @@ pub(crate) fn set_webdav_headers(res: &mut Response) {
         .insert("DAV", HeaderValue::from_static("1, 2, 3"));
 }
 
-pub(crate) async fn get_content_type(path: &Path) -> Result<String> {
-    let mut buffer: Vec<u8> = vec![];
-    fs::File::open(path)
-        .await?
-        .take(1024)
-        .read_to_end(&mut buffer)
-        .await?;
+const SNIFF_LEN: usize = 1024;
+
+async fn read_sniff_buffer<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<([u8; SNIFF_LEN], usize)> {
+    let mut buffer = [0u8; SNIFF_LEN];
+    let mut read = 0;
+    while read < SNIFF_LEN {
+        match reader.read(&mut buffer[read..]).await {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok((buffer, read))
+}
+
+/// Sniff the content type of a file and rewind it for streaming.
+///
+/// Reads at most 1024 bytes from the current position of `file`, then seeks
+/// the same handle back to offset 0 on success. Callers must provide a file
+/// positioned at offset 0 and may rely on the returned handle starting at
+/// offset 0. If reading or seeking fails, an error is returned and the file
+/// position is unspecified.
+pub(crate) async fn get_content_type(file: &mut fs::File, path: &Path) -> Result<String> {
+    let (buffer, read) = read_sniff_buffer(file).await?;
+    file.seek(SeekFrom::Start(0)).await?;
+    let buffer = &buffer[..read];
     let mime = mime_guess::from_path(path).first();
-    let is_text = content_inspector::inspect(&buffer).is_text();
+    let is_text = content_inspector::inspect(buffer).is_text();
     let content_type = if is_text {
         let mut detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Allow);
-        detector.feed(&buffer, buffer.len() < 1024);
+        detector.feed(buffer, read < SNIFF_LEN);
         let enc = detector.guess(None, chardetng::Utf8Detection::Allow);
         let charset = format!("; charset={}", enc.name());
         match mime {
@@ -130,5 +152,95 @@ impl Server {
         www_authenticate(res, &self.args, stale)?;
         *res.status_mut() = StatusCode::UNAUTHORIZED;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use assert_fs::prelude::*;
+    use tokio::io::AsyncReadExt;
+
+    async fn content_type_of(path: &Path) -> String {
+        let mut file = fs::File::open(path).await.unwrap();
+        get_content_type(&mut file, path).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn get_content_type_sniff_boundaries_and_seek_back() {
+        let dir = assert_fs::TempDir::new().unwrap();
+        for (name, len) in [
+            ("empty.txt", 0),
+            ("b1023.txt", 1023),
+            ("b1024.txt", 1024),
+            ("b1025.txt", 1025),
+        ] {
+            let path = dir.child(name);
+            path.write_binary(&vec![b'a'; len]).unwrap();
+            assert_eq!(
+                content_type_of(path.path()).await,
+                "text/plain; charset=UTF-8",
+                "{name}"
+            );
+            let mut file = fs::File::open(path.path()).await.unwrap();
+            let _ = get_content_type(&mut file, path.path()).await.unwrap();
+            let mut contents = Vec::new();
+            file.read_to_end(&mut contents).await.unwrap();
+            assert_eq!(contents.len(), len, "{name} should be rewound to offset 0");
+        }
+    }
+
+    struct InterruptOnce {
+        interrupted: bool,
+        data: &'static [u8],
+        pos: usize,
+    }
+
+    impl tokio::io::AsyncRead for InterruptOnce {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if !self.interrupted {
+                self.interrupted = true;
+                return std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "interrupted",
+                )));
+            }
+            let remaining = &self.data[self.pos..];
+            let len = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..len]);
+            self.pos += len;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn read_sniff_buffer_retries_interrupted() {
+        let mut reader = InterruptOnce {
+            interrupted: false,
+            data: b"hello",
+            pos: 0,
+        };
+        let (buffer, read) = read_sniff_buffer(&mut reader).await.unwrap();
+        assert_eq!(&buffer[..read], b"hello");
+    }
+
+    #[tokio::test]
+    async fn get_content_type_detects_binary_and_gbk_after_seek_reset() {
+        let dir = assert_fs::TempDir::new().unwrap();
+        let binary = dir.child("bin");
+        binary
+            .write_binary(b"\x7f\x45\x4c\x46\x02\x01\x00\x00")
+            .unwrap();
+        assert_eq!(
+            content_type_of(binary.path()).await,
+            "application/octet-stream"
+        );
+        let gbk = dir.child("gbk.txt");
+        gbk.write_binary(b"\xca\xc0\xbd\xe7").unwrap();
+        assert_eq!(content_type_of(gbk.path()).await, "text/plain; charset=GBK");
     }
 }

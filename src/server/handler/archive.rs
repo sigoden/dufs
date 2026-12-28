@@ -2,7 +2,7 @@ use super::*;
 
 pub(crate) struct ZipDirConfig {
     pub(crate) access_paths: GuardedAccess,
-    pub(crate) hidden: Vec<String>,
+    pub(crate) hidden: Arc<HiddenPatterns>,
     pub(crate) compression: CompressionLevel,
     pub(crate) follow_symlinks: bool,
     pub(crate) serve_path: PathBuf,
@@ -31,7 +31,7 @@ pub(crate) async fn zip_dir<W: AsyncWrite + Unpin>(
             access_paths,
             running,
             path: dir.to_path_buf(),
-            hidden: Arc::new(hidden),
+            hidden,
             follow_symlinks,
             serve_path,
             auth,
@@ -42,10 +42,8 @@ pub(crate) async fn zip_dir<W: AsyncWrite + Unpin>(
             // Include both files and directories. Symbolic links are already
             // resolved by `follow_links`, so `file_type` reports the target's
             // type.
-            x.path().symlink_metadata().is_ok() && {
-                let file_type = x.file_type();
-                file_type.is_file() || file_type.is_dir()
-            }
+            let file_type = x.file_type();
+            file_type.is_file() || file_type.is_dir()
         },
     );
     pin_mut!(entries);
@@ -94,7 +92,7 @@ impl Server {
             return Ok(());
         }
         let path = path.to_owned();
-        let hidden = self.args.hidden.clone();
+        let hidden = self.hidden.clone();
         let running = self.running.clone();
         let compression = self.args.compress.to_compression();
         let follow_symlinks = self.args.external_symlinks;
