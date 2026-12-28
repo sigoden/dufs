@@ -1116,11 +1116,17 @@ impl Server {
     ) -> Result<()> {
         if path.extension().is_none() {
             let index_path = self.args.serve_path.join(INDEX_NAME);
-            if self
-                .args
-                .auth
-                .can_read(user.as_deref(), INDEX_NAME, &self.args.serve_path)
+            let index_is_file = fs::metadata(&index_path)
                 .await
+                .ok()
+                .map(|meta| meta.is_file())
+                .unwrap_or_default();
+            if index_is_file
+                && self
+                    .args
+                    .auth
+                    .can_read(user.as_deref(), INDEX_NAME, &self.args.serve_path)
+                    .await
                 && !self
                     .guard_root_contained(&index_path, RootGuardMode::Target)
                     .await
