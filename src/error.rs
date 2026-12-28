@@ -1,4 +1,4 @@
-use crate::http_utils::body_full;
+use crate::http::body_full;
 use crate::server::Response;
 
 use hyper::header::HeaderValue;

@@ -1,25 +1,5 @@
-use bytes::{Bytes, BytesMut};
-use futures_util::Stream;
-use http_body_util::{combinators::BoxBody, BodyExt, Full};
-use hyper::{
-    body::{Body, Incoming},
-    header::{HeaderValue, CONNECTION},
-    Response, Version,
-};
-use std::{
-    future::Future,
-    io::{self, IoSlice},
-    pin::Pin,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    task::{Context, Poll},
-    time::Duration,
-};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::time::Sleep;
-use tokio_util::io::poll_read_buf;
+use super::*;
+use std::io::{self, IoSlice};
 
 #[derive(Debug)]
 pub struct IncomingStream {
@@ -80,9 +60,8 @@ impl<R: AsyncRead> Stream for LengthLimitedStream<R> {
             return Poll::Ready(None);
         }
 
-        let reader = match this.reader.as_pin_mut() {
-            Some(r) => r,
-            None => return Poll::Ready(None),
+        let Some(reader) = this.reader.as_pin_mut() else {
+            return Poll::Ready(None);
         };
 
         if this.buf.capacity() == 0 {
@@ -110,12 +89,6 @@ impl<R: AsyncRead> Stream for LengthLimitedStream<R> {
     }
 }
 
-pub fn body_full(content: impl Into<hyper::body::Bytes>) -> BoxBody<Bytes, anyhow::Error> {
-    Full::new(content.into())
-        .map_err(anyhow::Error::new)
-        .boxed()
-}
-
 /// Applies a single deadline until hyper-util's auto builder has determined
 /// whether the connection is HTTP/1 or HTTP/2. This only covers protocol
 /// detection (including a complete HTTP/2 preface); after HTTP/1 is selected,
@@ -128,7 +101,7 @@ pub struct StartupTimeoutIo<T> {
     matched: usize,
 }
 
-const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+pub(crate) const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 impl<T> StartupTimeoutIo<T> {
     pub fn new(inner: T, timeout: Duration) -> Self {
@@ -215,7 +188,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for StartupTimeoutIo<T> {
     }
 }
 
-const LINGER_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const LINGER_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Half-closes the write side of a connection and drains any bytes the client
 /// still sends before dropping the socket. Without this, closing a socket while
@@ -333,75 +306,6 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for LingerCloseIo<T> {
             }
         }
     }
-}
-
-const MAX_DRAIN_BYTES: usize = 64 * 1024;
-const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-
-fn has_connection_close<B>(res: &Response<B>) -> bool {
-    res.headers().get_all(CONNECTION).iter().any(|v| {
-        v.to_str().ok().is_some_and(|v| {
-            v.split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case("close"))
-        })
-    })
-}
-
-/// Drain small unread HTTP/1.1 request bodies (such as WebDAV `PROPFIND` XML or
-/// rejected `401` requests) before returning a response so `hyper` keeps the
-/// keep-alive connection open. If the unread body exceeds the cap or times out,
-/// explicitly send `Connection: close` so clients do not pool a closing socket.
-pub async fn drain_or_close_body<B>(
-    mut body: Incoming,
-    req_version: Version,
-    expect_continue: bool,
-    res: &mut Response<B>,
-) -> bool {
-    if req_version != Version::HTTP_11 || body.is_end_stream() {
-        return false;
-    }
-    if has_connection_close(res) {
-        // Write the response immediately. `LingerCloseIo` drains remaining
-        // request bytes before dropping the socket so the response is not lost
-        // to a TCP reset.
-        return true;
-    }
-
-    // Polling the body would make hyper send `100 Continue` before the final
-    // response. For a rejected request, that invites the client to upload the
-    // body first. Skip draining and tell the client the connection will close.
-    if expect_continue {
-        res.headers_mut()
-            .insert(CONNECTION, HeaderValue::from_static("close"));
-        return true;
-    }
-
-    let mut drained: usize = 0;
-    let ok = tokio::time::timeout(DRAIN_TIMEOUT, async {
-        while let Some(frame) = body.frame().await {
-            match frame {
-                Ok(frame) => {
-                    if let Some(data) = frame.data_ref() {
-                        drained = drained.saturating_add(data.len());
-                        if drained > MAX_DRAIN_BYTES {
-                            return false;
-                        }
-                    }
-                }
-                Err(_) => return false,
-            }
-        }
-        true
-    })
-    .await
-    .unwrap_or(false);
-
-    if !ok {
-        res.headers_mut()
-            .insert(CONNECTION, HeaderValue::from_static("close"));
-        return true;
-    }
-    false
 }
 
 #[cfg(test)]

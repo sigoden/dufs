@@ -1,25 +1,25 @@
-mod args;
 mod auth;
+mod cli;
 mod error;
+mod fs;
+mod html;
+mod http;
 mod http_logger;
-mod http_utils;
 mod logger;
-mod noscript;
-mod path_utils;
 mod server;
 mod utils;
 
 #[macro_use]
 extern crate log;
 
-use crate::args::{build_cli, print_completions, print_settings_help, Args};
-use crate::http_utils::{LingerCloseIo, StartupTimeoutIo};
+use crate::cli::{build_cli, print_completions, print_settings_help, Args};
+use crate::http::{LingerCloseIo, StartupTimeoutIo};
 use crate::server::Server;
 #[cfg(feature = "tls")]
 use crate::utils::{load_certs, load_private_key};
 
+use crate::cli::BindAddr;
 use anyhow::{anyhow, bail, Context, Result};
-use args::BindAddr;
 use clap_complete::Shell;
 use futures_util::future::join_all;
 
@@ -28,6 +28,7 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
     server::conn::auto::Builder,
 };
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr, TcpListener as StdTcpListener};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -56,16 +57,14 @@ async fn main() -> Result<()> {
     }
     if matches
         .get_many::<String>("set")
-        .map(|values| values.into_iter().any(|value| value == "help"))
-        .unwrap_or(false)
+        .is_some_and(|values| values.into_iter().any(|value| value == "help"))
     {
         print_settings_help();
         return Ok(());
     }
-    let mut args = Args::parse(matches)?;
+    let args = Args::parse(matches)?;
     logger::init(args.log_file.clone()).map_err(|e| anyhow!("Failed to init logger, {e}"))?;
-    let (new_addrs, print_addrs) = check_addrs(&args)?;
-    args.addrs = new_addrs;
+    let print_addrs = check_addrs(&args)?;
     let running = Arc::new(AtomicBool::new(true));
     let listening = print_listening(&args, &print_addrs)?;
     let handles = serve(args, running.clone())?;
@@ -127,68 +126,23 @@ fn serve(args: Args, running: Arc<AtomicBool>) -> Result<Vec<JoinHandle<()>>> {
                         let config = Arc::new(config);
                         let tls_accepter = TlsAcceptor::from(config);
 
-                        let handle = tokio::spawn(async move {
-                            loop {
-                                let Ok((stream, addr)) = listener.accept().await else {
-                                    continue;
-                                };
-                                let Ok(permit) =
-                                    acquire_connection_permit(connection_limit.as_ref()).await
-                                else {
-                                    continue;
-                                };
-                                let tls_accepter = tls_accepter.clone();
-                                let server_handle = server_handle.clone();
-                                tokio::spawn(async move {
-                                    let _permit = permit;
-                                    let stream = if tls_handshake_timeout.is_zero() {
-                                        tls_accepter.accept(stream).await.ok()
-                                    } else {
-                                        timeout(tls_handshake_timeout, tls_accepter.accept(stream))
-                                            .await
-                                            .ok()
-                                            .and_then(|v| v.ok())
-                                    };
-                                    let Some(stream) = stream else {
-                                        return;
-                                    };
-                                    handle_stream(
-                                        server_handle,
-                                        stream,
-                                        Some(addr),
-                                        header_read_timeout,
-                                    )
-                                    .await;
-                                });
-                            }
-                        });
-
+                        let handle = spawn_tls_listener(
+                            listener,
+                            tls_accepter,
+                            tls_handshake_timeout,
+                            server_handle,
+                            connection_limit,
+                            header_read_timeout,
+                        );
                         handles.push(handle);
                     }
                     (None, None) => {
-                        let handle = tokio::spawn(async move {
-                            loop {
-                                let Ok((stream, addr)) = listener.accept().await else {
-                                    continue;
-                                };
-                                let Ok(permit) =
-                                    acquire_connection_permit(connection_limit.as_ref()).await
-                                else {
-                                    continue;
-                                };
-                                let server_handle = server_handle.clone();
-                                tokio::spawn(async move {
-                                    let _permit = permit;
-                                    handle_stream(
-                                        server_handle,
-                                        stream,
-                                        Some(addr),
-                                        header_read_timeout,
-                                    )
-                                    .await;
-                                });
-                            }
-                        });
+                        let handle = spawn_plain_listener(
+                            listener,
+                            server_handle,
+                            connection_limit,
+                            header_read_timeout,
+                        );
                         handles.push(handle);
                     }
                     _ => {
@@ -198,41 +152,152 @@ fn serve(args: Args, running: Arc<AtomicBool>) -> Result<Vec<JoinHandle<()>>> {
             }
             #[cfg(unix)]
             BindAddr::SocketPath(path) => {
-                let socket_path = if path.starts_with("@")
+                let socket_path = if path.starts_with('@')
                     && cfg!(any(target_os = "linux", target_os = "android"))
                 {
+                    use std::os::unix::ffi::OsStringExt;
                     let mut path_buf = path.as_bytes().to_vec();
                     path_buf[0] = b'\0';
-                    unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(&path_buf) }
-                        .to_os_string()
+                    std::ffi::OsString::from_vec(path_buf)
                 } else {
                     let _ = std::fs::remove_file(path);
                     path.into()
                 };
                 let listener = tokio::net::UnixListener::bind(socket_path)
                     .with_context(|| format!("Failed to bind `{path}`"))?;
-                let handle = tokio::spawn(async move {
-                    loop {
-                        let Ok((stream, _addr)) = listener.accept().await else {
-                            continue;
-                        };
-                        let Ok(permit) = acquire_connection_permit(connection_limit.as_ref()).await
-                        else {
-                            continue;
-                        };
-                        let server_handle = server_handle.clone();
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            handle_stream(server_handle, stream, None, header_read_timeout).await;
-                        });
-                    }
-                });
-
+                let handle = spawn_plain_listener(
+                    listener,
+                    server_handle,
+                    connection_limit,
+                    header_read_timeout,
+                );
                 handles.push(handle);
             }
         }
     }
     Ok(handles)
+}
+
+trait ConnectionListener: Send + Sync {
+    type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+    type Addr: Send + 'static;
+
+    // `async fn` in traits does not guarantee the returned future is `Send`.
+    fn accept(&self) -> impl Future<Output = std::io::Result<(Self::Stream, Self::Addr)>> + Send;
+}
+
+// Clippy's `manual_async_fn` suggestion cannot express the explicit `Send`
+// bound required by the trait signature above.
+#[allow(clippy::manual_async_fn)]
+impl ConnectionListener for TcpListener {
+    type Stream = tokio::net::TcpStream;
+    type Addr = Option<SocketAddr>;
+
+    fn accept(&self) -> impl Future<Output = std::io::Result<(Self::Stream, Self::Addr)>> + Send {
+        async move {
+            TcpListener::accept(self)
+                .await
+                .map(|(stream, addr)| (stream, Some(addr)))
+        }
+    }
+}
+
+// Clippy's `manual_async_fn` suggestion cannot express the explicit `Send`
+// bound required by the trait signature above.
+#[cfg(unix)]
+#[allow(clippy::manual_async_fn)]
+impl ConnectionListener for tokio::net::UnixListener {
+    type Stream = tokio::net::UnixStream;
+    type Addr = Option<SocketAddr>;
+
+    fn accept(&self) -> impl Future<Output = std::io::Result<(Self::Stream, Self::Addr)>> + Send {
+        async move {
+            tokio::net::UnixListener::accept(self)
+                .await
+                .map(|(stream, _)| (stream, None))
+        }
+    }
+}
+
+fn spawn_listener<L, F, Fut>(
+    listener: L,
+    server_handle: Arc<Server>,
+    connection_limit: Option<Arc<Semaphore>>,
+    header_read_timeout: Duration,
+    handle_connection: F,
+) -> JoinHandle<()>
+where
+    L: ConnectionListener + Send + 'static,
+    F: FnOnce(L::Stream, L::Addr, Arc<Server>, Duration) -> Fut + Clone + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, addr)) = listener.accept().await else {
+                continue;
+            };
+            let Ok(permit) = acquire_connection_permit(connection_limit.as_ref()).await else {
+                continue;
+            };
+            let handle_connection = handle_connection.clone();
+            let server_handle = server_handle.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                handle_connection(stream, addr, server_handle, header_read_timeout).await;
+            });
+        }
+    })
+}
+
+fn spawn_plain_listener<L>(
+    listener: L,
+    server_handle: Arc<Server>,
+    connection_limit: Option<Arc<Semaphore>>,
+    header_read_timeout: Duration,
+) -> JoinHandle<()>
+where
+    L: ConnectionListener<Addr = Option<SocketAddr>> + Send + 'static,
+{
+    spawn_listener(
+        listener,
+        server_handle,
+        connection_limit,
+        header_read_timeout,
+        |stream, addr, server_handle, header_read_timeout| async move {
+            handle_stream(server_handle, stream, addr, header_read_timeout).await;
+        },
+    )
+}
+
+#[cfg(feature = "tls")]
+fn spawn_tls_listener(
+    listener: TcpListener,
+    tls_accepter: TlsAcceptor,
+    tls_handshake_timeout: Duration,
+    server_handle: Arc<Server>,
+    connection_limit: Option<Arc<Semaphore>>,
+    header_read_timeout: Duration,
+) -> JoinHandle<()> {
+    spawn_listener(
+        listener,
+        server_handle,
+        connection_limit,
+        header_read_timeout,
+        move |stream, addr, server_handle, header_read_timeout| async move {
+            let stream = if tls_handshake_timeout.is_zero() {
+                tls_accepter.accept(stream).await.ok()
+            } else {
+                timeout(tls_handshake_timeout, tls_accepter.accept(stream))
+                    .await
+                    .ok()
+                    .and_then(|v| v.ok())
+            };
+            let Some(stream) = stream else {
+                return;
+            };
+            handle_stream(server_handle, stream, addr, header_read_timeout).await;
+        },
+    )
 }
 
 async fn acquire_connection_permit(
@@ -258,9 +323,9 @@ async fn handle_stream<T>(
         let handle = handle.clone();
         let linger_needed = service_linger_needed.clone();
         async move {
-            let (res, needs_linger) = handle.call(request, addr).await?;
-            linger_needed.store(needs_linger, Ordering::Release);
-            Ok::<_, hyper::Error>(res)
+            let outcome = handle.call(request, addr).await?;
+            linger_needed.store(outcome.linger_needed, Ordering::Release);
+            Ok::<_, hyper::Error>(outcome.response)
         }
     });
 
@@ -309,8 +374,7 @@ fn create_listener(addr: SocketAddr) -> Result<TcpListener> {
     Ok(listener)
 }
 
-fn check_addrs(args: &Args) -> Result<(Vec<BindAddr>, Vec<BindAddr>)> {
-    let mut new_addrs = vec![];
+fn check_addrs(args: &Args) -> Result<Vec<BindAddr>> {
     let mut print_addrs = vec![];
     let has_unspecified = args
         .addrs
@@ -322,7 +386,6 @@ fn check_addrs(args: &Args) -> Result<(Vec<BindAddr>, Vec<BindAddr>)> {
         (vec![], vec![])
     };
     for bind_addr in args.addrs.iter() {
-        new_addrs.push(bind_addr.clone());
         match bind_addr {
             BindAddr::IpAddr(ip) => match &ip {
                 IpAddr::V4(_) => {
@@ -345,7 +408,7 @@ fn check_addrs(args: &Args) -> Result<(Vec<BindAddr>, Vec<BindAddr>)> {
         }
     }
     print_addrs.sort_unstable();
-    Ok((new_addrs, print_addrs))
+    Ok(print_addrs)
 }
 
 fn interface_addrs() -> Result<(Vec<BindAddr>, Vec<BindAddr>)> {
