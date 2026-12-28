@@ -3,7 +3,7 @@ use super::*;
 pub(crate) async fn sha256_file(path: &Path) -> Result<String> {
     let mut file = fs::File::open(path).await?;
     let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 8192];
+    let mut buffer = vec![0u8; BUF_SIZE];
 
     loop {
         let bytes_read = file.read(&mut buffer).await?;
@@ -64,8 +64,8 @@ impl Server {
         head_only: bool,
         res: &mut Response,
     ) -> Result<()> {
-        let (file, meta) = tokio::join!(fs::File::open(path), fs::metadata(path),);
-        let (mut file, meta) = (file?, meta?);
+        let mut file = fs::File::open(path).await?;
+        let meta = file.metadata().await?;
         let size = meta.len();
         let cache_headers = extract_cache_headers(&meta);
         if !check_preconditions(headers, true, &cache_headers, NotModifiedPolicy::Allow, res) {
@@ -103,7 +103,7 @@ impl Server {
             None
         };
 
-        let content_type = get_content_type(path).await?;
+        let content_type = get_content_type(&mut file, path).await?;
         res.headers_mut()
             .insert(CONTENT_TYPE, HeaderValue::from_str(&content_type)?);
 
@@ -164,7 +164,7 @@ impl Server {
                 // Stream the parts instead of materializing the whole body
                 // in memory.
                 let stream = async_stream::try_stream! {
-                    let mut buffer = vec![0; BUF_SIZE];
+                    let mut buffer = bytes::BytesMut::with_capacity(BUF_SIZE);
                     for (start, end) in ranges {
                         file.seek(SeekFrom::Start(start)).await?;
                         let part_header = format!(
@@ -174,8 +174,9 @@ impl Server {
                         let mut remaining = end - start + 1;
                         while remaining > 0 {
                             let want = remaining.min(BUF_SIZE as u64) as usize;
+                            buffer.resize(want, 0);
                             file.read_exact(&mut buffer[..want]).await?;
-                            yield Bytes::copy_from_slice(&buffer[..want]);
+                            yield buffer.split().freeze();
                             remaining -= want as u64;
                         }
                         yield Bytes::from_static(b"\r\n");
@@ -228,5 +229,25 @@ impl Server {
             *res.body_mut() = body_full(output);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use assert_fs::prelude::*;
+
+    #[tokio::test]
+    async fn sha256_file_reads_across_buffer_boundaries() {
+        let dir = assert_fs::TempDir::new().unwrap();
+        let file = dir.child("large.bin");
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        file.write_binary(&data).unwrap();
+        let output = sha256_file(file.path()).await.unwrap();
+        // sha256 of bytes (i % 251) for i in 0..200000
+        assert_eq!(
+            output,
+            "e24bc62381f1224fbbb74688663f8f9743b9680b193edd666835e97b06e730eb"
+        );
     }
 }

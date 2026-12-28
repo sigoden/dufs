@@ -696,3 +696,35 @@ fn resumable_upload_invalid_offset(
     }
     Ok(())
 }
+
+#[rstest]
+fn get_large_file_and_range_after_content_sniff(server: TestServer) -> Result<(), Error> {
+    let data: Vec<u8> = (0..200_000u32).map(|i| b'a' + (i % 26) as u8).collect();
+    std::fs::write(server.path().join("large.txt"), &data)?;
+    let url = format!("{}large.txt", server.url());
+
+    let resp = reqwest::blocking::get(&url)?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("content-type").unwrap(),
+        "text/plain; charset=UTF-8"
+    );
+    assert_eq!(resp.headers().get("content-length").unwrap(), "200000");
+    assert_eq!(resp.bytes()?.as_ref(), data.as_slice());
+
+    let resp = fetch!(b"GET", &url)
+        .header("range", "bytes=150000-199999")
+        .send()?;
+    assert_eq!(resp.status(), 206);
+    assert_eq!(
+        resp.headers().get("content-range").unwrap(),
+        "bytes 150000-199999/200000"
+    );
+    assert_eq!(resp.bytes()?.as_ref(), &data[150_000..]);
+
+    let resp = fetch!(b"HEAD", &url).send()?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("content-length").unwrap(), "200000");
+    assert_eq!(resp.text()?, "");
+    Ok(())
+}

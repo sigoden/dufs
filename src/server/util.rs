@@ -7,6 +7,16 @@ pub(crate) fn system_time_to_millis(time: &SystemTime) -> u64 {
         .as_millis() as u64
 }
 
+pub(crate) fn render_html_template(
+    template: &str,
+    uri_prefix: &str,
+    assets_prefix: &str,
+) -> String {
+    template
+        .replace("__ASSETS_PREFIX__", &format!("{uri_prefix}{assets_prefix}"))
+        .replace("__PATH_PREFIX__", uri_prefix)
+}
+
 pub(crate) fn normalize_path(path: &Path) -> String {
     let path = path.to_str().unwrap_or_default();
     if cfg!(windows) {
@@ -91,15 +101,47 @@ pub(crate) async fn copy_new_file(src: &Path, dest: &Path) -> std::io::Result<()
     Ok(())
 }
 
-pub(crate) fn is_hidden(hidden: &[String], file_name: &str, is_dir: bool) -> bool {
-    hidden.iter().any(|v| {
-        if is_dir {
-            if let Some(x) = v.strip_suffix('/') {
-                return glob(x, file_name);
+#[derive(Debug, Default, Clone)]
+pub(crate) struct HiddenPatterns {
+    patterns: Vec<HiddenPattern>,
+}
+
+#[derive(Debug, Clone)]
+struct HiddenPattern {
+    full: Option<::glob::Pattern>,
+    dir_only: Option<::glob::Pattern>,
+}
+
+impl HiddenPatterns {
+    pub(crate) fn new(patterns: &[String]) -> Self {
+        let patterns = patterns
+            .iter()
+            .map(|value| {
+                let dir_only = value
+                    .strip_suffix('/')
+                    .and_then(|value| ::glob::Pattern::new(value).ok());
+                HiddenPattern {
+                    full: ::glob::Pattern::new(value).ok(),
+                    dir_only,
+                }
+            })
+            .collect();
+        Self { patterns }
+    }
+
+    pub(crate) fn matches(&self, file_name: &str, is_dir: bool) -> bool {
+        self.patterns.iter().any(|pattern| {
+            if is_dir {
+                if let Some(dir_only) = &pattern.dir_only {
+                    return dir_only.matches(file_name);
+                }
             }
-        }
-        glob(v, file_name)
-    })
+            pattern
+                .full
+                .as_ref()
+                .is_some_and(|pattern| pattern.matches(file_name))
+        })
+    }
 }
 
 pub(crate) fn parse_upload_offset(
@@ -197,6 +239,24 @@ mod tests {
     }
 
     #[test]
+    fn render_html_template_replaces_assets_before_path_prefix() {
+        assert_eq!(
+            render_html_template(
+                "<a href=\"__PATH_PREFIX__\"><img src=\"__ASSETS_PREFIX__x.png\"></a>",
+                "/files/",
+                "__dufs_v1__/"
+            ),
+            "<a href=\"/files/\"><img src=\"/files/__dufs_v1__/x.png\"></a>"
+        );
+        // Replacing assets first means a token embedded in the URI prefix is
+        // not expanded a second time.
+        assert_eq!(
+            render_html_template("__ASSETS_PREFIX__", "__ASSETS_PREFIX__", "x/"),
+            "__ASSETS_PREFIX__x/"
+        );
+    }
+
+    #[test]
     fn parse_overwrite_accepts_case_insensitive_boolean_literals() {
         assert_eq!(parse_overwrite(&HeaderMap::new()), Some(true));
 
@@ -255,22 +315,29 @@ mod tests {
         assert!(parse_upload_offset(&headers, 20).is_err());
     }
 
+    fn compiled_hidden(patterns: &[&str]) -> HiddenPatterns {
+        HiddenPatterns::new(&patterns.iter().map(|v| v.to_string()).collect::<Vec<_>>())
+    }
+
     #[test]
     fn is_hidden_matches_files_directories_and_directory_only_patterns() {
-        let hidden = vec![
-            "*.tmp".to_string(),
-            ".git".to_string(),
-            "private/".to_string(),
-            "cache*".to_string(),
-        ];
-        assert!(is_hidden(&hidden, "draft.tmp", false));
-        assert!(is_hidden(&hidden, ".git", true));
+        let hidden = compiled_hidden(&["*.tmp", ".git", "private/", "cache*"]);
+        assert!(hidden.matches("draft.tmp", false));
+        assert!(hidden.matches(".git", true));
         // A trailing slash only matches directories.
-        assert!(is_hidden(&hidden, "private", true));
-        assert!(!is_hidden(&hidden, "private", false));
-        assert!(is_hidden(&hidden, "cache-data", true));
-        assert!(!is_hidden(&hidden, "public.txt", false));
-        assert!(!is_hidden(&[], "anything", false));
+        assert!(hidden.matches("private", true));
+        assert!(!hidden.matches("private", false));
+        assert!(hidden.matches("cache-data", true));
+        assert!(!hidden.matches("public.txt", false));
+        assert!(!compiled_hidden(&[]).matches("anything", false));
+    }
+
+    #[test]
+    fn invalid_hidden_patterns_never_match() {
+        let hidden = compiled_hidden(&["[", "dir/["]);
+        assert!(!hidden.matches("[", false));
+        assert!(!hidden.matches("anything", true));
+        assert!(!hidden.matches("dir", true));
     }
 
     #[test]

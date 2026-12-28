@@ -1,8 +1,14 @@
 use super::*;
 
 pub fn encode_uri(v: &str) -> String {
-    let parts: Vec<_> = v.split('/').map(urlencoding::encode).collect();
-    parts.join("/")
+    let mut output = String::with_capacity(v.len());
+    for (index, part) in v.split('/').enumerate() {
+        if index > 0 {
+            output.push('/');
+        }
+        urlencoding::Encoded::new(part).append_to(&mut output);
+    }
+    output
 }
 
 pub fn decode_uri(v: &str) -> Option<Cow<'_, str>> {
@@ -115,6 +121,7 @@ pub fn try_get_file_name(path: &Path) -> Result<&str> {
         .ok_or_else(|| anyhow!("Failed to get file name of `{}`", path.display()))
 }
 
+#[cfg(test)]
 pub fn glob(pattern: &str, target: &str) -> bool {
     let Ok(pat) = ::glob::Pattern::new(pattern) else {
         return false;
@@ -125,6 +132,40 @@ pub fn glob(pattern: &str, target: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encode_uri_preserves_segments_and_matches_urlencoding() {
+        let legacy = |value: &str| {
+            value
+                .split('/')
+                .map(urlencoding::encode)
+                .collect::<Vec<_>>()
+                .join("/")
+        };
+        let cases = [
+            "",
+            "/",
+            "a/b",
+            "a//b/",
+            "hello world.txt",
+            "100%.txt",
+            "a?b#c&d=e+f",
+            r"a\b\c",
+            "中文/😀 file",
+            "\t\r\n",
+            "AZaz09-_.~",
+            "!*'()@$,;=:[]",
+            "café",
+        ];
+        for value in cases {
+            assert_eq!(encode_uri(value), legacy(value), "{value:?}");
+        }
+        assert_eq!(
+            encode_uri("中文/😀 file"),
+            "%E4%B8%AD%E6%96%87/%F0%9F%98%80%20file"
+        );
+        assert_eq!(encode_uri("a//b"), "a//b");
+    }
 
     #[test]
     fn test_name_conflicts() {

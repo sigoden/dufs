@@ -354,3 +354,52 @@ fn asset_drive_relative_path_is_not_served(tmpdir: TempDir, port: Port) -> Resul
     child.kill()?;
     Ok(())
 }
+
+#[rstest]
+fn assets_override_template_placeholders_and_dynamic_data(
+    tmpdir: TempDir,
+    port: Port,
+) -> Result<(), Error> {
+    let ver = env!("CARGO_PKG_VERSION");
+    let index = concat!(
+        "<link href=\"__ASSETS_PREFIX__a.css\">",
+        "<a href=\"__PATH_PREFIX__\">__PATH_PREFIX__</a>",
+        "<template id=\"index-data\">__INDEX_DATA__</template>",
+        "<img src=\"__ASSETS_PREFIX__b.png\">"
+    );
+    std::fs::write(tmpdir.join(format!("{}index.html", DIR_ASSETS)), index)?;
+    let mut child = Command::new(assert_cmd::cargo::cargo_bin!())
+        .arg(tmpdir.path())
+        .arg("-p")
+        .arg(port.to_string())
+        .arg("--assets")
+        .arg(tmpdir.join(DIR_ASSETS))
+        .arg("--path-prefix")
+        .arg("xyz")
+        .stdout(Stdio::piped())
+        .spawn_locked()?;
+    wait_for_port(&port);
+
+    let base = format!("http://localhost:{port}/xyz");
+    let prefix = format!("/xyz/__dufs_v{ver}__/");
+    let resp = reqwest::blocking::get(format!("{base}/"))?;
+    assert_eq!(resp.status(), 200);
+    let root_text = resp.text()?;
+    assert!(root_text.starts_with(&format!(
+        "<link href=\"{prefix}a.css\"><a href=\"/xyz/\">/xyz/</a><template id=\"index-data\">"
+    )));
+    assert!(root_text.ends_with(&format!("</template><img src=\"{prefix}b.png\">")));
+    let root_json = utils::retrieve_json(&root_text).unwrap();
+    assert_eq!(root_json["href"], "/");
+    assert!(root_json["paths"].as_array().is_some());
+
+    let resp = reqwest::blocking::get(format!("{base}/dir1/"))?;
+    assert_eq!(resp.status(), 200);
+    let dir_text = resp.text()?;
+    let dir_json = utils::retrieve_json(&dir_text).unwrap();
+    assert_eq!(dir_json["href"], "/dir1");
+    assert_ne!(root_json, dir_json);
+
+    child.kill()?;
+    Ok(())
+}

@@ -1,13 +1,14 @@
 use std::{
     collections::HashMap,
     fmt::Write as _,
+    net::SocketAddr,
     str::FromStr,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use jiff::{tz::Offset, ZonedDateTime};
 
-use crate::{auth::get_auth_user, server::Request, utils::decode_uri};
+use crate::{auth::get_auth_user, utils::decode_uri};
 
 pub const DEFAULT_LOG_FORMAT: &str =
     r#"$time_iso8601 $log_level - $remote_addr "$request" $status"#;
@@ -15,6 +16,9 @@ pub const DEFAULT_LOG_FORMAT: &str =
 #[derive(Debug, Clone, PartialEq)]
 pub struct HttpLogger {
     elements: Vec<LogElement>,
+    needs_time_local: bool,
+    needs_time_iso8601: bool,
+    needs_msec: bool,
 }
 
 impl Default for HttpLogger {
@@ -33,33 +37,53 @@ enum LogElement {
 }
 
 impl HttpLogger {
-    pub fn data(&self, req: &Request) -> HashMap<String, String> {
+    pub fn data<B>(
+        &self,
+        req: &hyper::Request<B>,
+        addr: Option<SocketAddr>,
+    ) -> HashMap<String, String> {
         let mut data = HashMap::default();
-        let mut request_vars_inserted = false;
+        let mut decoded_uri: Option<String> = None;
         for element in &self.elements {
             match element {
                 LogElement::Variable(name) => match name.as_str() {
                     "request" | "request_method" | "request_uri" => {
-                        if request_vars_inserted {
+                        if data.contains_key(name.as_str()) {
                             continue;
                         }
-                        request_vars_inserted = true;
-                        let uri = req.uri().to_string();
-                        let decoded_uri = decode_uri(&uri)
-                            .map(std::borrow::Cow::into_owned)
-                            .unwrap_or(uri);
-                        data.entry("request".to_string())
-                            .or_insert_with(|| format!("{} {decoded_uri}", req.method()));
-                        data.entry("request_method".to_string())
-                            .or_insert_with(|| req.method().to_string());
-                        data.entry("request_uri".to_string())
-                            .or_insert_with(|| decoded_uri);
+                        let value = match name.as_str() {
+                            "request" => {
+                                let decoded = decoded_uri.get_or_insert_with(|| {
+                                    let uri = req.uri().to_string();
+                                    decode_uri(&uri)
+                                        .map(std::borrow::Cow::into_owned)
+                                        .unwrap_or(uri)
+                                });
+                                format!("{} {decoded}", req.method())
+                            }
+                            "request_method" => req.method().to_string(),
+                            "request_uri" => decoded_uri
+                                .get_or_insert_with(|| {
+                                    let uri = req.uri().to_string();
+                                    decode_uri(&uri)
+                                        .map(std::borrow::Cow::into_owned)
+                                        .unwrap_or(uri)
+                                })
+                                .clone(),
+                            _ => unreachable!(),
+                        };
+                        data.insert(name.to_string(), value);
                     }
                     "remote_user" => {
                         if let Some(user) =
                             req.headers().get("authorization").and_then(get_auth_user)
                         {
                             data.insert(name.to_string(), user);
+                        }
+                    }
+                    "remote_addr" => {
+                        if let Some(addr) = addr {
+                            data.insert(name.to_string(), addr.ip().to_string());
                         }
                     }
                     _ => {}
@@ -80,17 +104,36 @@ impl HttpLogger {
             return;
         }
         let is_error = err.is_some();
-        let now = ZonedDateTime::now();
-        let time_local = now.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string();
-        let time_iso8601 = if now.offset() == Offset::UTC {
-            now.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
+        let (time_local, time_iso8601) = if self.needs_time_local || self.needs_time_iso8601 {
+            let now = ZonedDateTime::now();
+            let local = if self.needs_time_local
+                || (self.needs_time_iso8601 && now.offset() != Offset::UTC)
+            {
+                now.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string()
+            } else {
+                String::new()
+            };
+            let iso8601 = if self.needs_time_iso8601 {
+                if now.offset() == Offset::UTC {
+                    now.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
+                } else {
+                    local.clone()
+                }
+            } else {
+                String::new()
+            };
+            (local, iso8601)
         } else {
-            time_local.clone()
+            (String::new(), String::new())
         };
-        let msec = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| format!("{:.3}", d.as_secs_f64()))
-            .unwrap_or_default();
+        let msec = if self.needs_msec {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| format!("{:.3}", d.as_secs_f64()))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let log_level = if is_error { "ERROR" } else { "INFO" };
 
         let mut output = String::new();
@@ -173,7 +216,20 @@ impl FromStr for HttpLogger {
         if !literal.is_empty() {
             elements.push(LogElement::Literal(literal));
         }
-        Ok(Self { elements })
+        let uses_time = |target: &str| {
+            elements
+                .iter()
+                .any(|element| matches!(element, LogElement::Variable(name) if name == target))
+        };
+        let needs_time_local = uses_time("time_local");
+        let needs_time_iso8601 = uses_time("time_iso8601");
+        let needs_msec = uses_time("msec");
+        Ok(Self {
+            elements,
+            needs_time_local,
+            needs_time_iso8601,
+            needs_msec,
+        })
     }
 }
 
@@ -201,4 +257,74 @@ pub(crate) fn sanitize_log_value(s: &str) -> String {
     let mut output = String::with_capacity(s.len());
     push_sanitized(&mut output, s);
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_only_collects_variables_the_format_uses() {
+        let logger: HttpLogger = r#"$request_method|$http_user_agent"#.parse().unwrap();
+        let req = hyper::Request::builder()
+            .method("PATCH")
+            .uri("/dir/file%20name?x=1")
+            .header("user-agent", "curl/8")
+            .body(())
+            .unwrap();
+        let data = logger.data(&req, None);
+        assert_eq!(data.get("request_method").unwrap(), "PATCH");
+        assert_eq!(data.get("user-agent").unwrap(), "curl/8");
+        assert!(!data.contains_key("request"));
+        assert!(!data.contains_key("request_uri"));
+
+        let logger: HttpLogger = r#"$request|$request_uri"#.parse().unwrap();
+        let data = logger.data(&req, None);
+        assert_eq!(data.get("request").unwrap(), "PATCH /dir/file name?x=1");
+        assert_eq!(data.get("request_uri").unwrap(), "/dir/file name?x=1");
+        assert!(!data.contains_key("request_method"));
+    }
+
+    #[test]
+    fn data_only_formats_remote_addr_when_used() {
+        let addr: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        let req = hyper::Request::builder().uri("/").body(()).unwrap();
+        let logger: HttpLogger = r#"$remote_addr"#.parse().unwrap();
+        let data = logger.data(&req, Some(addr));
+        assert_eq!(data.get("remote_addr").unwrap(), "127.0.0.1");
+
+        let logger: HttpLogger = r#"$status"#.parse().unwrap();
+        let data = logger.data(&req, Some(addr));
+        assert!(data.is_empty());
+    }
+
+    #[test]
+    fn log_format_caches_referenced_time_fields() {
+        let logger: HttpLogger = r#"$time_local|$msec"#.parse().unwrap();
+        assert!(logger.needs_time_local);
+        assert!(!logger.needs_time_iso8601);
+        assert!(logger.needs_msec);
+
+        let logger: HttpLogger = r#"$time_iso8601"#.parse().unwrap();
+        assert!(!logger.needs_time_local);
+        assert!(logger.needs_time_iso8601);
+        assert!(!logger.needs_msec);
+
+        assert!(!HttpLogger::default().needs_time_local);
+    }
+
+    #[test]
+    fn log_format_parses_literals_variables_and_headers() {
+        let logger: HttpLogger = r#"lit $status|$http_x_forwarded_for|$$"#.parse().unwrap();
+        assert_eq!(
+            logger.elements,
+            vec![
+                LogElement::Literal("lit ".into()),
+                LogElement::Variable("status".into()),
+                LogElement::Literal("|".into()),
+                LogElement::Header("x-forwarded-for".into()),
+                LogElement::Literal("|$$".into()),
+            ]
+        );
+    }
 }

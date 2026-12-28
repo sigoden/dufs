@@ -14,9 +14,9 @@ use crate::html::{detect_noscript, generate_noscript_html};
 use crate::http::{body_full, drain_or_close_body, IncomingStream, LengthLimitedStream};
 use crate::http_logger::sanitize_log_value;
 use crate::utils::{
-    contains_ntfs_stream_syntax, decode_uri, encode_uri, get_file_name, glob,
-    is_valid_new_component, join_within, names_case_equivalent, parse_range, parse_range_strict,
-    to_last_modified, try_get_file_name,
+    contains_ntfs_stream_syntax, decode_uri, encode_uri, get_file_name, is_valid_new_component,
+    join_within, names_case_equivalent, parse_range, parse_range_strict, to_last_modified,
+    try_get_file_name,
 };
 
 use anyhow::{anyhow, Result};
@@ -123,6 +123,7 @@ pub struct Server {
     pub(crate) html: Cow<'static, str>,
     pub(crate) single_file_req_paths: Vec<String>,
     pub(crate) running: Arc<AtomicBool>,
+    pub(crate) hidden: Arc<HiddenPatterns>,
 }
 
 impl Server {
@@ -145,15 +146,22 @@ impl Server {
             vec![]
         };
         let html = match args.assets.as_ref() {
-            Some(path) => Cow::Owned(std::fs::read_to_string(path.join("index.html"))?),
-            None => Cow::Borrowed(INDEX_HTML),
+            Some(path) => std::fs::read_to_string(path.join("index.html"))?,
+            None => INDEX_HTML.to_string(),
         };
+        let html = Cow::Owned(render_html_template(
+            &html,
+            &args.uri_prefix,
+            &assets_prefix,
+        ));
+        let hidden = Arc::new(HiddenPatterns::new(&args.hidden));
         Ok(Self {
             args,
             running,
             single_file_req_paths,
             assets_prefix,
             html,
+            hidden,
         })
     }
 
@@ -162,19 +170,15 @@ impl Server {
         req: Request,
         addr: Option<SocketAddr>,
     ) -> Result<CallOutcome, hyper::Error> {
-        let uri = req.uri().clone();
+        let skip_access_log = req.uri().path().starts_with(&self.assets_prefix);
         let req_version = req.version();
         let expect_continue = req
             .headers()
             .get(EXPECT)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("100-continue"));
-        let assets_prefix = &self.assets_prefix;
         let enable_cors = self.args.enable_cors;
-        let mut http_log_data = self.args.http_logger.data(&req);
-        if let Some(addr) = addr {
-            http_log_data.insert("remote_addr".to_string(), addr.ip().to_string());
-        }
+        let mut http_log_data = self.args.http_logger.data(&req, addr);
 
         let (parts, body) = req.into_parts();
         let head_req = hyper::Request::from_parts(parts, ());
@@ -184,7 +188,7 @@ impl Server {
         let mut res = match self.handle(head_req, &mut body).await {
             Ok(res) => {
                 http_log_data.insert("status".to_string(), res.status().as_u16().to_string());
-                if !uri.path().starts_with(assets_prefix) {
+                if !skip_access_log {
                     self.args.http_logger.log(&http_log_data, None);
                 }
                 res
@@ -246,7 +250,6 @@ impl Server {
         let user_agent = headers
             .get("user-agent")
             .and_then(|v| v.to_str().ok())
-            .map(|v| v.to_lowercase())
             .unwrap_or_default();
 
         let authorization = headers.get(AUTHORIZATION);
@@ -283,7 +286,7 @@ impl Server {
             }
         };
 
-        if detect_noscript(&user_agent) {
+        if detect_noscript(user_agent) {
             query_params.set_flag("noscript");
         }
 
@@ -374,8 +377,12 @@ impl Server {
         };
         let path = path.as_path();
 
-        let meta = fs::metadata(path).await.ok();
-        let entry_exists = fs::symlink_metadata(path).await.is_ok();
+        let entry_meta = fs::symlink_metadata(path).await.ok();
+        let entry_exists = entry_meta.is_some();
+        let meta = match entry_meta {
+            Some(meta) if meta.file_type().is_symlink() => fs::metadata(path).await.ok(),
+            meta => meta,
+        };
         let target_miss = meta.is_none();
         let entry_miss = !entry_exists;
         let (is_dir, is_file, size) = match &meta {

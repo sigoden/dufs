@@ -25,6 +25,31 @@ pub(crate) enum RootGuardMode {
     FinalSymlinkEntry,
 }
 
+fn find_exact_name<I>(entries: I, target: &OsStr) -> Option<std::ffi::OsString>
+where
+    I: Iterator<Item = std::io::Result<std::ffi::OsString>>,
+{
+    for entry in entries {
+        let Ok(name) = entry else {
+            break;
+        };
+        if name.as_os_str() == target {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn find_exact_entry(dir: &Path, target: &str) -> Option<std::ffi::OsString> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    find_exact_name(
+        entries
+            .into_iter()
+            .map(|entry| entry.map(|entry| entry.file_name())),
+        OsStr::new(target),
+    )
+}
+
 impl Server {
     /// Whether a recursive write on the guarded path would also affect a path
     /// with a stricter rule.
@@ -232,16 +257,12 @@ impl Server {
             if part.is_empty() {
                 continue;
             }
-            let mut exact_name: Option<std::ffi::OsString> = None;
-            if let Ok(mut entries) = fs::read_dir(&path).await {
-                while let Ok(Some(entry)) = entries.next_entry().await {
-                    let name = entry.file_name();
-                    if name.as_os_str() == OsStr::new(part) {
-                        exact_name = Some(name);
-                        break;
-                    }
-                }
-            }
+            let lookup_path = path.clone();
+            let lookup_name = part.to_string();
+            let exact_name =
+                tokio::task::spawn_blocking(move || find_exact_entry(&lookup_path, &lookup_name))
+                    .await
+                    .unwrap_or(None);
             if let Some(name) = exact_name {
                 path.push(name);
                 continue;
@@ -614,5 +635,125 @@ mod tests {
         let path = root.join("a").join("b.txt");
         assert_eq!(server.relative_parts(&path), vec!["a", "b.txt"]);
         assert!(server.relative_parts(Path::new("outside")).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod exact_name_tests {
+    use super::*;
+
+    #[test]
+    fn find_exact_name_stops_at_first_scan_error() {
+        let entries = [
+            Ok(std::ffi::OsString::from("first")),
+            Err(std::io::Error::other("read error")),
+            Ok(std::ffi::OsString::from("target")),
+        ];
+        assert_eq!(
+            find_exact_name(entries.into_iter(), OsStr::new("target")),
+            None
+        );
+        let entries = [
+            Ok(std::ffi::OsString::from("target")),
+            Err(std::io::Error::other("read error")),
+        ];
+        assert_eq!(
+            find_exact_name(entries.into_iter(), OsStr::new("target")),
+            Some(std::ffi::OsString::from("target"))
+        );
+    }
+
+    #[test]
+    fn find_exact_entry_matches_large_directory_and_missing_name() {
+        let dir = assert_fs::TempDir::new().unwrap();
+        for index in 0..1500 {
+            std::fs::write(dir.path().join(format!("entry-{index}")), b"").unwrap();
+        }
+        std::fs::write(dir.path().join("target.txt"), b"").unwrap();
+        assert_eq!(
+            find_exact_entry(dir.path(), "target.txt"),
+            Some(std::ffi::OsString::from("target.txt"))
+        );
+        assert_eq!(find_exact_entry(dir.path(), "missing.txt"), None);
+        assert_eq!(find_exact_entry(&dir.path().join("not-a-dir"), "x"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_exact_name_handles_non_utf8_names() {
+        use std::os::unix::ffi::OsStringExt;
+        let invalid = std::ffi::OsString::from_vec(vec![b'f', 0xff, b'x']);
+        let entries = [
+            Ok(std::ffi::OsString::from("other")),
+            Ok(invalid.clone()),
+            Err(std::io::Error::other("read error")),
+        ];
+        assert_eq!(
+            find_exact_name(entries.into_iter(), &invalid),
+            Some(invalid)
+        );
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn find_exact_entry_handles_non_utf8_names() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = assert_fs::TempDir::new().unwrap();
+        let invalid = std::ffi::OsString::from_vec(vec![b'f', 0xff, b'x']);
+        std::fs::write(dir.path().join(&invalid), b"").unwrap();
+        assert_eq!(find_exact_entry(dir.path(), "missing"), None);
+        let entries = std::fs::read_dir(dir.path()).unwrap();
+        let found = find_exact_name(
+            entries
+                .into_iter()
+                .map(|entry| entry.map(|entry| entry.file_name())),
+            &invalid,
+        );
+        assert_eq!(found, Some(invalid));
+    }
+}
+
+#[cfg(test)]
+mod resolve_fs_path_tests {
+    use super::*;
+
+    fn server(root: &Path) -> Server {
+        Server::init(
+            Args {
+                serve_path: root.to_path_buf(),
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(true)),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn resolve_fs_path_keeps_file_component_as_missing_tail() {
+        use assert_fs::prelude::*;
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("marker.txt").write_str("x").unwrap();
+        let root = tokio::fs::canonicalize(dir.path()).await.unwrap();
+        let server = server(&root);
+        assert!(matches!(
+            server.resolve_fs_path("marker.txt/child").await,
+            FsPathResolution::Found(path) if path == root.join("marker.txt").join("child")
+        ));
+    }
+
+    #[tokio::test]
+    async fn resolve_fs_path_skips_empty_segments_and_matches_late_entry() {
+        use assert_fs::prelude::*;
+        let dir = assert_fs::TempDir::new().unwrap();
+        for index in 0..1200 {
+            dir.child(format!("d{index:04}")).touch().unwrap();
+        }
+        dir.child("dir/target.txt").write_str("x").unwrap();
+        let root = tokio::fs::canonicalize(dir.path()).await.unwrap();
+        let server = server(&root);
+        assert!(matches!(
+            server.resolve_fs_path("dir//target.txt").await,
+            FsPathResolution::Found(path) if path == root.join("dir").join("target.txt")
+        ));
     }
 }

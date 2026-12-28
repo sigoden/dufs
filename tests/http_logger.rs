@@ -114,3 +114,41 @@ fn no_log(tmpdir: TempDir, port: Port, #[case] args: &[&str]) -> Result<(), Erro
     child.kill()?;
     Ok(())
 }
+
+#[rstest]
+fn log_all_supported_variables_and_lazy_fields(tmpdir: TempDir, port: Port) -> Result<(), Error> {
+    let mut child = Command::new(assert_cmd::cargo::cargo_bin!())
+        .arg(tmpdir.path())
+        .arg("-p")
+        .arg(port.to_string())
+        .args([
+            "-a",
+            "user:pass@/:rw",
+            "--log-format",
+            "$request_method|$request_uri|$http_user_agent|$remote_user|$log_level",
+        ])
+        .stdout(Stdio::piped())
+        .spawn_locked()?;
+    wait_for_port(&port);
+    let stdout = child.stdout.as_mut().expect("Failed to get stdout");
+
+    let resp = fetch!(
+        b"GET",
+        &format!("http://localhost:{port}/dir1/?x=hello%20world")
+    )
+    .basic_auth("user", Some("pass"))
+    .header("User-Agent", "agent/1")
+    .send()?;
+    assert_eq!(resp.status(), 200);
+
+    let mut buf = [0; 2048];
+    let buf_len = stdout.read(&mut buf)?;
+    let output = std::str::from_utf8(&buf[0..buf_len])?;
+    assert_eq!(
+        output.lines().last().unwrap(),
+        "GET|/dir1/?x=hello world|agent/1|user|INFO"
+    );
+
+    child.kill()?;
+    Ok(())
+}

@@ -72,3 +72,42 @@ fn default_sort_from_set_and_query_override(
     assert_eq!(json["order"], "asc");
     Ok(())
 }
+
+#[rstest]
+fn ls_dir_sort_by_name_exact_case_order(server: TestServer) -> Result<(), Error> {
+    let dir = server.path().join("sortcase");
+    std::fs::create_dir(&dir)?;
+    for name in ["file10", "Beta", "alpha", "file2"] {
+        std::fs::write(dir.join(name), b"x")?;
+    }
+    for name in ["dir2", "Dir10", "dir1"] {
+        std::fs::create_dir(dir.join(name))?;
+    }
+    let url = format!("{}sortcase/?json", server.url());
+    let resp = reqwest::blocking::get(format!("{url}&sort=name&order=asc"))?;
+    let json: serde_json::Value = serde_json::from_str(&resp.text()?)?;
+    let names: Vec<&str> = json["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["dir1", "dir2", "Dir10", "alpha", "Beta", "file2", "file10"]
+    );
+
+    let resp = reqwest::blocking::get(format!("{url}&sort=name&order=desc"))?;
+    let json: serde_json::Value = serde_json::from_str(&resp.text()?)?;
+    let names: Vec<&str> = json["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["Dir10", "dir2", "dir1", "file10", "file2", "Beta", "alpha"]
+    );
+    Ok(())
+}

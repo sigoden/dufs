@@ -8,11 +8,21 @@ use std::fmt::Write as _;
 use xml::escape::escape_str_pcdata;
 
 pub fn detect_noscript(user_agent: &str) -> bool {
-    [
+    const NOSCRIPT_USER_AGENTS: [&str; 8] = [
         "lynx/", "w3m/", "links ", "elinks/", "curl/", "wget/", "httpie/", "aria2/",
-    ]
-    .iter()
-    .any(|v| user_agent.starts_with(v))
+    ];
+    if user_agent.is_ascii() {
+        let bytes = user_agent.as_bytes();
+        NOSCRIPT_USER_AGENTS.iter().any(|prefix| {
+            bytes.len() >= prefix.len()
+                && bytes[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        })
+    } else {
+        let lower = user_agent.to_lowercase();
+        NOSCRIPT_USER_AGENTS
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+    }
 }
 
 pub fn generate_noscript_html(data: &IndexData) -> String {
@@ -114,5 +124,31 @@ fn format_size(size: u64, path_type: PathType) -> String {
 
         let size = size as f64 / 1024.0f64.powi(i as i32);
         format!("{:.2} {}", size, UNITS[i])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_noscript_matches_prefixes_case_insensitively() {
+        for ua in [
+            "curl/8.0",
+            "CURL/8.0",
+            "Wget/1.21",
+            "HTTPie/3",
+            "Lynx/2.9",
+            "ELinks/0.12",
+            "links 2.0",
+            "aria2/1.36",
+            "w3m/0.5",
+        ] {
+            assert!(detect_noscript(ua), "{ua}");
+        }
+        assert!(!detect_noscript("Mozilla/5.0 Firefox/120"));
+        assert!(!detect_noscript(""));
+        // Non-ASCII user agents still use the same lowercasing behavior.
+        assert!(detect_noscript("CURL/8.0 中文"));
     }
 }
