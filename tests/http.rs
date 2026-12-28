@@ -675,7 +675,13 @@ fn resumable_upload_invalid_offset(
     let url = format!("{}file1", server.url());
     let resp = fetch!(b"PUT", &url).body(b"abc".to_vec()).send()?;
     assert_eq!(resp.status(), 201);
-    for range in ["bytes=4-6", "bytes=3-2", "bytes=4-6, 0-"] {
+    for range in [
+        "bytes=4-6",
+        "bytes=3-2",
+        "bytes=4-6, 0-",
+        "bytes=0-1, 4-6",
+        "bytes=0-1, -0",
+    ] {
         let resp = fetch!(b"PATCH", &url)
             .header("X-Update-Range", range)
             .body(b"123".to_vec())
