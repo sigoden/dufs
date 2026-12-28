@@ -257,13 +257,16 @@ impl AccessControl {
         (None, None, false, false)
     }
 
-    /// Resolve `path` against `access_paths` for `method`, and require the same
-    /// principal to be authorized for the canonical target as well.
+    /// Resolve `path` against `access_paths` for `method`, and honor explicit
+    /// rules for the canonical target when it differs from the request path.
     ///
     /// A request path and the object it resolves to can differ when the path
-    /// contains a symbolic link. Authorizing only the request path would let a
-    /// link inside a granted directory act as a grant for its target, so the
-    /// effective permission is the stricter of the two paths.
+    /// contains a symbolic link. Only an explicit permission rule on the
+    /// target path itself or one of its ancestors restricts the target: without
+    /// one, the permission is decided by the request path alone. When the
+    /// target has such a rule, the effective permission is the stricter of the
+    /// request path and the target, and stricter target descendants still
+    /// block recursive operations.
     ///
     /// The target check only applies inside the served root. Content outside
     /// the root has no path rules and keeps being governed by `--external-symlinks`
@@ -306,17 +309,9 @@ impl AccessControl {
         match resolve_target_rel(path, root).await {
             ResolvedTarget::Inside(resolved) => {
                 if resolved != trimmed && !is_final_symlink_delete {
-                    let target_node = access_paths.guard(&resolved, method, Some(root)).await?;
-                    // An index-only target is only a traversal node. If the
-                    // resolved object is a regular file, deny it just as a
-                    // direct request to that file would be denied.
-                    if target_node.perm().indexonly()
-                        && tokio::fs::metadata(root.join(&resolved))
-                            .await
-                            .is_ok_and(|meta| !meta.is_dir())
-                    {
-                        return None;
-                    }
+                    let target_node = access_paths
+                        .guard_symlink_target(&resolved, method, Some(root))
+                        .await?;
                     // `DELETE` and `MOVE` act on a whole directory. A symlink
                     // parent can make the request path look unrestricted while
                     // the real target contains a stricter rule, so recursive
@@ -364,7 +359,7 @@ impl AccessControl {
                         format!("{resolved_parent}/{link_name}")
                     };
                     let canonical_node = access_paths
-                        .guard(&canonical_link, method, Some(root))
+                        .guard_symlink_target(&canonical_link, method, Some(root))
                         .await?;
                     // A directory symlink still cannot remove a rule that
                     // protects its canonical link path subtree, matching a
@@ -416,11 +411,10 @@ impl AccessControl {
             return false;
         }
         match access_paths
-            .guard(&resolved, &Method::GET, Some(root))
+            .guard_symlink_target(&resolved, &Method::GET, Some(root))
             .await
         {
             Some(target) => target.has_stricter_descendant(AccessPerm::ReadWrite),
-            // The target itself has no effective permission; fail closed.
             None => true,
         }
     }
@@ -709,12 +703,55 @@ impl AccessPaths {
                 }
                 target
             }
-            Err(perm) => {
+            Err(ResolveError::Unmatched(perm)) => {
                 if perm.indexonly() {
                     return None;
                 }
                 AccessPaths::new(perm)
             }
+            Err(ResolveError::Ambiguous) => return None,
+        };
+        if !is_readonly_method(method) && !target.perm().readwrite() {
+            return None;
+        }
+        Some(target)
+    }
+
+    /// Resolve a canonical symlink target for intersecting with the request
+    /// path.
+    ///
+    /// Only an explicit permission rule (`ro`/`rw`) on the target itself or an
+    /// ancestor (including `/`) restricts the target's own permission. Without
+    /// one, the default `IndexOnly` is replaced by neutral `ReadWrite` so target
+    /// resolution neither denies the request nor lowers the request path's
+    /// permission, while explicit descendant rules are kept for subtree checks.
+    async fn guard_symlink_target(
+        &self,
+        path: &str,
+        method: &Method,
+        root: Option<&Path>,
+    ) -> Option<Self> {
+        if contains_ntfs_stream_syntax(path) {
+            return None;
+        }
+        let target = match self.resolve(path, root).await {
+            Ok((node, perm)) => {
+                let mut target = node.clone();
+                target.perm = if perm.indexonly() {
+                    AccessPerm::ReadWrite
+                } else {
+                    perm
+                };
+                target
+            }
+            Err(ResolveError::Unmatched(perm)) => AccessPaths::new(if perm.indexonly() {
+                AccessPerm::ReadWrite
+            } else {
+                perm
+            }),
+            // Ambiguous filesystem aliases between configured rules must stay
+            // fail-closed; they are not the same as an unconfigured target.
+            Err(ResolveError::Ambiguous) => return None,
         };
         if !is_readonly_method(method) && !target.perm().readwrite() {
             return None;
@@ -825,13 +862,14 @@ impl AccessPaths {
                     Some(AccessPaths::new(perm))
                 }
             }
-            Err(perm) => {
+            Err(ResolveError::Unmatched(perm)) => {
                 if perm.indexonly() {
                     None
                 } else {
                     Some(AccessPaths::new(perm))
                 }
             }
+            Err(ResolveError::Ambiguous) => None,
         }
     }
 
@@ -863,10 +901,15 @@ impl AccessPaths {
                     && node.has_stricter_child(perm, AccessPerm::ReadWrite),
                 deletable: perm.readwrite(),
             },
-            Err(perm) => EntryAccess {
+            Err(ResolveError::Unmatched(perm)) => EntryAccess {
                 perm,
                 restricted: false,
                 deletable: perm.readwrite(),
+            },
+            Err(ResolveError::Ambiguous) => EntryAccess {
+                perm: AccessPerm::IndexOnly,
+                restricted: false,
+                deletable: false,
             },
         }
     }
@@ -874,13 +917,15 @@ impl AccessPaths {
     /// Resolve `path` to its configured node and effective permission.
     ///
     /// `Ok((node, perm))` means every path component matched a configured rule
-    /// (or a filesystem alias of one). `Err(perm)` means a component has no
-    /// rule, so the path falls back to the inherited `perm`.
+    /// (or a filesystem alias of one). `Err(Unmatched(perm))` means a component
+    /// has no rule, so the path falls back to the inherited `perm`.
+    /// `Err(Ambiguous)` means several configured rules alias the same entry and
+    /// the path must be denied.
     async fn resolve<'a>(
         &'a self,
         path: &str,
         root: Option<&Path>,
-    ) -> Result<(&'a AccessPaths, AccessPerm), AccessPerm> {
+    ) -> Result<(&'a AccessPaths, AccessPerm), ResolveError> {
         self.resolve_from(path, root, &[]).await
     }
 
@@ -891,7 +936,7 @@ impl AccessPaths {
         path: &str,
         root: Option<&Path>,
         prefix: &[&str],
-    ) -> Result<(&'a AccessPaths, AccessPerm), AccessPerm> {
+    ) -> Result<(&'a AccessPaths, AccessPerm), ResolveError> {
         let parts: Vec<&str> = path
             .trim_matches('/')
             .split('/')
@@ -908,8 +953,8 @@ impl AccessPaths {
                 Some(child) => child,
                 None => match paths.find_alias(name, &base, root).await {
                     AliasMatch::Matched(child) => child,
-                    AliasMatch::None => return Err(perm),
-                    AliasMatch::Ambiguous => return Err(AccessPerm::IndexOnly),
+                    AliasMatch::None => return Err(ResolveError::Unmatched(perm)),
+                    AliasMatch::Ambiguous => return Err(ResolveError::Ambiguous),
                 },
             };
             paths = child;
@@ -1497,6 +1542,14 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 enum AliasMatch<'a> {
     None,
     Matched(&'a AccessPaths),
+    Ambiguous,
+}
+
+/// Failure to resolve a path against the permission tree.
+enum ResolveError {
+    /// No configured rule matched; carries the permission inherited from ancestors.
+    Unmatched(AccessPerm),
+    /// Multiple configured rules alias to the same directory entry; deny.
     Ambiguous,
 }
 
@@ -2213,20 +2266,131 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_guard_rejects_indexonly_file_target_through_symlink() {
+    async fn test_symlink_target_without_explicit_rule_follows_request_path() {
         use assert_fs::prelude::*;
         use std::os::unix::fs::symlink;
 
         let dir = assert_fs::TempDir::new().unwrap();
         dir.child("public").create_dir_all().unwrap();
-        dir.child("locked/secret").write_str("SECRET").unwrap();
+        dir.child("locked/secret").create_dir_all().unwrap();
+        dir.child("locked/secret/inner").write_str("INNER").unwrap();
+        dir.child("open/file").write_str("OPEN").unwrap();
         symlink("../locked/secret", dir.path().join("public/link")).unwrap();
+        symlink("../open", dir.path().join("public/open-link")).unwrap();
 
-        let auth = AccessControl::new(&["alice:pass@/public:rw,/locked/secret/inner:ro"]).unwrap();
+        let auth =
+            AccessControl::new(&["alice:pass@/public:rw,/locked/secret/inner:ro,/readonly:ro"])
+                .unwrap();
         let root = tokio::fs::canonicalize(dir.path()).await.unwrap();
+        // The link target has no explicit rule of its own or on an ancestor,
+        // so the request path governs even though the direct `locked/secret`
+        // path only has the default index-only permission.
+        assert!(
+            auth.can_access_file(Some("alice"), "public/link", &Method::GET, &root)
+                .await
+        );
+        assert!(
+            auth.can_access_file(Some("alice"), "public/link", &Method::PUT, &root)
+                .await
+        );
         assert!(
             !auth
-                .can_access_file(Some("alice"), "public/link", &Method::GET, &root)
+                .can_access_file(Some("alice"), "locked/secret", &Method::GET, &root)
+                .await
+        );
+        // A target descendant rule stays confined to that descendant.
+        assert!(
+            auth.can_access_file(Some("alice"), "public/link", &Method::GET, &root)
+                .await
+        );
+        assert!(
+            auth.can_access_file(Some("alice"), "public/link/inner", &Method::GET, &root)
+                .await
+        );
+        assert!(
+            !auth
+                .can_access_file(Some("alice"), "public/link/inner", &Method::PUT, &root)
+                .await
+        );
+        // An explicit rule on a target ancestor caps the request path.
+        dir.child("readonly/doc").write_str("DOC").unwrap();
+        symlink("../readonly/doc", dir.path().join("public/ro-link")).unwrap();
+        assert!(
+            auth.can_access_file(Some("alice"), "public/ro-link", &Method::GET, &root)
+                .await
+        );
+        assert!(
+            !auth
+                .can_access_file(Some("alice"), "public/ro-link", &Method::PUT, &root)
+                .await
+        );
+        // A neutral target with explicit descendant rules applies them.
+        let guarded = auth
+            .guard_with_target(
+                &auth.users.get("alice").unwrap().1,
+                "public/open-link",
+                &Method::GET,
+                &root,
+            )
+            .await
+            .unwrap();
+        assert_eq!(guarded.perm(), AccessPerm::ReadWrite);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_guard_symlink_target_explicit_root_rule_overrides_default() {
+        use assert_fs::prelude::*;
+        use std::os::unix::fs::symlink;
+
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("public").create_dir_all().unwrap();
+        dir.child("locked/doc").write_str("DOC").unwrap();
+        symlink("../locked/doc", dir.path().join("public/link")).unwrap();
+
+        let auth = AccessControl::new(&["alice:pass@/:ro,/public:rw"]).unwrap();
+        let root = tokio::fs::canonicalize(dir.path()).await.unwrap();
+        assert!(
+            auth.can_access_file(Some("alice"), "public/link", &Method::GET, &root)
+                .await
+        );
+        assert!(
+            !auth
+                .can_access_file(Some("alice"), "public/link", &Method::PUT, &root)
+                .await
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_ambiguous_target_aliases_stay_denied_through_symlink() {
+        use assert_fs::prelude::*;
+        use std::os::unix::fs::symlink;
+
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("public").create_dir_all().unwrap();
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, "SECRET").unwrap();
+        std::fs::hard_link(&secret, dir.path().join("alias.txt")).unwrap();
+        std::fs::hard_link(&secret, dir.path().join("c.txt")).unwrap();
+        symlink("../c.txt", dir.path().join("public/link")).unwrap();
+
+        let auth =
+            AccessControl::new(&["alice:pass@/public:rw,/secret.txt:ro,/alias.txt:rw"]).unwrap();
+        let root = tokio::fs::canonicalize(dir.path()).await.unwrap();
+        // The target entry's name resolves to two conflicting configured rules.
+        for path in ["c.txt", "public/link"] {
+            for method in [Method::GET, Method::PUT] {
+                assert!(
+                    !auth
+                        .can_access_file(Some("alice"), path, &method, &root)
+                        .await,
+                    "{path} {method}"
+                );
+            }
+        }
+        assert!(
+            auth.target_has_restricted_descendant(Some("alice"), "public/link", &root)
                 .await
         );
     }

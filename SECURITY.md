@@ -20,28 +20,31 @@ communicate later to fill in any details we need after that first note is shared
 
 ## Access Control and Symbolic Links
 
-Authorization checks both the requested path and its canonical target, and the stricter result wins:
-a symlink never grants access its target lacks. Unresolvable targets, such as link loops, are denied.
+Only explicit permission rules restrict access. A symlink's target is checked only when the target
+path itself or one of its ancestors has an explicit rule: if it does, the stricter of the requested
+path's permission and the target's rule applies, and the target's subtree rules are honored for
+recursive operations; if the target has no explicit rule of its own or on an ancestor, the
+requested path alone decides the permission. Unresolvable targets, such as link loops, are denied.
 Out-of-root targets have no path rules and are governed by `--external-symlinks` (not served without
 it) plus the requested path's permission; see [Out of Scope](#out-of-scope-expected-behavior-and-deployment-risks).
 
-Grant write access to shared content on the target path explicitly; a link inside a `:rw` directory
-does not inherit write access to its target:
+Because an unconfigured target inherits the requested path's permission, configure an explicit rule
+on a target (or an ancestor such as `/private`) to keep it read-only or unreachable through links:
 
 ```text
--a 'alice:pass@/home/alice:rw,/shared/team:rw'
+-a 'alice:pass@/home/alice:rw,/shared/team:ro'
 ```
 
 With access rules configured, `MOVE` refuses to relocate a symlink (or a directory containing one)
 to another directory, and refuses to move any directory containing a symlink even within the same
 directory. Both `MOVE` and `DELETE` are rejected when the resolved subtree contains a stricter rule.
 Removing the link entry itself remains allowed unless the link's request path, or the canonical
-link path when reached through a symlinked parent, has a rule that denies the write or a stricter
-descendant rule; it does not require access to the target. A same-directory rename of a symlink is
-allowed only when its in-root target has no stricter descendant, and is authorized as a write
-against the requested path, the canonical link item path when reached through a symlinked parent
-(including stricter descendant rules), and, for in-root targets, the resolved target. All entry
-points follow these rules,
+link path when reached through a symlinked parent, has an explicit rule that denies the write or a
+stricter descendant rule; it does not require access to the target. A same-directory rename of a
+symlink is allowed only when its in-root target has no stricter descendant, and is authorized as a
+write against the requested path, the canonical link item path when reached through a symlinked
+parent (including stricter descendant rules), and, for in-root targets, the resolved target. All
+entry points follow these rules,
 including `MOVE`/`COPY` destinations, `?zip` archives, search results, and listings, which resolve
 entries and hide or downgrade inaccessible ones; the anonymous `PROPFIND` behavior described below
 is the exception.

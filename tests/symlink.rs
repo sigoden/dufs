@@ -471,11 +471,11 @@ fn symlink_rule_does_not_authorize_target(
     Ok(())
 }
 
-/// An index-only target that is actually a regular file must stay denied when
-/// reached through a symlink.
+/// A target with no explicit rule of its own or on an ancestor follows the
+/// request path even when its direct path would be index-only.
 #[cfg(unix)]
 #[rstest]
-fn symlink_to_indexonly_file_denied(
+fn symlink_to_unconfigured_file_follows_request_path(
     #[with(&["--auth", "alice:alice@/public:rw,/locked/secret/inner:ro", "-A"])] server: TestServer,
 ) -> Result<(), Error> {
     std::fs::create_dir_all(server.path().join("public"))?;
@@ -486,11 +486,47 @@ fn symlink_to_indexonly_file_denied(
     let resp = fetch!(b"GET", format!("{}public/link", server.url()))
         .basic_auth("alice", Some("alice"))
         .send()?;
-    assert_eq!(resp.status(), 403);
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text()?, "SECRET");
     let resp = fetch!(b"GET", format!("{}locked/secret", server.url()))
         .basic_auth("alice", Some("alice"))
         .send()?;
     assert_eq!(resp.status(), 403);
+    Ok(())
+}
+
+/// Ambiguous filesystem alias matches between configured rules must stay
+/// fail-closed when reached through a symlink, just like a direct request.
+#[cfg(unix)]
+#[rstest]
+fn symlink_to_ambiguous_target_alias_denied(
+    #[with(&[
+        "--auth",
+        "alice:alice@/public:rw,/secret.txt:ro,/alias.txt:rw",
+        "--allow-upload",
+        "-A",
+    ])]
+    server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir_all(server.path().join("public"))?;
+    let secret = server.path().join("secret.txt");
+    std::fs::write(&secret, "SECRET")?;
+    std::fs::hard_link(&secret, server.path().join("alias.txt"))?;
+    std::fs::hard_link(&secret, server.path().join("c.txt"))?;
+    symlink_file("../c.txt", server.path().join("public/link"))?;
+
+    for path in ["c.txt", "public/link"] {
+        let resp = fetch!(b"GET", format!("{}{}", server.url(), path))
+            .basic_auth("alice", Some("alice"))
+            .send()?;
+        assert_eq!(resp.status(), 403, "GET {path}");
+        let resp = fetch!(b"PUT", format!("{}{}", server.url(), path))
+            .basic_auth("alice", Some("alice"))
+            .body("hacked")
+            .send()?;
+        assert_eq!(resp.status(), 403, "PUT {path}");
+    }
+    assert_eq!(std::fs::read_to_string(&secret)?, "SECRET");
     Ok(())
 }
 
@@ -548,11 +584,12 @@ fn symlink_target_permissions_deep_rule(
     Ok(())
 }
 
-/// Sharing still works: a link to a read-only target is readable but not
-/// writable. Links to targets without permission are hidden from listings.
+/// Sharing still works: a link to an explicitly read-only target is readable
+/// but not writable, while a link to a target without explicit rules follows
+/// the request path.
 #[cfg(unix)]
 #[rstest]
-fn symlink_sharing_respects_target(
+fn symlink_sharing_respects_explicit_target_rules(
     #[with(&["--auth", "alice:alice@/home/alice:rw,/shared/team:ro", "-A"])] server: TestServer,
 ) -> Result<(), Error> {
     std::fs::create_dir_all(server.path().join("shared/team"))?;
@@ -581,14 +618,15 @@ fn symlink_sharing_respects_target(
     let resp = fetch!(b"GET", format!("{}home/alice/private-link", server.url()))
         .basic_auth("alice", Some("alice"))
         .send()?;
-    assert_eq!(resp.status(), 403);
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text()?, "PRIVATE");
 
     let resp = fetch!(b"GET", format!("{}home/alice/", server.url()))
         .basic_auth("alice", Some("alice"))
         .send()?;
     let paths = utils::retrieve_index_paths(&resp.text()?);
     assert!(paths.contains(&"team/".to_string()));
-    assert!(!paths.contains(&"private-link".to_string()));
+    assert!(paths.contains(&"private-link".to_string()));
     Ok(())
 }
 
@@ -684,10 +722,10 @@ fn symlink_outside_root_follows_request_path(
     Ok(())
 }
 
-/// Archives and searches must not include links whose target is not readable.
+/// Archives follow the same symlink target rules as direct requests.
 #[cfg(unix)]
 #[rstest]
-fn zip_skips_denied_symlink(
+fn zip_follows_symlink_target_rules(
     #[with(&["--auth", "alice:alice@/public:rw", "--allow-archive", "-A"])] server: TestServer,
 ) -> Result<(), Error> {
     std::fs::create_dir_all(server.path().join("public"))?;
@@ -698,6 +736,8 @@ fn zip_skips_denied_symlink(
         "../private/secret.txt",
         server.path().join("public/secret-link"),
     )?;
+    symlink_file("loop-b", server.path().join("public/loop-a"))?;
+    symlink_file("loop-a", server.path().join("public/loop-b"))?;
 
     let resp = fetch!(b"GET", format!("{}public/?zip", server.url()))
         .basic_auth("alice", Some("alice"))
@@ -709,7 +749,8 @@ fn zip_skips_denied_symlink(
         names.push(archive.by_index(index)?.name()?.to_string());
     }
     assert!(names.iter().any(|name| name == "legit.txt"));
-    assert!(!names.iter().any(|name| name.contains("secret")));
+    assert!(names.iter().any(|name| name == "secret-link"));
+    assert!(!names.iter().any(|name| name.starts_with("loop-")));
     Ok(())
 }
 
@@ -924,12 +965,12 @@ fn delete_symlink_to_readonly_target_allowed(
     Ok(())
 }
 
-/// Deleting a symlink inside a directory reached through another symlink still
-/// modifies that canonical parent directory, so a read-only or rule-less
-/// parent must deny the unlink even when the alias path is writable.
+/// Deleting a symlink inside a directory reached through another symlink acts
+/// on the canonical link entry. An explicit read-only rule on its parent still
+/// denies the unlink, while an unconfigured parent follows the writable alias.
 #[cfg(unix)]
 #[rstest]
-fn delete_symlink_through_symlink_parent_enforces_parent_write(
+fn delete_symlink_through_symlink_parent_enforces_explicit_parent_rule(
     #[with(&["--auth", "alice:alice@/public:rw,/private:ro", "-A"])] server: TestServer,
 ) -> Result<(), Error> {
     std::fs::create_dir_all(server.path().join("public"))?;
@@ -944,19 +985,27 @@ fn delete_symlink_through_symlink_parent_enforces_parent_write(
     symlink_file("target.txt", server.path().join("private/link"))?;
     symlink_file("target.txt", server.path().join("unconfigured/link"))?;
 
-    for name in ["private", "unconfigured"] {
-        let resp = fetch!(
-            b"DELETE",
-            format!("{}public/{name}-alias/link", server.url())
-        )
-        .basic_auth("alice", Some("alice"))
-        .send()?;
-        assert_eq!(resp.status(), 403, "{name}");
-        assert!(
-            server.path().join(name).join("link").is_symlink(),
-            "{name}/link should remain"
-        );
-    }
+    let resp = fetch!(
+        b"DELETE",
+        format!("{}public/private-alias/link", server.url())
+    )
+    .basic_auth("alice", Some("alice"))
+    .send()?;
+    assert_eq!(resp.status(), 403);
+    assert!(server.path().join("private/link").is_symlink());
+
+    let resp = fetch!(
+        b"DELETE",
+        format!("{}public/unconfigured-alias/link", server.url())
+    )
+    .basic_auth("alice", Some("alice"))
+    .send()?;
+    assert_eq!(resp.status(), 204);
+    assert!(std::fs::symlink_metadata(server.path().join("unconfigured/link")).is_err());
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("unconfigured/target.txt"))?,
+        "TARGET"
+    );
     Ok(())
 }
 
@@ -1210,12 +1259,18 @@ fn delete_dir_symlink_through_alias_enforces_canonical_link_descendant(
     Ok(())
 }
 
-/// A directory reached through a link exposes only the entries that the target
-/// rules allow, and does not advertise write access to a read-only target.
+/// A directory reached through a link follows the request path when the target
+/// has no explicit rule, while explicit target rules still apply to entries.
 #[cfg(unix)]
 #[rstest]
-fn listing_through_symlink_hides_denied_entries(
-    #[with(&["--auth", "alice:alice@/public:rw,/shared/team/secret.txt:ro", "--external-symlinks"])]
+fn listing_through_symlink_respects_explicit_target_rules(
+    #[with(&[
+        "--auth",
+        "alice:alice@/public:rw,/shared/team/secret.txt:ro",
+        "--external-symlinks",
+        "--allow-upload",
+        "--allow-delete",
+    ])]
     server: TestServer,
 ) -> Result<(), Error> {
     std::fs::create_dir_all(server.path().join("shared/team"))?;
@@ -1229,26 +1284,51 @@ fn listing_through_symlink_hides_denied_entries(
         .send()?;
     assert_eq!(resp.status(), 200);
     let value: serde_json::Value = serde_json::from_str(&resp.text()?)?;
-    assert_eq!(value["allow_upload"], false);
-    assert_eq!(value["allow_delete"], false);
+    assert_eq!(value["allow_upload"], true);
+    assert_eq!(value["allow_delete"], true);
     let names: Vec<&str> = value["paths"]
         .as_array()
         .unwrap()
         .iter()
         .map(|v| v["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, vec!["secret.txt"]);
-    assert_eq!(value["paths"][0]["allow_upload"], false);
+    assert_eq!(names, vec!["other.txt", "secret.txt"]);
+
+    let other = value["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "other.txt")
+        .unwrap();
+    assert_eq!(other["allow_upload"], true);
+    let secret = value["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "secret.txt")
+        .unwrap();
+    assert_eq!(secret["allow_upload"], false);
 
     let resp = fetch!(b"GET", format!("{}public/team/other.txt", server.url()))
         .basic_auth("alice", Some("alice"))
         .send()?;
-    assert_eq!(resp.status(), 403);
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text()?, "OTHER");
+    let resp = fetch!(b"PUT", format!("{}public/team/other.txt", server.url()))
+        .basic_auth("alice", Some("alice"))
+        .body("updated")
+        .send()?;
+    assert_eq!(resp.status(), 201);
 
     let resp = fetch!(b"GET", format!("{}public/team/secret.txt", server.url()))
         .basic_auth("alice", Some("alice"))
         .send()?;
     assert_eq!(resp.status(), 200);
+    let resp = fetch!(b"PUT", format!("{}public/team/secret.txt", server.url()))
+        .basic_auth("alice", Some("alice"))
+        .body("hacked")
+        .send()?;
+    assert_eq!(resp.status(), 403);
 
     let resp = fetch!(
         b"GET",
