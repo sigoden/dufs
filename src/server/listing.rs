@@ -534,8 +534,10 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use futures_util::StreamExt;
 
+    #[cfg(unix)]
     fn test_server(root: &Path, external_symlinks: bool) -> Server {
         Server::init(
             Args {
@@ -663,6 +665,7 @@ mod tests {
         assert_eq!(escape.size, 1);
     }
 
+    #[cfg(unix)]
     async fn collect_walk(root: &Path, follow_symlinks: bool) -> Vec<String> {
         let config = DirWalkConfig {
             access_paths: GuardedAccess::new(AccessPerm::ReadWrite),
