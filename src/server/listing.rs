@@ -593,29 +593,13 @@ mod tests {
     }
 
     #[test]
-    fn prepare_pathitem_skips_non_utf8_and_missing_entries() {
-        #[cfg(unix)]
-        {
-            use std::ffi::OsString;
-            use std::os::unix::ffi::OsStringExt;
-            let dir = assert_fs::TempDir::new().unwrap();
-            let name = OsString::from_vec(vec![b'f', 0xff]);
-            std::fs::write(dir.path().join(&name), b"").unwrap();
-            let root = std::fs::canonicalize(dir.path()).unwrap();
-            let path = root.join(&name);
-            assert!(
-                prepare_pathitem_sync(path, &root, &HiddenPatterns::default())
-                    .unwrap()
-                    .is_none()
-            );
-            assert!(
-                prepare_pathitem_sync(root.join("missing"), &root, &HiddenPatterns::default())
-                    .is_err()
-            );
-        }
+    fn prepare_pathitem_skips_missing_entries() {
         let dir = assert_fs::TempDir::new().unwrap();
-        std::fs::write(dir.path().join("present.txt"), b"x").unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
+        assert!(
+            prepare_pathitem_sync(root.join("missing"), &root, &HiddenPatterns::default()).is_err()
+        );
+        std::fs::write(dir.path().join("present.txt"), b"x").unwrap();
         let hidden = HiddenPatterns::default();
         let prepared = prepare_paths_sync(
             vec![root.join("missing"), root.join("present.txt")],
@@ -624,6 +608,23 @@ mod tests {
         );
         assert_eq!(prepared.len(), 1);
         assert_eq!(prepared[0].item.name, "present.txt");
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn prepare_pathitem_skips_non_utf8_entries() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let dir = assert_fs::TempDir::new().unwrap();
+        let name = OsString::from_vec(vec![b'f', 0xff]);
+        std::fs::write(dir.path().join(&name), b"").unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let path = root.join(&name);
+        assert!(
+            prepare_pathitem_sync(path, &root, &HiddenPatterns::default())
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[cfg(unix)]

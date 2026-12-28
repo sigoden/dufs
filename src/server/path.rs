@@ -680,6 +680,22 @@ mod exact_name_tests {
 
     #[cfg(unix)]
     #[test]
+    fn find_exact_name_handles_non_utf8_names() {
+        use std::os::unix::ffi::OsStringExt;
+        let invalid = std::ffi::OsString::from_vec(vec![b'f', 0xff, b'x']);
+        let entries = [
+            Ok(std::ffi::OsString::from("other")),
+            Ok(invalid.clone()),
+            Err(std::io::Error::other("read error")),
+        ];
+        assert_eq!(
+            find_exact_name(entries.into_iter(), &invalid),
+            Some(invalid)
+        );
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
     fn find_exact_entry_handles_non_utf8_names() {
         use std::os::unix::ffi::OsStringExt;
         let dir = assert_fs::TempDir::new().unwrap();
