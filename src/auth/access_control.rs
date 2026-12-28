@@ -1,5 +1,27 @@
 use super::*;
 
+pub struct GuardRequest<'a> {
+    pub path: &'a str,
+    pub method: &'a Method,
+    pub request_target: &'a str,
+    pub authorization: Option<&'a HeaderValue>,
+    pub token: Option<&'a str>,
+    pub root: &'a Path,
+    pub digest_auth_timeout: Duration,
+}
+
+pub enum GuardOutcome {
+    Granted {
+        user: Option<String>,
+        access: GuardedAccess,
+        via_token: bool,
+    },
+    Unauthorized {
+        stale: bool,
+    },
+    Forbidden,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AccessControl {
     pub(crate) empty: bool,
@@ -119,104 +141,102 @@ impl AccessControl {
     pub fn has_rules(&self) -> bool {
         !self.empty
     }
-    /// Returns the guarded `(user, access_paths, via_token, stale)`. `via_token`
-    /// is true only when the identity was established by a share token rather
-    /// than primary credentials or anonymous access. `stale` is true when the
-    /// credentials were valid but the Digest nonce has expired, so the caller
-    /// should answer with a `stale=true` challenge instead of a plain 401.
+    /// Authenticate the request and resolve its effective permissions.
+    ///
     /// `request_target` is the raw request target from the request line (path
     /// and query), used to bind Digest credentials to the request they were
     /// computed for. `root` is the served directory, used to resolve filesystem
-    /// aliases of configured names.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn guard(
-        &self,
-        path: &str,
-        method: &Method,
-        request_target: &str,
-        authorization: Option<&HeaderValue>,
-        token: Option<&String>,
-        root: &Path,
-        digest_auth_timeout: Duration,
-    ) -> (Option<String>, Option<GuardedAccess>, bool, bool) {
+    /// aliases of configured names. `via_token` in the granted outcome is true
+    /// only when the identity was established by a share token rather than
+    /// primary credentials or anonymous access. `Unauthorized { stale: true }`
+    /// means the credentials were valid but the Digest nonce has expired, so
+    /// the caller should answer with a `stale=true` challenge instead of a
+    /// plain 401.
+    pub async fn guard(&self, request: &GuardRequest<'_>) -> GuardOutcome {
+        let path = request.path;
+        let method = request.method;
+        let root = request.root;
         if self.empty {
-            return (
-                None,
-                Some(GuardedAccess::new(AccessPerm::ReadWrite)),
-                false,
-                false,
-            );
+            return GuardOutcome::Granted {
+                user: None,
+                access: GuardedAccess::new(AccessPerm::ReadWrite),
+                via_token: false,
+            };
         }
 
         if method == Method::GET || method == Method::HEAD {
-            if let Some(token) = token {
+            if let Some(token) = request.token {
                 if let Ok((user, ap)) = self.verify_token(token, path) {
-                    return (
-                        Some(user),
-                        self.guard_with_target(ap, path, method, root).await,
-                        true,
-                        false,
-                    );
+                    return match self.guard_with_target(ap, path, method, root).await {
+                        Some(access) => GuardOutcome::Granted {
+                            user: Some(user),
+                            access,
+                            via_token: true,
+                        },
+                        None => GuardOutcome::Forbidden,
+                    };
                 }
             }
         }
 
-        if let Some(authorization) = authorization {
+        if let Some(authorization) = request.authorization {
             if let Some(user) = get_auth_user(authorization) {
                 if let Some((pass, ap)) = self.users.get(&user) {
                     match check_auth_with_timeout(
                         authorization,
                         method.as_str(),
-                        request_target,
+                        request.request_target,
                         &user,
                         pass,
                         &self.nonce_secret,
-                        digest_auth_timeout,
+                        request.digest_auth_timeout,
                     ) {
                         AuthResult::Valid => {
                             if method == Method::OPTIONS {
-                                return (
-                                    Some(user),
-                                    Some(GuardedAccess::new(AccessPerm::ReadOnly)),
-                                    false,
-                                    false,
-                                );
+                                return GuardOutcome::Granted {
+                                    user: Some(user),
+                                    access: GuardedAccess::new(AccessPerm::ReadOnly),
+                                    via_token: false,
+                                };
                             }
-                            return (
-                                Some(user),
-                                self.guard_with_target(ap, path, method, root).await,
-                                false,
-                                false,
-                            );
+                            return match self.guard_with_target(ap, path, method, root).await {
+                                Some(access) => GuardOutcome::Granted {
+                                    user: Some(user),
+                                    access,
+                                    via_token: false,
+                                },
+                                None => GuardOutcome::Forbidden,
+                            };
                         }
-                        AuthResult::Stale => return (None, None, false, true),
+                        AuthResult::Stale => return GuardOutcome::Unauthorized { stale: true },
                         AuthResult::Invalid => {}
                     }
                 }
             }
 
-            return (None, None, false, false);
+            return GuardOutcome::Unauthorized { stale: false };
         }
 
         if method == Method::OPTIONS {
-            return (
-                None,
-                Some(GuardedAccess::new(AccessPerm::ReadOnly)),
-                false,
-                false,
-            );
+            return GuardOutcome::Granted {
+                user: None,
+                access: GuardedAccess::new(AccessPerm::ReadOnly),
+                via_token: false,
+            };
         }
 
         if let Some(ap) = self.anonymous.as_ref() {
-            return (
-                None,
-                self.guard_with_target(ap, path, method, root).await,
-                false,
-                false,
-            );
+            return match self.guard_with_target(ap, path, method, root).await {
+                Some(access) => GuardOutcome::Granted {
+                    user: None,
+                    access,
+                    via_token: false,
+                },
+                None => GuardOutcome::Unauthorized { stale: false },
+            };
         }
 
-        (None, None, false, false)
+        GuardOutcome::Unauthorized { stale: false }
     }
     /// Resolve `path` against `access_paths` for `method`, and honor explicit
     /// rules for the canonical target when it differs from the request path.

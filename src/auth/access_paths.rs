@@ -577,11 +577,11 @@ pub enum AccessPerm {
 }
 
 impl AccessPerm {
-    pub fn indexonly(&self) -> bool {
-        self == &AccessPerm::IndexOnly
+    pub fn indexonly(self) -> bool {
+        self == AccessPerm::IndexOnly
     }
-    pub fn readwrite(&self) -> bool {
-        self == &AccessPerm::ReadWrite
+    pub fn readwrite(self) -> bool {
+        self == AccessPerm::ReadWrite
     }
 }
 

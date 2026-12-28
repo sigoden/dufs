@@ -1,4 +1,3 @@
-#![allow(clippy::too_many_arguments)]
 use super::*;
 
 /// Build an ETag from file metadata without reading the file contents.

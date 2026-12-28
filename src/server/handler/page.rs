@@ -1,15 +1,10 @@
-#![allow(clippy::too_many_arguments)]
 use super::*;
 
 impl Server {
     pub(crate) async fn handle_render_index(
         &self,
         path: &Path,
-        query_params: &HashMap<String, String>,
-        headers: &HeaderMap<HeaderValue>,
-        head_only: bool,
-        user: Option<String>,
-        access_paths: GuardedAccess,
+        ctx: &RequestContext<'_>,
         res: &mut Response,
     ) -> Result<()> {
         let index_path = path.join(INDEX_NAME);
@@ -20,7 +15,8 @@ impl Server {
             .unwrap_or_default()
         {
             let prefix = self.relative_parts(path);
-            let access = access_paths
+            let access = ctx
+                .access_paths
                 .entry_access(INDEX_NAME, &prefix, Some(&self.args.serve_path))
                 .await;
             let index_rel = self.relative_parts(&index_path).join("/");
@@ -31,24 +27,18 @@ impl Server {
                 && self
                     .args
                     .auth
-                    .can_access(
-                        user.as_deref(),
-                        &index_rel,
-                        &Method::GET,
-                        &self.args.serve_path,
-                    )
+                    .can_access(ctx.user(), &index_rel, &Method::GET, &self.args.serve_path)
                     .await
         } else {
             false
         };
         if index_readable {
-            self.handle_send_file(&index_path, headers, head_only, res)
+            self.handle_send_file(&index_path, ctx.headers, ctx.head_only, res)
                 .await?;
         } else if self.args.render_try_index {
-            self.handle_ls_dir(path, true, query_params, head_only, user, access_paths, res)
-                .await?;
+            self.handle_list_dir(path, true, ctx, res).await?;
         } else {
-            self.handle_not_found(query_params, head_only, res).await?;
+            self.handle_not_found(ctx, res).await?;
         }
         Ok(())
     }
@@ -56,10 +46,7 @@ impl Server {
     pub(crate) async fn handle_render_spa(
         &self,
         path: &Path,
-        query_params: &HashMap<String, String>,
-        headers: &HeaderMap<HeaderValue>,
-        head_only: bool,
-        user: Option<String>,
+        ctx: &RequestContext<'_>,
         res: &mut Response,
     ) -> Result<()> {
         if path.extension().is_none() {
@@ -73,30 +60,29 @@ impl Server {
                 && self
                     .args
                     .auth
-                    .can_read(user.as_deref(), INDEX_NAME, &self.args.serve_path)
+                    .can_read(ctx.user(), INDEX_NAME, &self.args.serve_path)
                     .await
                 && !self
                     .guard_root_contained(&index_path, RootGuardMode::Target)
                     .await
             {
-                self.handle_send_file(&index_path, headers, head_only, res)
+                self.handle_send_file(&index_path, ctx.headers, ctx.head_only, res)
                     .await?;
                 return Ok(());
             }
         }
-        self.handle_not_found(query_params, head_only, res).await?;
+        self.handle_not_found(ctx, res).await?;
         Ok(())
     }
 
     pub(crate) async fn handle_not_found(
         &self,
-        query_params: &HashMap<String, String>,
-        head_only: bool,
+        ctx: &RequestContext<'_>,
         res: &mut Response,
     ) -> Result<()> {
         if let Some(error_page) = &self.args.error_page {
-            if !has_query_flag(query_params, "noscript") {
-                self.handle_send_error_page(error_page, head_only, res)
+            if !ctx.query.flag("noscript") {
+                self.handle_send_error_page(error_page, ctx.head_only, res)
                     .await?;
                 *res.status_mut() = StatusCode::NOT_FOUND;
                 return Ok(());
@@ -162,16 +148,12 @@ impl Server {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn send_index(
         &self,
         path: &Path,
         mut paths: Vec<PathItem>,
         exist: bool,
-        query_params: &HashMap<String, String>,
-        head_only: bool,
-        user: Option<String>,
-        access_paths: GuardedAccess,
+        ctx: &RequestContext<'_>,
         truncation: Option<SearchTruncationReason>,
         res: &mut Response,
     ) -> Result<()> {
@@ -181,25 +163,10 @@ impl Server {
                 HeaderValue::from_static(reason.as_str()),
             );
         }
-        let sort = query_params
-            .get("sort")
-            .and_then(|v| v.parse::<SortBy>().ok())
-            .unwrap_or(self.args.set.sort);
-        let order = query_params
-            .get("order")
-            .and_then(|v| v.parse::<SortOrder>().ok())
-            .unwrap_or(self.args.set.order);
-        match sort {
-            SortBy::Name => paths.sort_by(|v1, v2| v1.sort_by_name(v2)),
-            SortBy::Mtime => paths.sort_by(|v1, v2| v1.sort_by_mtime(v2)),
-            SortBy::Size => paths.sort_by(|v1, v2| v1.sort_by_size(v2)),
-        }
-        if order == SortOrder::Desc {
-            paths.reverse();
-            // keep directories grouped on top, in reverse order within the group
-            paths.sort_by_key(|v| !v.path_type.is_dir());
-        }
-        if has_query_flag(query_params, "simple") {
+        let sort = ctx.query.sort(self.args.set.sort);
+        let order = ctx.query.order(self.args.set.order);
+        sort_paths(&mut paths, sort, order);
+        if ctx.query.flag("simple") {
             let output = paths
                 .into_iter()
                 .map(|v| {
@@ -214,7 +181,7 @@ impl Server {
                 .join("");
             res.headers_mut()
                 .typed_insert(ContentType::from(mime_guess::mime::TEXT_HTML_UTF_8));
-            if head_only {
+            if ctx.head_only {
                 // HEAD skips listing/search, so the generated output does not
                 // represent the GET body. Omit Content-Length instead of
                 // advertising a mismatched one.
@@ -230,7 +197,7 @@ impl Server {
             normalize_path(path.strip_prefix(&self.args.serve_path)?)
         );
         let readwrite =
-            access_paths.perm().readwrite() && self.path_readwrite(path, user.as_deref()).await;
+            ctx.access_paths.perm().readwrite() && self.path_readwrite(path, ctx.user()).await;
         let data = IndexData {
             kind: DataKind::Index,
             href,
@@ -244,16 +211,16 @@ impl Server {
             allow_archive: self.args.allow_archive,
             dir_exists: exist,
             auth: self.args.auth.has_users(),
-            user,
+            user: ctx.user.clone(),
             paths,
             search_truncated: truncation.map(|_| true),
             search_truncated_reason: truncation,
         };
-        let output = if has_query_flag(query_params, "json") {
+        let output = if ctx.query.flag("json") {
             res.headers_mut()
                 .typed_insert(ContentType::from(mime_guess::mime::APPLICATION_JSON));
             serde_json::to_string_pretty(&data)?
-        } else if has_query_flag(query_params, "noscript") {
+        } else if ctx.query.flag("noscript") {
             res.headers_mut()
                 .typed_insert(ContentType::from(mime_guess::mime::TEXT_HTML_UTF_8));
             generate_noscript_html(&data)?
@@ -271,7 +238,7 @@ impl Server {
             "x-content-type-options",
             HeaderValue::from_static("nosniff"),
         );
-        if head_only {
+        if ctx.head_only {
             // HEAD skips listing/search, so the generated output does not
             // represent the GET body. Omit Content-Length instead of
             // advertising a mismatched one.

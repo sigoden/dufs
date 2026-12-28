@@ -1,4 +1,3 @@
-#![allow(clippy::too_many_arguments)]
 use super::*;
 
 pub(crate) async fn sha256_file(path: &Path) -> Result<String> {
@@ -22,9 +21,7 @@ impl Server {
     pub(crate) async fn handle_file_json(
         &self,
         path: &Path,
-        head_only: bool,
-        access_paths: &GuardedAccess,
-        user: Option<&str>,
+        ctx: &RequestContext<'_>,
         res: &mut Response,
     ) -> Result<()> {
         let mut pathitem = match self.to_pathitem(path, &self.args.serve_path).await? {
@@ -34,13 +31,16 @@ impl Server {
                 return Ok(());
             }
         };
-        let readwrite = access_paths.perm().readwrite() && self.path_readwrite(path, user).await;
-        let deletable = self.path_can_access(path, &Method::DELETE, user).await;
+        let readwrite =
+            ctx.access_paths.perm().readwrite() && self.path_readwrite(path, ctx.user()).await;
+        let deletable = self
+            .path_can_access(path, &Method::DELETE, ctx.user())
+            .await;
         self.set_item_access(
             &mut pathitem,
             EntryAccess {
                 perm: if readwrite {
-                    access_paths.perm()
+                    ctx.access_paths.perm()
                 } else {
                     AccessPerm::ReadOnly
                 },
@@ -53,7 +53,7 @@ impl Server {
             .typed_insert(ContentType::from(mime_guess::mime::APPLICATION_JSON));
         res.headers_mut()
             .typed_insert(ContentLength(output.len() as u64));
-        if head_only {
+        if ctx.head_only {
             return Ok(());
         }
         *res.body_mut() = body_full(output);

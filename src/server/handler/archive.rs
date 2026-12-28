@@ -1,29 +1,43 @@
-#![allow(clippy::too_many_arguments)]
 use super::*;
+
+pub(crate) struct ZipDirConfig {
+    pub(crate) access_paths: GuardedAccess,
+    pub(crate) hidden: Vec<String>,
+    pub(crate) compression: CompressionLevel,
+    pub(crate) follow_symlinks: bool,
+    pub(crate) serve_path: PathBuf,
+    pub(crate) auth: AccessControl,
+    pub(crate) user: Option<String>,
+    pub(crate) running: Arc<AtomicBool>,
+}
 
 pub(crate) async fn zip_dir<W: AsyncWrite + Unpin>(
     writer: &mut W,
     dir: &Path,
-    access_paths: GuardedAccess,
-    hidden: &[String],
-    compression: CompressionLevel,
-    follow_symlinks: bool,
-    serve_path: PathBuf,
-    auth: AccessControl,
-    user: Option<String>,
-    running: Arc<AtomicBool>,
+    config: ZipDirConfig,
 ) -> Result<()> {
-    let hidden = Arc::new(hidden.to_vec());
-    let entries = stream_dir_entries(
+    let ZipDirConfig {
         access_paths,
-        running,
-        dir.to_path_buf(),
         hidden,
+        compression,
         follow_symlinks,
         serve_path,
         auth,
         user,
-        None,
+        running,
+    } = config;
+    let entries = stream_dir_entries(
+        DirWalkConfig {
+            access_paths,
+            running,
+            path: dir.to_path_buf(),
+            hidden: Arc::new(hidden),
+            follow_symlinks,
+            serve_path,
+            auth,
+            user,
+            max_entries: None,
+        },
         move |x| {
             // Include both files and directories. Symbolic links are already
             // resolved by `follow_links`, so `file_type` reports the target's
@@ -70,9 +84,7 @@ impl Server {
     pub(crate) async fn handle_zip_dir(
         &self,
         path: &Path,
-        head_only: bool,
-        user: Option<String>,
-        access_paths: GuardedAccess,
+        ctx: &RequestContext<'_>,
         res: &mut Response,
     ) -> Result<()> {
         let (mut writer, reader) = tokio::io::duplex(BUF_SIZE);
@@ -80,7 +92,7 @@ impl Server {
         set_content_disposition(res, false, &format!("{filename}.zip"))?;
         res.headers_mut()
             .insert("content-type", HeaderValue::from_static("application/zip"));
-        if head_only {
+        if ctx.head_only {
             return Ok(());
         }
         let path = path.to_owned();
@@ -90,21 +102,20 @@ impl Server {
         let follow_symlinks = self.args.external_symlinks;
         let serve_path = self.args.serve_path.clone();
         let auth = self.args.auth.clone();
+        let user = ctx.user.clone();
+        let access_paths = ctx.access_paths.clone();
         tokio::spawn(async move {
-            if let Err(e) = zip_dir(
-                &mut writer,
-                &path,
+            let config = ZipDirConfig {
                 access_paths,
-                &hidden,
+                hidden,
                 compression,
                 follow_symlinks,
                 serve_path,
                 auth,
                 user,
                 running,
-            )
-            .await
-            {
+            };
+            if let Err(e) = zip_dir(&mut writer, &path, config).await {
                 error!(
                     "Failed to zip {}, {}",
                     sanitize_log_value(&path.display().to_string()),

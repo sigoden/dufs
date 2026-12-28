@@ -1,4 +1,3 @@
-#![allow(clippy::too_many_arguments)]
 use super::*;
 
 #[derive(Debug)]
@@ -7,23 +6,38 @@ pub(crate) enum DirEntryStreamItem {
     LimitReached,
 }
 
+pub(crate) struct DirWalkConfig {
+    pub(crate) access_paths: GuardedAccess,
+    pub(crate) running: Arc<AtomicBool>,
+    pub(crate) path: PathBuf,
+    pub(crate) hidden: Arc<Vec<String>>,
+    pub(crate) follow_symlinks: bool,
+    pub(crate) serve_path: PathBuf,
+    pub(crate) auth: AccessControl,
+    pub(crate) user: Option<String>,
+    pub(crate) max_entries: Option<usize>,
+}
+
 pub(crate) const DIR_ENTRY_YIELD_INTERVAL: usize = 64;
 
 pub(crate) fn stream_dir_entries<F>(
-    access_paths: GuardedAccess,
-    running: Arc<AtomicBool>,
-    path: PathBuf,
-    hidden: Arc<Vec<String>>,
-    follow_symlinks: bool,
-    serve_path: PathBuf,
-    auth: AccessControl,
-    user: Option<String>,
-    max_entries: Option<usize>,
+    config: DirWalkConfig,
     include_entry: F,
 ) -> impl futures_util::Stream<Item = DirEntryStreamItem>
 where
     F: Fn(&DirEntry) -> bool,
 {
+    let DirWalkConfig {
+        access_paths,
+        running,
+        path,
+        hidden,
+        follow_symlinks,
+        serve_path,
+        auth,
+        user,
+        max_entries,
+    } = config;
     async_stream::stream! {
         let mut entries_visited = 0usize;
         'walk: for dir in access_paths.entry_paths(&path) {
@@ -96,7 +110,7 @@ where
                         .strip_prefix(&serve_path)
                         .ok()
                         .and_then(|v| v.to_str())
-                        .map(normalize_path)
+                        .map(|path| normalize_path(Path::new(path)))
                     else {
                         if is_dir {
                             it.skip_current_dir();
@@ -124,20 +138,17 @@ where
 }
 
 impl Server {
-    pub(crate) async fn handle_ls_dir(
+    pub(crate) async fn handle_list_dir(
         &self,
         path: &Path,
         exist: bool,
-        query_params: &HashMap<String, String>,
-        head_only: bool,
-        user: Option<String>,
-        access_paths: GuardedAccess,
+        ctx: &RequestContext<'_>,
         res: &mut Response,
     ) -> Result<()> {
         let mut paths = vec![];
-        if !head_only && exist {
+        if !ctx.head_only && exist {
             paths = match self
-                .list_dir(path, path, &access_paths, user.as_deref())
+                .list_dir(path, path, &ctx.access_paths, ctx.user())
                 .await
             {
                 Ok(paths) => paths,
@@ -147,42 +158,27 @@ impl Server {
                 }
             }
         };
-        self.send_index(
-            path,
-            paths,
-            exist,
-            query_params,
-            head_only,
-            user,
-            access_paths,
-            None,
-            res,
-        )
-        .await
+        self.send_index(path, paths, exist, ctx, None, res).await
     }
 
     pub(crate) async fn handle_search_dir(
         &self,
         path: &Path,
-        query_params: &HashMap<String, String>,
-        head_only: bool,
-        user: Option<String>,
-        access_paths: GuardedAccess,
+        ctx: &RequestContext<'_>,
         res: &mut Response,
     ) -> Result<()> {
         let mut paths: Vec<PathItem> = vec![];
-        let search = query_params
+        let search = ctx
+            .query
             .get("q")
             .ok_or_else(|| anyhow!("invalid q"))?
             .to_lowercase();
         if search.is_empty() {
-            return self
-                .handle_ls_dir(path, true, query_params, head_only, user, access_paths, res)
-                .await;
+            return self.handle_list_dir(path, true, ctx, res).await;
         }
 
         let mut truncation = None;
-        if !head_only {
+        if !ctx.head_only {
             let max_results =
                 (self.args.set.search_max_results > 0).then_some(self.args.set.search_max_results);
             let max_entries =
@@ -195,8 +191,7 @@ impl Server {
                     self.collect_search_results(
                         path,
                         &search,
-                        user.as_deref(),
-                        &access_paths,
+                        ctx,
                         max_results,
                         max_entries,
                         &mut paths,
@@ -211,8 +206,7 @@ impl Server {
                 self.collect_search_results(
                     path,
                     &search,
-                    user.as_deref(),
-                    &access_paths,
+                    ctx,
                     max_results,
                     max_entries,
                     &mut paths,
@@ -220,27 +214,15 @@ impl Server {
                 .await
             };
         }
-        self.send_index(
-            path,
-            paths,
-            true,
-            query_params,
-            head_only,
-            user,
-            access_paths,
-            truncation,
-            res,
-        )
-        .await
+        self.send_index(path, paths, true, ctx, truncation, res)
+            .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn collect_search_results(
         &self,
         path: &Path,
         search: &str,
-        user: Option<&str>,
-        access_paths: &GuardedAccess,
+        ctx: &RequestContext<'_>,
         max_results: Option<usize>,
         max_entries: Option<usize>,
         paths: &mut Vec<PathItem>,
@@ -249,15 +231,17 @@ impl Server {
         let search = search.to_owned();
         let prefix = self.relative_parts(path);
         let entries = stream_dir_entries(
-            access_paths.clone(),
-            self.running.clone(),
-            path.to_path_buf(),
-            hidden,
-            self.args.external_symlinks,
-            self.args.serve_path.clone(),
-            self.args.auth.clone(),
-            user.map(ToOwned::to_owned),
-            max_entries,
+            DirWalkConfig {
+                access_paths: ctx.access_paths.clone(),
+                running: self.running.clone(),
+                path: path.to_path_buf(),
+                hidden,
+                follow_symlinks: self.args.external_symlinks,
+                serve_path: self.args.serve_path.clone(),
+                auth: self.args.auth.clone(),
+                user: ctx.user.clone(),
+                max_entries,
+            },
             move |x| get_file_name(x.path()).to_lowercase().contains(&search),
         );
         pin_mut!(entries);
@@ -272,7 +256,13 @@ impl Server {
                 continue;
             };
             let Some(access) = self
-                .entry_access(access_paths, &search_entry, &item.name, &prefix, user)
+                .entry_access(
+                    &ctx.access_paths,
+                    &search_entry,
+                    &item.name,
+                    &prefix,
+                    ctx.user(),
+                )
                 .await
             else {
                 continue;
@@ -404,7 +394,7 @@ impl Server {
             (false, false) => PathType::File,
         };
         let mtime = match meta.modified().ok().or_else(|| meta.created().ok()) {
-            Some(v) => to_timestamp(&v),
+            Some(v) => system_time_to_millis(&v),
             None => 0,
         };
         let size = match path_type {

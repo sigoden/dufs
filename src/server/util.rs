@@ -1,14 +1,14 @@
-#![allow(clippy::too_many_arguments)]
 use super::*;
+use std::collections::HashMap;
 
-pub(crate) fn to_timestamp(time: &SystemTime) -> u64 {
+pub(crate) fn system_time_to_millis(time: &SystemTime) -> u64 {
     time.duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
 }
 
-pub(crate) fn normalize_path<P: AsRef<Path>>(path: P) -> String {
-    let path = path.as_ref().to_str().unwrap_or_default();
+pub(crate) fn normalize_path(path: &Path) -> String {
+    let path = path.to_str().unwrap_or_default();
     if cfg!(windows) {
         path.replace('\\', "/")
     } else {
@@ -145,9 +145,44 @@ pub(crate) fn parse_explicit_append_offset(value: &str, size: u64) -> Option<u64
     Some(size)
 }
 
-pub(crate) fn has_query_flag(query_params: &HashMap<String, String>, name: &str) -> bool {
-    query_params
-        .get(name)
-        .map(|v| v.is_empty())
-        .unwrap_or_default()
+#[derive(Debug, Default, Clone)]
+pub(crate) struct QueryParams(HashMap<String, String>);
+
+impl QueryParams {
+    pub(crate) fn parse(query: &str) -> Self {
+        Self(
+            form_urlencoded::parse(query.as_bytes())
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn get(&self, name: &str) -> Option<&str> {
+        self.0.get(name).map(String::as_str)
+    }
+
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+
+    /// Whether `name` is present as a valueless flag (e.g. `?json`).
+    pub(crate) fn flag(&self, name: &str) -> bool {
+        self.get(name).is_some_and(str::is_empty)
+    }
+
+    pub(crate) fn set_flag(&mut self, name: &str) {
+        self.0.insert(name.to_string(), String::new());
+    }
+
+    pub(crate) fn sort(&self, default: SortBy) -> SortBy {
+        self.get("sort")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(default)
+    }
+
+    pub(crate) fn order(&self, default: SortOrder) -> SortOrder {
+        self.get("order")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(default)
+    }
 }

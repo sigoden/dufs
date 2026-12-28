@@ -1,4 +1,3 @@
-#![allow(clippy::too_many_arguments)]
 use super::*;
 
 impl Server {
@@ -72,9 +71,7 @@ impl Server {
         &self,
         path: &Path,
         kind: DataKind,
-        head_only: bool,
-        user: Option<String>,
-        access_paths: &GuardedAccess,
+        ctx: &RequestContext<'_>,
         res: &mut Response,
     ) -> Result<()> {
         let meta = fs::metadata(path).await?;
@@ -90,9 +87,9 @@ impl Server {
             editable = content_inspector::inspect(&buffer).is_text();
         }
         let readwrite =
-            access_paths.perm().readwrite() && self.path_readwrite(path, user.as_deref()).await;
+            ctx.access_paths.perm().readwrite() && self.path_readwrite(path, ctx.user()).await;
         let deletable = self
-            .path_can_access(path, &Method::DELETE, user.as_deref())
+            .path_can_access(path, &Method::DELETE, ctx.user())
             .await;
         let edit_data = EditData {
             href,
@@ -101,22 +98,20 @@ impl Server {
             allow_upload: self.args.allow_upload && readwrite,
             allow_delete: self.args.allow_delete && deletable,
             auth: self.args.auth.has_users(),
-            user,
+            user: ctx.user.clone(),
             editable,
         };
-        self.render_edit_page(&edit_data, head_only, res)
+        self.render_edit_page(&edit_data, ctx.head_only, res)
     }
 
     pub(crate) async fn handle_new_file(
         &self,
         path: &Path,
-        head_only: bool,
-        user: Option<String>,
-        access_paths: &GuardedAccess,
+        ctx: &RequestContext<'_>,
         res: &mut Response,
     ) -> Result<()> {
         let readwrite =
-            access_paths.perm().readwrite() && self.path_readwrite(path, user.as_deref()).await;
+            ctx.access_paths.perm().readwrite() && self.path_readwrite(path, ctx.user()).await;
         if !self.args.allow_upload || !readwrite {
             DufsErrorCode::UploadDisabled.respond(res);
             return Ok(());
@@ -136,9 +131,9 @@ impl Server {
             allow_upload: true,
             allow_delete: self.args.allow_delete && readwrite,
             auth: self.args.auth.has_users(),
-            user,
+            user: ctx.user.clone(),
             editable: true,
         };
-        self.render_edit_page(&edit_data, head_only, res)
+        self.render_edit_page(&edit_data, ctx.head_only, res)
     }
 }

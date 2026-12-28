@@ -258,9 +258,9 @@ async fn handle_stream<T>(
         let handle = handle.clone();
         let linger_needed = service_linger_needed.clone();
         async move {
-            let (res, needs_linger) = handle.call(request, addr).await?;
-            linger_needed.store(needs_linger, Ordering::Release);
-            Ok::<_, hyper::Error>(res)
+            let outcome = handle.call(request, addr).await?;
+            linger_needed.store(outcome.linger_needed, Ordering::Release);
+            Ok::<_, hyper::Error>(outcome.response)
         }
     });
 

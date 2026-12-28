@@ -54,140 +54,142 @@ impl Args {
     /// If a parsing error occurred, exit the process and print out informative
     /// error message to user.
     pub fn parse(matches: ArgMatches) -> Result<Args> {
-        let mut args = Self::default();
+        let mut args = Self::load_config(&matches)?;
+        args.apply_cli(&matches)?;
+        args.finalize()?;
+        Ok(args)
+    }
 
-        if let Some(config_path) = matches.get_one::<PathBuf>("config") {
-            let contents = std::fs::read_to_string(config_path)
-                .with_context(|| format!("Failed to read config at {}", config_path.display()))?;
-            args = serde_saphyr::from_str(&contents)
-                .with_context(|| format!("Failed to load config at {}", config_path.display()))?;
-            check_legacy_advanced_keys(&contents)
-                .with_context(|| format!("Failed to load config at {}", config_path.display()))?;
-            check_removed_keys(&contents)
-                .with_context(|| format!("Failed to load config at {}", config_path.display()))?;
-        }
+    fn load_config(matches: &ArgMatches) -> Result<Args> {
+        let Some(config_path) = matches.get_one::<PathBuf>("config") else {
+            return Ok(Self::default());
+        };
+        let contents = std::fs::read_to_string(config_path)
+            .with_context(|| format!("Failed to read config at {}", config_path.display()))?;
+        let load_context = || format!("Failed to load config at {}", config_path.display());
+        let args = serde_saphyr::from_str(&contents).with_context(load_context)?;
+        check_legacy_advanced_keys(&contents).with_context(load_context)?;
+        check_removed_keys(&contents).with_context(load_context)?;
+        Ok(args)
+    }
 
+    fn apply_cli(&mut self, matches: &ArgMatches) -> Result<()> {
         if let Some(path) = matches.get_one::<PathBuf>("serve-path") {
-            args.serve_path.clone_from(path)
+            self.serve_path.clone_from(path);
         }
-
-        args.serve_path = Self::sanitize_path(args.serve_path)?;
+        self.serve_path = Self::sanitize_path(&self.serve_path)?;
 
         if let Some(port) = matches.get_one::<u16>("port") {
-            args.port = *port
+            self.port = *port;
         }
 
         if let Some(addrs) = matches.get_many::<String>("bind") {
-            let addrs: Vec<_> = addrs.map(|v| v.as_str()).collect();
-            args.addrs = BindAddr::parse_addrs(&addrs)?;
+            let addrs: Vec<_> = addrs.map(String::as_str).collect();
+            self.addrs = BindAddr::parse_addrs(&addrs)?;
         }
 
-        args.path_is_file = args.serve_path.metadata()?.is_file();
         if let Some(path_prefix) = matches.get_one::<String>("path-prefix") {
-            args.path_prefix.clone_from(path_prefix)
+            self.path_prefix.clone_from(path_prefix);
         }
-        args.path_prefix = args.path_prefix.trim_matches('/').to_string();
-
-        args.uri_prefix = if args.path_prefix.is_empty() {
-            "/".to_owned()
-        } else {
-            format!("/{}/", encode_uri(&args.path_prefix))
-        };
+        self.path_prefix = self.path_prefix.trim_matches('/').to_string();
 
         if let Some(hidden) = matches.get_many::<String>("hidden") {
-            args.hidden = hidden.cloned().collect();
-        } else {
-            let mut hidden = vec![];
-            std::mem::swap(&mut args.hidden, &mut hidden);
-            args.hidden = hidden
+            self.hidden = hidden.cloned().collect();
+        } else if !self.hidden.is_empty() {
+            self.hidden = std::mem::take(&mut self.hidden)
                 .into_iter()
-                .flat_map(|v| v.split(',').map(|v| v.to_string()).collect::<Vec<String>>())
+                .flat_map(|value| {
+                    value
+                        .split(',')
+                        .map(str::to_string)
+                        .collect::<Vec<String>>()
+                })
                 .collect();
         }
 
-        if !args.enable_cors {
-            args.enable_cors = matches.get_flag("enable-cors");
+        if !self.enable_cors {
+            self.enable_cors = matches.get_flag("enable-cors");
         }
 
         if let Some(rules) = matches.get_many::<String>("auth") {
-            let rules: Vec<_> = rules.map(|v| v.as_str()).collect();
-            args.auth = AccessControl::new(&rules)?;
+            let rules: Vec<_> = rules.map(String::as_str).collect();
+            self.auth = AccessControl::new(&rules)?;
         }
 
-        if !args.allow_all {
-            args.allow_all = matches.get_flag("allow-all");
+        if !self.allow_all {
+            self.allow_all = matches.get_flag("allow-all");
         }
 
-        let allow_all = args.allow_all;
+        let allow_all = self.allow_all;
 
-        if !args.allow_upload {
-            args.allow_upload = allow_all || matches.get_flag("allow-upload");
+        if !self.allow_upload {
+            self.allow_upload = allow_all || matches.get_flag("allow-upload");
         }
-        if !args.allow_delete {
-            args.allow_delete = allow_all || matches.get_flag("allow-delete");
+        if !self.allow_delete {
+            self.allow_delete = allow_all || matches.get_flag("allow-delete");
         }
-        if !args.allow_search {
-            args.allow_search = allow_all || matches.get_flag("allow-search");
+        if !self.allow_search {
+            self.allow_search = allow_all || matches.get_flag("allow-search");
         }
-        if !args.external_symlinks {
-            args.external_symlinks = matches.get_flag("external-symlinks");
+        if !self.external_symlinks {
+            self.external_symlinks = matches.get_flag("external-symlinks");
         }
-        if !args.allow_hash {
-            args.allow_hash = allow_all || matches.get_flag("allow-hash");
+        if !self.allow_hash {
+            self.allow_hash = allow_all || matches.get_flag("allow-hash");
         }
-        if !args.allow_archive {
-            args.allow_archive = allow_all || matches.get_flag("allow-archive");
+        if !self.allow_archive {
+            self.allow_archive = allow_all || matches.get_flag("allow-archive");
         }
-        if !args.render_index {
-            args.render_index = matches.get_flag("render-index");
-        }
-
-        if !args.render_try_index {
-            args.render_try_index = matches.get_flag("render-try-index");
+        if !self.render_index {
+            self.render_index = matches.get_flag("render-index");
         }
 
-        if !args.render_spa {
-            args.render_spa = matches.get_flag("render-spa");
+        if !self.render_try_index {
+            self.render_try_index = matches.get_flag("render-try-index");
+        }
+
+        if !self.render_spa {
+            self.render_spa = matches.get_flag("render-spa");
         }
 
         if let Some(assets_path) = matches.get_one::<PathBuf>("assets") {
-            args.assets = Some(assets_path.clone());
+            self.assets = Some(assets_path.clone());
         }
 
-        if let Some(assets_path) = &args.assets {
-            args.assets = Some(Args::sanitize_assets_path(assets_path)?);
+        if let Some(assets_path) = &self.assets {
+            self.assets = Some(Self::sanitize_assets_path(assets_path)?);
         }
 
-        if let Some(assets_path) = &args.assets {
+        if let Some(assets_path) = &self.assets {
             let p = assets_path.join("404.html");
             if p.exists() {
-                args.error_page = Some(p);
+                self.error_page = Some(p);
             }
         }
 
         if let Some(log_format) = matches.get_one::<String>("log-format") {
-            args.http_logger = log_format.parse()?;
+            self.http_logger = log_format.parse()?;
         }
 
         if let Some(log_file) = matches.get_one::<PathBuf>("log-file") {
-            args.log_file = Some(log_file.clone());
+            self.log_file = Some(log_file.clone());
         }
 
         if let Some(compress) = matches.get_one::<Compress>("compress") {
-            args.compress = *compress;
+            self.compress = *compress;
         }
 
         #[cfg(feature = "tls")]
         {
             if let Some(tls_cert) = matches.get_one::<PathBuf>("tls-cert") {
-                args.tls_cert = Some(tls_cert.clone())
+                self.tls_cert = Some(tls_cert.clone())
             }
 
             if let Some(tls_key) = matches.get_one::<PathBuf>("tls-key") {
-                args.tls_key = Some(tls_key.clone())
+                self.tls_key = Some(tls_key.clone())
             }
 
-            match (&args.tls_cert, &args.tls_key) {
+            match (&self.tls_cert, &self.tls_key) {
                 (Some(_), Some(_)) => {}
                 (Some(_), _) => bail!("No tls-key set"),
                 (_, Some(_)) => bail!("No tls-cert set"),
@@ -196,30 +198,41 @@ impl Args {
         }
         #[cfg(not(feature = "tls"))]
         {
-            args.tls_cert = None;
-            args.tls_key = None;
+            self.tls_cert = None;
+            self.tls_key = None;
         }
 
         if let Some(settings) = matches.get_many::<String>("set") {
             for setting in settings {
-                apply_setting(&mut args, setting)?;
+                apply_setting(self, setting)?;
             }
         }
 
-        if args.set.upload_concurrency == 0 {
+        Ok(())
+    }
+
+    fn finalize(&mut self) -> Result<()> {
+        self.path_is_file = self.serve_path.metadata()?.is_file();
+        self.uri_prefix = if self.path_prefix.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{}/", encode_uri(&self.path_prefix))
+        };
+
+        if self.set.upload_concurrency == 0 {
             bail!("Invalid upload-concurrency `0`, expected a positive integer");
         }
-        if let Some(secret) = args.set.tokengen_secret.as_deref() {
-            args.auth.set_tokengen_secret(secret)?;
+        if let Some(secret) = self.set.tokengen_secret.as_deref() {
+            self.auth.set_tokengen_secret(secret)?;
         }
-        if let Some(secret) = args.set.nonce_secret.as_deref() {
-            args.auth.set_nonce_secret(secret)?;
+        if let Some(secret) = self.set.nonce_secret.as_deref() {
+            self.auth.set_nonce_secret(secret)?;
         }
 
-        Ok(args)
+        Ok(())
     }
-    pub(crate) fn sanitize_path<P: AsRef<Path>>(path: P) -> Result<PathBuf> {
-        let path = path.as_ref();
+
+    pub(crate) fn sanitize_path(path: &Path) -> Result<PathBuf> {
         if !path.exists() {
             bail!("Path `{}` doesn't exist", path.display());
         }
@@ -231,7 +244,8 @@ impl Args {
             })
             .with_context(|| format!("Failed to access path `{}`", path.display()))
     }
-    pub(crate) fn sanitize_assets_path<P: AsRef<Path>>(path: P) -> Result<PathBuf> {
+
+    pub(crate) fn sanitize_assets_path(path: &Path) -> Result<PathBuf> {
         let path = Self::sanitize_path(path)?;
         if !path.join("index.html").exists() {
             bail!("Path `{}` doesn't contains index.html", path.display());
@@ -283,7 +297,7 @@ mod tests {
         let cli = build_cli();
         let matches = cli.try_get_matches_from(vec![""]).unwrap();
         let args = Args::parse(matches).unwrap();
-        let cwd = Args::sanitize_path(std::env::current_dir().unwrap()).unwrap();
+        let cwd = Args::sanitize_path(&std::env::current_dir().unwrap()).unwrap();
         assert_eq!(args.serve_path, cwd);
         assert_eq!(args.port, default_port());
         assert_eq!(args.addrs, default_addrs());
@@ -311,7 +325,7 @@ mod tests {
             ])
             .unwrap();
         let args = Args::parse(matches).unwrap();
-        assert_eq!(args.serve_path, Args::sanitize_path(&tmpdir).unwrap());
+        assert_eq!(args.serve_path, Args::sanitize_path(tmpdir.path()).unwrap());
         assert_eq!(args.hidden, ["tmp", "*.log", "*.lock"]);
     }
 
@@ -338,7 +352,7 @@ mod tests {
             .try_get_matches_from(vec!["", "-c", &config_file.to_string_lossy()])
             .unwrap();
         let args = Args::parse(matches).unwrap();
-        let cwd = Args::sanitize_path(std::env::current_dir().unwrap()).unwrap();
+        let cwd = Args::sanitize_path(&std::env::current_dir().unwrap()).unwrap();
         assert_eq!(args.serve_path, cwd);
         assert_eq!(args.port, default_port());
         assert_eq!(args.addrs, default_addrs());
@@ -365,7 +379,7 @@ mod tests {
             .try_get_matches_from(vec!["", "-c", &config_file.to_string_lossy()])
             .unwrap();
         let args = Args::parse(matches).unwrap();
-        assert_eq!(args.serve_path, Args::sanitize_path(&tmpdir).unwrap());
+        assert_eq!(args.serve_path, Args::sanitize_path(tmpdir.path()).unwrap());
         assert_eq!(
             args.addrs,
             vec![BindAddr::IpAddr("0.0.0.0".parse().unwrap())]

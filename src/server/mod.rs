@@ -1,6 +1,7 @@
-#![allow(clippy::too_many_arguments)]
-
-use crate::auth::{www_authenticate, AccessControl, AccessPerm, EntryAccess, GuardedAccess};
+use crate::auth::{
+    www_authenticate, AccessControl, AccessPerm, EntryAccess, GuardOutcome, GuardRequest,
+    GuardedAccess,
+};
 use crate::cli::Args;
 use crate::cli::{SortBy, SortOrder};
 use crate::error::{DufsErrorCode, DESTINATION_ENTRY_IS_DIR_HEADER, DESTINATION_IS_DIR_HEADER};
@@ -43,7 +44,6 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::Metadata;
 use std::io::SeekFrom;
@@ -80,6 +80,26 @@ pub type Request = hyper::Request<Incoming>;
 pub(crate) type HeadRequest = hyper::Request<()>;
 
 pub type Response = hyper::Response<BoxBody<Bytes, anyhow::Error>>;
+
+pub struct CallOutcome {
+    pub response: Response,
+    pub linger_needed: bool,
+}
+
+/// Shared state for handlers that serve a request after authentication.
+pub(crate) struct RequestContext<'a> {
+    pub(crate) query: &'a QueryParams,
+    pub(crate) headers: &'a HeaderMap<HeaderValue>,
+    pub(crate) head_only: bool,
+    pub(crate) user: Option<String>,
+    pub(crate) access_paths: GuardedAccess,
+}
+
+impl RequestContext<'_> {
+    pub(crate) fn user(&self) -> Option<&str> {
+        self.user.as_deref()
+    }
+}
 
 pub(crate) const INDEX_HTML: &str = include_str!("../../assets/index.html");
 
@@ -141,7 +161,7 @@ impl Server {
         self: Arc<Self>,
         req: Request,
         addr: Option<SocketAddr>,
-    ) -> Result<(Response, bool), hyper::Error> {
+    ) -> Result<CallOutcome, hyper::Error> {
         let uri = req.uri().clone();
         let req_version = req.version();
         let expect_continue = req
@@ -197,7 +217,10 @@ impl Server {
         if enable_cors {
             add_cors(&mut res);
         }
-        Ok((res, linger_needed))
+        Ok(CallOutcome {
+            response: res,
+            linger_needed,
+        })
     }
 
     pub async fn handle(
@@ -236,39 +259,39 @@ impl Server {
         let authorization = headers.get(AUTHORIZATION);
         let request_target = req.uri().to_string();
 
-        let query = req.uri().query().unwrap_or_default();
-        let mut query_params: HashMap<String, String> = form_urlencoded::parse(query.as_bytes())
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
+        let mut query_params = QueryParams::parse(req.uri().query().unwrap_or_default());
 
-        let (user, access_paths, via_token, stale) = self
+        let (user, access_paths, via_token) = match self
             .args
             .auth
-            .guard(
-                &relative_path,
-                &method,
-                &request_target,
+            .guard(&GuardRequest {
+                path: &relative_path,
+                method: &method,
+                request_target: &request_target,
                 authorization,
-                query_params.get("token"),
-                &self.args.serve_path,
-                self.args.set.digest_auth_timeout,
-            )
-            .await;
-
-        let (user, access_paths) = match (user, access_paths) {
-            (None, None) => {
+                token: query_params.get("token"),
+                root: &self.args.serve_path,
+                digest_auth_timeout: self.args.set.digest_auth_timeout,
+            })
+            .await
+        {
+            GuardOutcome::Granted {
+                user,
+                access,
+                via_token,
+            } => (user, access, via_token),
+            GuardOutcome::Unauthorized { stale } => {
                 self.auth_reject(&mut res, stale)?;
                 return Ok(res);
             }
-            (Some(_), None) => {
+            GuardOutcome::Forbidden => {
                 DufsErrorCode::Forbidden.respond(&mut res);
                 return Ok(res);
             }
-            (x, Some(y)) => (x, y),
         };
 
         if detect_noscript(&user_agent) {
-            query_params.insert("noscript".to_string(), String::new());
+            query_params.set_flag("noscript");
         }
 
         if method.as_str() == "CHECKAUTH" {
@@ -277,7 +300,7 @@ impl Server {
                     *res.body_mut() = body_full(user);
                 }
                 None => {
-                    if has_query_flag(&query_params, "login") || !access_paths.perm().readwrite() {
+                    if query_params.flag("login") || !access_paths.perm().readwrite() {
                         self.auth_reject(&mut res, false)?
                     } else {
                         *res.body_mut() = body_full("");
@@ -292,7 +315,7 @@ impl Server {
 
         let head_only = method == Method::HEAD || method == Method::OPTIONS;
 
-        if has_query_flag(&query_params, "tokengen") {
+        if query_params.flag("tokengen") {
             // A share token must not be able to mint another token, otherwise a
             // short-lived link could be renewed forever regardless of expiry.
             // Token generation is only meaningful for GET/HEAD; other methods
@@ -306,6 +329,16 @@ impl Server {
                 .await?;
             return Ok(res);
         }
+
+        // Only the PROPFIND branch mutates the context, downgrading anonymous
+        // index-only directory access to read-only (see PROPFIND below).
+        let mut ctx = RequestContext {
+            query: &query_params,
+            headers,
+            head_only,
+            user,
+            access_paths,
+        };
 
         if self.args.path_is_file {
             if self
@@ -322,17 +355,16 @@ impl Server {
                 if !self
                     .args
                     .auth
-                    .can_access_file(user.as_deref(), file_name, &method, root)
+                    .can_access_file(ctx.user(), file_name, &method, root)
                     .await
                 {
                     DufsErrorCode::Forbidden.respond(&mut res);
                     return Ok(res);
                 }
-                self.handle_send_file(&self.args.serve_path, headers, head_only, &mut res)
+                self.handle_send_file(&self.args.serve_path, ctx.headers, ctx.head_only, &mut res)
                     .await?;
             } else {
-                self.handle_not_found(&query_params, head_only, &mut res)
-                    .await?;
+                self.handle_not_found(&ctx, &mut res).await?;
             }
             return Ok(res);
         }
@@ -378,8 +410,7 @@ impl Server {
             _ => self.guard_root_contained(path, RootGuardMode::Target).await,
         };
         if guard_root {
-            self.handle_not_found(&query_params, head_only, &mut res)
-                .await?;
+            self.handle_not_found(&ctx, &mut res).await?;
             return Ok(res);
         }
 
@@ -387,152 +418,63 @@ impl Server {
             Method::GET | Method::HEAD => {
                 if is_dir {
                     if render_try_index {
-                        if allow_archive && has_query_flag(&query_params, "zip") {
+                        if allow_archive && ctx.query.flag("zip") {
                             if !allow_archive {
-                                self.handle_not_found(&query_params, head_only, &mut res)
-                                    .await?;
+                                self.handle_not_found(&ctx, &mut res).await?;
                                 return Ok(res);
                             }
-                            self.handle_zip_dir(
-                                path,
-                                head_only,
-                                user.clone(),
-                                access_paths,
-                                &mut res,
-                            )
-                            .await?;
-                        } else if allow_search && query_params.contains_key("q") {
-                            self.handle_search_dir(
-                                path,
-                                &query_params,
-                                head_only,
-                                user,
-                                access_paths,
-                                &mut res,
-                            )
-                            .await?;
+                            self.handle_zip_dir(path, &ctx, &mut res).await?;
+                        } else if allow_search && ctx.query.contains("q") {
+                            self.handle_search_dir(path, &ctx, &mut res).await?;
                         } else {
-                            self.handle_render_index(
-                                path,
-                                &query_params,
-                                headers,
-                                head_only,
-                                user,
-                                access_paths,
-                                &mut res,
-                            )
-                            .await?;
+                            self.handle_render_index(path, &ctx, &mut res).await?;
                         }
                     } else if render_index || render_spa {
-                        self.handle_render_index(
-                            path,
-                            &query_params,
-                            headers,
-                            head_only,
-                            user,
-                            access_paths,
-                            &mut res,
-                        )
-                        .await?;
-                    } else if has_query_flag(&query_params, "zip") {
+                        self.handle_render_index(path, &ctx, &mut res).await?;
+                    } else if ctx.query.flag("zip") {
                         if !allow_archive {
                             DufsErrorCode::ArchiveDisabled.respond(&mut res);
                             return Ok(res);
                         }
-                        self.handle_zip_dir(path, head_only, user.clone(), access_paths, &mut res)
-                            .await?;
-                    } else if allow_search && query_params.contains_key("q") {
-                        self.handle_search_dir(
-                            path,
-                            &query_params,
-                            head_only,
-                            user,
-                            access_paths,
-                            &mut res,
-                        )
-                        .await?;
+                        self.handle_zip_dir(path, &ctx, &mut res).await?;
+                    } else if allow_search && ctx.query.contains("q") {
+                        self.handle_search_dir(path, &ctx, &mut res).await?;
                     } else {
-                        self.handle_ls_dir(
-                            path,
-                            true,
-                            &query_params,
-                            head_only,
-                            user,
-                            access_paths,
-                            &mut res,
-                        )
-                        .await?;
+                        self.handle_list_dir(path, true, &ctx, &mut res).await?;
                     }
                 } else if is_file {
-                    if access_paths.perm().indexonly() {
+                    if ctx.access_paths.perm().indexonly() {
                         DufsErrorCode::Forbidden.respond(&mut res);
-                    } else if has_query_flag(&query_params, "json") {
-                        self.handle_file_json(
-                            path,
-                            head_only,
-                            &access_paths,
-                            user.as_deref(),
-                            &mut res,
-                        )
-                        .await?;
-                    } else if has_query_flag(&query_params, "edit") {
-                        self.handle_edit_file(
-                            path,
-                            DataKind::Edit,
-                            head_only,
-                            user,
-                            &access_paths,
-                            &mut res,
-                        )
-                        .await?;
-                    } else if has_query_flag(&query_params, "view") {
-                        self.handle_edit_file(
-                            path,
-                            DataKind::View,
-                            head_only,
-                            user,
-                            &access_paths,
-                            &mut res,
-                        )
-                        .await?;
-                    } else if has_query_flag(&query_params, "hash") {
+                    } else if ctx.query.flag("json") {
+                        self.handle_file_json(path, &ctx, &mut res).await?;
+                    } else if ctx.query.flag("edit") {
+                        self.handle_edit_file(path, DataKind::Edit, &ctx, &mut res)
+                            .await?;
+                    } else if ctx.query.flag("view") {
+                        self.handle_edit_file(path, DataKind::View, &ctx, &mut res)
+                            .await?;
+                    } else if ctx.query.flag("hash") {
                         if self.args.allow_hash {
-                            self.handle_hash_file(path, head_only, &mut res).await?;
+                            self.handle_hash_file(path, ctx.head_only, &mut res).await?;
                         } else {
                             DufsErrorCode::HashDisabled.respond(&mut res);
                         }
                     } else {
-                        self.handle_send_file(path, headers, head_only, &mut res)
+                        self.handle_send_file(path, ctx.headers, ctx.head_only, &mut res)
                             .await?;
                     }
-                } else if entry_miss
-                    && has_query_flag(&query_params, "edit")
-                    && has_query_flag(&query_params, "new")
-                {
+                } else if entry_miss && ctx.query.flag("edit") && ctx.query.flag("new") {
                     if req_path.ends_with('/') {
-                        self.handle_not_found(&query_params, head_only, &mut res)
-                            .await?;
+                        self.handle_not_found(&ctx, &mut res).await?;
                     } else {
-                        self.handle_new_file(path, head_only, user, &access_paths, &mut res)
-                            .await?;
+                        self.handle_new_file(path, &ctx, &mut res).await?;
                     }
                 } else if render_spa {
-                    self.handle_render_spa(path, &query_params, headers, head_only, user, &mut res)
-                        .await?;
+                    self.handle_render_spa(path, &ctx, &mut res).await?;
                 } else if allow_upload && req_path.ends_with('/') {
-                    self.handle_ls_dir(
-                        path,
-                        false,
-                        &query_params,
-                        head_only,
-                        user,
-                        access_paths,
-                        &mut res,
-                    )
-                    .await?;
+                    self.handle_list_dir(path, false, &ctx, &mut res).await?;
                 } else {
-                    self.handle_not_found(&query_params, head_only, &mut res)
-                        .await?;
+                    self.handle_not_found(&ctx, &mut res).await?;
                 }
             }
             Method::OPTIONS => {
@@ -609,7 +551,7 @@ impl Server {
                     // symlink is still subject to stricter rules configured
                     // below its own link path even though its target subtree
                     // is not traversed.
-                    if is_dir && Self::has_restricted_descendant(&access_paths) {
+                    if is_dir && Self::has_restricted_descendant(&ctx.access_paths) {
                         DufsErrorCode::ReadonlyDescendant.respond(&mut res);
                     } else if check_preconditions_for_meta(
                         headers,
@@ -626,13 +568,10 @@ impl Server {
             method => match method.as_str() {
                 "PROPFIND" => {
                     if is_dir {
-                        let access_paths =
-                            if access_paths.perm().indexonly() && authorization.is_none() {
-                                // see https://github.com/sigoden/dufs/issues/229
-                                GuardedAccess::new(AccessPerm::ReadOnly)
-                            } else {
-                                access_paths
-                            };
+                        if ctx.access_paths.perm().indexonly() && authorization.is_none() {
+                            // see https://github.com/sigoden/dufs/issues/229
+                            ctx.access_paths = GuardedAccess::new(AccessPerm::ReadOnly);
+                        }
                         if !check_preconditions_for_meta(
                             headers,
                             meta.as_ref(),
@@ -641,16 +580,9 @@ impl Server {
                         ) {
                             return Ok(res);
                         }
-                        self.handle_propfind_dir(
-                            path,
-                            headers,
-                            user.clone(),
-                            access_paths,
-                            &mut res,
-                        )
-                        .await?;
+                        self.handle_propfind_dir(path, &ctx, &mut res).await?;
                     } else if is_file {
-                        if access_paths.perm().indexonly() {
+                        if ctx.access_paths.perm().indexonly() {
                             DufsErrorCode::Forbidden.respond(&mut res);
                             return Ok(res);
                         }
@@ -706,8 +638,7 @@ impl Server {
                         meta.is_some(),
                         &mut res,
                     ) {
-                        self.handle_copy(path, &req, user.as_deref(), &mut res)
-                            .await?
+                        self.handle_copy(path, &req, &ctx, &mut res).await?
                     }
                 }
                 "MOVE" => {
@@ -717,7 +648,7 @@ impl Server {
                         DufsErrorCode::DeleteDisabled.respond(&mut res);
                     } else if entry_miss {
                         status_not_found(&mut res);
-                    } else if is_dir && Self::has_restricted_descendant(&access_paths) {
+                    } else if is_dir && Self::has_restricted_descendant(&ctx.access_paths) {
                         DufsErrorCode::ReadonlyDescendant.respond(&mut res);
                     } else if check_preconditions_for_meta(
                         headers,
@@ -725,8 +656,7 @@ impl Server {
                         entry_exists,
                         &mut res,
                     ) {
-                        self.handle_move(path, &req, user.as_deref(), &mut res)
-                            .await?
+                        self.handle_move(path, &req, &ctx, &mut res).await?
                     }
                 }
                 "LOCK" => {

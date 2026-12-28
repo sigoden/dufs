@@ -1,4 +1,3 @@
-#![allow(clippy::too_many_arguments)]
 use super::*;
 
 impl Server {
@@ -20,12 +19,10 @@ impl Server {
     pub(crate) async fn handle_propfind_dir(
         &self,
         path: &Path,
-        headers: &HeaderMap<HeaderValue>,
-        user: Option<String>,
-        access_paths: GuardedAccess,
+        ctx: &RequestContext<'_>,
         res: &mut Response,
     ) -> Result<()> {
-        let depth: u32 = match headers.get("depth") {
+        let depth: u32 = match ctx.headers.get("depth") {
             // RFC 4918 9.1: refusing infinite depth with DAV:propfind-finite-depth
             // lets clients fall back to walking the tree with Depth: 1.
             Some(v) if v.as_bytes().eq_ignore_ascii_case(b"infinity") => {
@@ -56,7 +53,7 @@ impl Server {
         };
         if depth == 1 {
             match self
-                .list_dir(path, &self.args.serve_path, &access_paths, user.as_deref())
+                .list_dir(path, &self.args.serve_path, &ctx.access_paths, ctx.user())
                 .await
             {
                 Ok(child) => paths.extend(child),
@@ -115,10 +112,10 @@ impl Server {
         &self,
         path: &Path,
         req: &HeadRequest,
-        user: Option<&str>,
+        ctx: &RequestContext<'_>,
         res: &mut Response,
     ) -> Result<()> {
-        let dest = match self.extract_dest(req, path, user, res).await {
+        let dest = match self.extract_dest(req, path, ctx.user(), res).await {
             Some(dest) => dest,
             None => {
                 return Ok(());
@@ -220,10 +217,10 @@ impl Server {
         &self,
         path: &Path,
         req: &HeadRequest,
-        user: Option<&str>,
+        ctx: &RequestContext<'_>,
         res: &mut Response,
     ) -> Result<()> {
-        let dest = match self.extract_dest(req, path, user, res).await {
+        let dest = match self.extract_dest(req, path, ctx.user(), res).await {
             Some(dest) => dest,
             None => {
                 return Ok(());

@@ -1,4 +1,3 @@
-#![allow(clippy::too_many_arguments)]
 use super::*;
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -63,7 +62,7 @@ pub struct PathItem {
 
 impl PathItem {
     pub fn is_dir(&self) -> bool {
-        self.path_type == PathType::Dir || self.path_type == PathType::SymlinkDir
+        self.path_type.is_dir()
     }
 
     pub fn to_dav_xml(&self, prefix: &str) -> String {
@@ -117,7 +116,7 @@ impl PathItem {
         self.name.split('/').next_back().unwrap_or_default()
     }
 
-    pub fn sort_by_name(&self, other: &Self) -> Ordering {
+    fn compare_name(&self, other: &Self) -> Ordering {
         match self.path_type.cmp(&other.path_type) {
             Ordering::Equal => {
                 alphanumeric_sort::compare_str(self.name.to_lowercase(), other.name.to_lowercase())
@@ -126,18 +125,31 @@ impl PathItem {
         }
     }
 
-    pub fn sort_by_mtime(&self, other: &Self) -> Ordering {
+    fn compare_mtime(&self, other: &Self) -> Ordering {
         match self.path_type.cmp(&other.path_type) {
             Ordering::Equal => self.mtime.cmp(&other.mtime),
             v => v,
         }
     }
 
-    pub fn sort_by_size(&self, other: &Self) -> Ordering {
+    fn compare_size(&self, other: &Self) -> Ordering {
         match self.path_type.cmp(&other.path_type) {
             Ordering::Equal => self.size.cmp(&other.size),
             v => v,
         }
+    }
+}
+
+pub(crate) fn sort_paths(paths: &mut [PathItem], sort: SortBy, order: SortOrder) {
+    paths.sort_by(|a, b| match sort {
+        SortBy::Name => a.compare_name(b),
+        SortBy::Mtime => a.compare_mtime(b),
+        SortBy::Size => a.compare_size(b),
+    });
+    if order == SortOrder::Desc {
+        paths.reverse();
+        // Keep directories grouped on top, in reverse order within each group.
+        paths.sort_by_key(|item| !item.path_type.is_dir());
     }
 }
 
@@ -150,7 +162,7 @@ pub enum PathType {
 }
 
 impl PathType {
-    pub fn is_dir(&self) -> bool {
+    pub fn is_dir(self) -> bool {
         matches!(self, Self::Dir | Self::SymlinkDir)
     }
 }
