@@ -596,6 +596,10 @@ impl Server {
                 if !allow_delete {
                     DufsErrorCode::DeleteDisabled.respond(&mut res);
                 } else if !entry_miss {
+                    // This checks the request path's rule tree; a directory
+                    // symlink is still subject to stricter rules configured
+                    // below its own link path even though its target subtree
+                    // is not traversed.
                     if is_dir && Self::has_restricted_descendant(&access_paths) {
                         DufsErrorCode::ReadonlyDescendant.respond(&mut res);
                     } else if check_preconditions_for_meta(headers, meta.as_ref(), &mut res) {
@@ -1082,6 +1086,7 @@ impl Server {
             }
         };
         let readwrite = access_paths.perm().readwrite() && self.path_readwrite(path, user).await;
+        let deletable = self.path_can_access(path, &Method::DELETE, user).await;
         self.set_item_access(
             &mut pathitem,
             EntryAccess {
@@ -1091,6 +1096,7 @@ impl Server {
                     AccessPerm::ReadOnly
                 },
                 restricted: false,
+                deletable,
             },
         );
         let output = serde_json::to_string_pretty(&pathitem)?;
@@ -1462,12 +1468,15 @@ impl Server {
         }
         let readwrite =
             access_paths.perm().readwrite() && self.path_readwrite(path, user.as_deref()).await;
+        let deletable = self
+            .path_can_access(path, &Method::DELETE, user.as_deref())
+            .await;
         let edit_data = EditData {
             href,
             kind,
             uri_prefix: self.args.uri_prefix.clone(),
             allow_upload: self.args.allow_upload && readwrite,
-            allow_delete: self.args.allow_delete && readwrite,
+            allow_delete: self.args.allow_delete && deletable,
             auth: self.args.auth.has_users(),
             user,
             editable,
@@ -2326,7 +2335,7 @@ impl Server {
         let readwrite = access.perm.readwrite();
         let restricted = item.is_dir() && access.restricted;
         item.allow_upload = self.args.allow_upload && readwrite;
-        item.allow_delete = self.args.allow_delete && readwrite && !restricted;
+        item.allow_delete = self.args.allow_delete && access.deletable && !restricted;
         item.readonly_descendant = restricted;
     }
 
@@ -2424,19 +2433,33 @@ impl Server {
             if !self.path_can_access(entry_path, &Method::GET, user).await {
                 return None;
             }
+            let is_symlink_entry = is_symlink_path(entry_path).await;
             // Display permission follows both the request path and the
             // canonical target, so write controls are not advertised for
             // entries that the target rule makes read-only.
             if access.perm.readwrite() && !self.path_readwrite(entry_path, user).await {
                 access.perm = AccessPerm::ReadOnly;
+                if !is_symlink_entry {
+                    access.deletable = false;
+                }
+            }
+            // Removing a final symlink only unlinks the entry itself, so its
+            // deletion follows the link path rather than the target's write
+            // permission; stricter rules below the link path still apply.
+            if is_symlink_entry {
+                access.deletable = access.deletable
+                    && self
+                        .path_can_access(entry_path, &Method::DELETE, user)
+                        .await;
             }
             // Recursive delete follows the target subtree as well, so a
             // read-only rule below the target blocks it even when the request
-            // path has no such rule. A symlink entry itself can still be
-            // removed, since that only unlinks it.
+            // path has no such rule. A symlink entry itself is not blocked by
+            // its target subtree, though stricter rules under the link's own
+            // request path still apply.
             if access.perm.readwrite()
                 && !access.restricted
-                && !is_symlink_path(entry_path).await
+                && !is_symlink_entry
                 && self
                     .args
                     .auth

@@ -839,6 +839,240 @@ fn listing_and_search_follow_target_descendants(
     Ok(())
 }
 
+/// Deleting a final symlink only unlinks the link entry, so a read-only target
+/// must not block it or hide the delete control in listings.
+#[cfg(unix)]
+#[rstest]
+fn delete_symlink_to_readonly_target_allowed(
+    #[with(&["--auth", "alice:alice@/public:rw,/public/target:ro", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir_all(server.path().join("public/target"))?;
+    std::fs::write(server.path().join("public/target/secret.txt"), "SECRET")?;
+    symlink_file("target", server.path().join("public/linkdir"))?;
+    symlink_file("target/secret.txt", server.path().join("public/link"))?;
+
+    let resp = fetch!(b"GET", format!("{}public/?json", server.url()))
+        .basic_auth("alice", Some("alice"))
+        .send()?;
+    assert_eq!(resp.status(), 200);
+    let value: serde_json::Value = serde_json::from_str(&resp.text()?)?;
+    for name in ["linkdir", "link"] {
+        let item = value["paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["name"] == name)
+            .unwrap_or_else(|| panic!("{name} should be listed"));
+        assert_eq!(item["allow_upload"], false, "{name}");
+        assert_eq!(item["allow_delete"], true, "{name}");
+        assert_eq!(item["readonly_descendant"], false, "{name}");
+    }
+
+    let resp = fetch!(b"GET", format!("{}public/link?json", server.url()))
+        .basic_auth("alice", Some("alice"))
+        .send()?;
+    assert_eq!(resp.status(), 200);
+    let value: serde_json::Value = serde_json::from_str(&resp.text()?)?;
+    assert_eq!(value["allow_upload"], false);
+    assert_eq!(value["allow_delete"], true);
+
+    let resp = fetch!(b"GET", format!("{}public/link?edit", server.url()))
+        .basic_auth("alice", Some("alice"))
+        .send()?;
+    assert_eq!(resp.status(), 200);
+    let value = utils::retrieve_json(&resp.text()?).unwrap();
+    assert_eq!(value["allow_upload"], false);
+    assert_eq!(value["allow_delete"], true);
+
+    // Moving the link still checks the read-only target and stays forbidden.
+    let resp = fetch!(b"MOVE", format!("{}public/linkdir", server.url()))
+        .basic_auth("alice", Some("alice"))
+        .header("Destination", format!("{}public/moved", server.url()))
+        .send()?;
+    assert_eq!(resp.status(), 403);
+    assert!(server.path().join("public/linkdir").is_symlink());
+
+    let resp = fetch!(b"DELETE", format!("{}public/link", server.url()))
+        .basic_auth("alice", Some("alice"))
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    assert!(std::fs::symlink_metadata(server.path().join("public/link")).is_err());
+
+    let resp = fetch!(b"DELETE", format!("{}public/linkdir", server.url()))
+        .basic_auth("alice", Some("alice"))
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    assert!(std::fs::symlink_metadata(server.path().join("public/linkdir")).is_err());
+
+    // The read-only target itself remains protected.
+    let resp = fetch!(
+        b"DELETE",
+        format!("{}public/target/secret.txt", server.url())
+    )
+    .basic_auth("alice", Some("alice"))
+    .send()?;
+    assert_eq!(resp.status(), 403);
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("public/target/secret.txt"))?,
+        "SECRET"
+    );
+    let resp = fetch!(b"DELETE", format!("{}public/target", server.url()))
+        .basic_auth("alice", Some("alice"))
+        .send()?;
+    assert_eq!(resp.status(), 403);
+    assert!(server.path().join("public/target").is_dir());
+    Ok(())
+}
+
+/// Deleting a symlink inside a directory reached through another symlink still
+/// modifies that canonical parent directory, so a read-only or rule-less
+/// parent must deny the unlink even when the alias path is writable.
+#[cfg(unix)]
+#[rstest]
+fn delete_symlink_through_symlink_parent_enforces_parent_write(
+    #[with(&["--auth", "alice:alice@/public:rw,/private:ro", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir_all(server.path().join("public"))?;
+    for dir in ["private", "unconfigured"] {
+        std::fs::create_dir_all(server.path().join(dir))?;
+        std::fs::write(server.path().join(dir).join("target.txt"), "TARGET")?;
+        symlink_file(
+            format!("../{dir}"),
+            server.path().join("public").join(format!("{dir}-alias")),
+        )?;
+    }
+    symlink_file("target.txt", server.path().join("private/link"))?;
+    symlink_file("target.txt", server.path().join("unconfigured/link"))?;
+
+    for name in ["private", "unconfigured"] {
+        let resp = fetch!(
+            b"DELETE",
+            format!("{}public/{name}-alias/link", server.url())
+        )
+        .basic_auth("alice", Some("alice"))
+        .send()?;
+        assert_eq!(resp.status(), 403, "{name}");
+        assert!(
+            server.path().join(name).join("link").is_symlink(),
+            "{name}/link should remain"
+        );
+    }
+    Ok(())
+}
+
+/// A read-only rule for the canonical link item must still apply when the link
+/// is deleted through a writable symlink alias of its parent directory.
+#[cfg(unix)]
+#[rstest]
+fn delete_symlink_through_symlink_parent_enforces_canonical_link_rule(
+    #[with(&["--auth", "alice:alice@/public:rw,/private:rw,/private/link:ro", "-A"])]
+    server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir_all(server.path().join("public"))?;
+    std::fs::create_dir_all(server.path().join("private"))?;
+    std::fs::write(server.path().join("private/target.txt"), "TARGET")?;
+    symlink_file("target.txt", server.path().join("private/link"))?;
+    symlink_file("../private", server.path().join("public/alias"))?;
+
+    for path in ["public/alias/link", "private/link"] {
+        let resp = fetch!(b"DELETE", format!("{}{}", server.url(), path))
+            .basic_auth("alice", Some("alice"))
+            .send()?;
+        assert_eq!(resp.status(), 403, "{path}");
+    }
+    assert!(server.path().join("private/link").is_symlink());
+    Ok(())
+}
+
+/// A writable rule for the canonical link item overrides a read-only parent
+/// even when the link is deleted through a symlink alias.
+#[cfg(unix)]
+#[rstest]
+fn delete_symlink_through_symlink_parent_allows_canonical_link_override(
+    #[with(&["--auth", "alice:alice@/public:rw,/private:ro,/private/link:rw", "-A"])]
+    server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir_all(server.path().join("public"))?;
+    std::fs::create_dir_all(server.path().join("private"))?;
+    std::fs::write(server.path().join("private/target.txt"), "TARGET")?;
+    symlink_file("target.txt", server.path().join("private/link"))?;
+    symlink_file("../private", server.path().join("public/alias"))?;
+
+    let resp = fetch!(b"DELETE", format!("{}public/alias/link", server.url()))
+        .basic_auth("alice", Some("alice"))
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    assert!(std::fs::symlink_metadata(server.path().join("private/link")).is_err());
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("private/target.txt"))?,
+        "TARGET"
+    );
+    Ok(())
+}
+
+/// An out-of-root target must not bypass rules on the canonical link item
+/// when the link is deleted through a symlinked parent.
+#[cfg(unix)]
+#[rstest]
+fn delete_symlink_outside_target_enforces_canonical_link_rule(
+    #[with(&["--auth", "alice:alice@/public:rw,/private:rw,/private/link:ro", "-A"])]
+    server: TestServer,
+    tmpdir: TempDir,
+) -> Result<(), Error> {
+    std::fs::create_dir_all(server.path().join("public"))?;
+    std::fs::create_dir_all(server.path().join("private"))?;
+    let outside = tmpdir.path().join("secret.txt");
+    std::fs::write(&outside, "SECRET")?;
+    symlink_file(&outside, server.path().join("private/link"))?;
+    symlink_file("../private", server.path().join("public/alias"))?;
+
+    for path in ["public/alias/link", "private/link"] {
+        let resp = fetch!(b"DELETE", format!("{}{}", server.url(), path))
+            .basic_auth("alice", Some("alice"))
+            .send()?;
+        assert_eq!(resp.status(), 403, "{path}");
+    }
+    assert!(std::fs::symlink_metadata(server.path().join("private/link"))?.is_symlink());
+    assert_eq!(std::fs::read_to_string(&outside)?, "SECRET");
+    Ok(())
+}
+
+/// A directory symlink reached through a symlinked parent must still honor
+/// stricter descendant rules configured under the canonical link path.
+#[cfg(unix)]
+#[rstest]
+fn delete_dir_symlink_through_alias_enforces_canonical_link_descendant(
+    #[with(&["--auth", "alice:alice@/public:rw,/private:rw,/private/link/sub:ro", "-A"])]
+    server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir_all(server.path().join("public"))?;
+    std::fs::create_dir_all(server.path().join("private/target/sub"))?;
+    symlink_file("target", server.path().join("private/link"))?;
+    symlink_file("../private", server.path().join("public/alias"))?;
+
+    for path in ["public/alias/link", "private/link"] {
+        let resp = fetch!(b"DELETE", format!("{}{}", server.url(), path))
+            .basic_auth("alice", Some("alice"))
+            .send()?;
+        assert_eq!(resp.status(), 403, "{path}");
+    }
+    assert!(std::fs::symlink_metadata(server.path().join("private/link"))?.is_symlink());
+
+    let resp = fetch!(b"GET", format!("{}public/alias/?json", server.url()))
+        .basic_auth("alice", Some("alice"))
+        .send()?;
+    assert_eq!(resp.status(), 200);
+    let value: serde_json::Value = serde_json::from_str(&resp.text()?)?;
+    let link = value["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "link")
+        .expect("link should be listed");
+    assert_eq!(link["allow_delete"], false);
+    Ok(())
+}
+
 /// A directory reached through a link exposes only the entries that the target
 /// rules allow, and does not advertise write access to a read-only target.
 #[cfg(unix)]

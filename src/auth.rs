@@ -280,9 +280,56 @@ impl AccessControl {
         if self.empty || matches!(method.as_str(), "CHECKAUTH" | "LOGOUT") {
             return Some(GuardedAccess::from_paths(target));
         }
+        let trimmed = path.trim_matches('/');
+        // Removing a final symlink only unlinks the link entry itself; it does
+        // not touch or modify the target. The request path's permission and
+        // stricter descendant rules under it are still enforced, but the
+        // target's permission (and subtree) must not block the unlink,
+        // otherwise a read-only target would make the link undeletable. Moving
+        // the link can make it available under a new name, so `MOVE` continues
+        // to check the target.
+        let is_final_symlink_delete =
+            method == Method::DELETE && is_symlink_entry(path, root).await;
+        if is_final_symlink_delete {
+            // Unlinking acts on the real entry, which may be reached through a
+            // symlink parent. Resolve that parent and authorize the canonical
+            // link item itself so explicit rules for it (or a writable child
+            // under a read-only parent) are honored just like a direct request
+            // to the canonical path. This must not depend on where the final
+            // link target resolves, since unlinking never touches that target.
+            let (lexical_parent, link_name) = trimmed
+                .rsplit_once('/')
+                .map_or(("", trimmed), |(parent, name)| (parent, name));
+            match resolve_target_rel(lexical_parent, root).await {
+                ResolvedTarget::Inside(resolved_parent) => {
+                    if resolved_parent != lexical_parent {
+                        let canonical_link = if resolved_parent.is_empty() {
+                            link_name.to_string()
+                        } else {
+                            format!("{resolved_parent}/{link_name}")
+                        };
+                        let canonical_node = access_paths
+                            .guard(&canonical_link, method, Some(root))
+                            .await?;
+                        // A directory symlink still cannot remove a rule that
+                        // protects its canonical link path subtree, matching a
+                        // direct request to the canonical link.
+                        if tokio::fs::metadata(root.join(trimmed))
+                            .await
+                            .is_ok_and(|meta| meta.is_dir())
+                            && canonical_node.has_stricter_descendant(AccessPerm::ReadWrite)
+                        {
+                            return None;
+                        }
+                    }
+                }
+                ResolvedTarget::Outside => {}
+                ResolvedTarget::Unresolved => return None,
+            }
+        }
         match resolve_target_rel(path, root).await {
             ResolvedTarget::Inside(resolved) => {
-                if resolved != path.trim_matches('/') {
+                if resolved != trimmed && !is_final_symlink_delete {
                     let target_node = access_paths.guard(&resolved, method, Some(root)).await?;
                     // An index-only target is only a traversal node. If the
                     // resolved object is a regular file, deny it just as a
@@ -298,20 +345,12 @@ impl AccessControl {
                     // parent can make the request path look unrestricted while
                     // the real target contains a stricter rule, so recursive
                     // methods must also inspect the resolved target's subtree.
-                    // Removing a final symlink only unlinks the link entry
-                    // itself, but moving it can make the link available under a
-                    // new name, so `MOVE` also checks its target subtree.
-                    let skip_target_subtree =
-                        method == Method::DELETE && is_symlink_entry(path, root).await;
                     if is_recursive_write(method)
-                        && !skip_target_subtree
                         && target_node.has_stricter_descendant(AccessPerm::ReadWrite)
                     {
                         return None;
                     }
-                    if !skip_target_subtree {
-                        target = intersect_access_trees(&target, &target_node);
-                    }
+                    target = intersect_access_trees(&target, &target_node);
                 }
             }
             ResolvedTarget::Outside => {}
@@ -789,6 +828,7 @@ impl AccessPaths {
             return EntryAccess {
                 perm: self.perm,
                 restricted: false,
+                deletable: self.perm.readwrite(),
             };
         }
         match self.resolve_from(path, root, prefix).await {
@@ -796,10 +836,12 @@ impl AccessPaths {
                 perm,
                 restricted: perm.readwrite()
                     && node.has_stricter_child(perm, AccessPerm::ReadWrite),
+                deletable: perm.readwrite(),
             },
             Err(perm) => EntryAccess {
                 perm,
                 restricted: false,
+                deletable: perm.readwrite(),
             },
         }
     }
@@ -1038,6 +1080,10 @@ pub struct EntryAccess {
     /// Whether the subtree rooted at the entry contains a rule stricter than
     /// read-write. For directories this blocks recursive delete and move.
     pub restricted: bool,
+    /// Whether the access rules allow deleting the entry itself. For a final
+    /// symlink this depends on the link path rather than its target, so it can
+    /// remain true even when `perm` follows a read-only target.
+    pub deletable: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -1784,7 +1830,8 @@ mod tests {
             paths.entry_access("dir1", &[], None).await,
             EntryAccess {
                 perm: AccessPerm::ReadOnly,
-                restricted: false
+                restricted: false,
+                deletable: false,
             }
         );
         // A writable directory with a read-only descendant cannot be removed.
@@ -1792,7 +1839,8 @@ mod tests {
             paths.entry_access("dir2", &[], None).await,
             EntryAccess {
                 perm: AccessPerm::ReadWrite,
-                restricted: true
+                restricted: true,
+                deletable: true,
             }
         );
         // Intermediate index-only nodes inherit their parent's permission.
@@ -1800,14 +1848,16 @@ mod tests {
             paths.entry_access("dir3", &[], None).await,
             EntryAccess {
                 perm: AccessPerm::ReadWrite,
-                restricted: false
+                restricted: false,
+                deletable: true,
             }
         );
         assert_eq!(
             paths.entry_access("unknown", &[], None).await,
             EntryAccess {
                 perm: AccessPerm::ReadWrite,
-                restricted: false
+                restricted: false,
+                deletable: true,
             }
         );
 
@@ -1818,7 +1868,8 @@ mod tests {
             guarded.entry_access("protected", &["dir2"], None).await,
             EntryAccess {
                 perm: AccessPerm::ReadOnly,
-                restricted: false
+                restricted: false,
+                deletable: false,
             }
         );
         let guarded = paths.guard("dir4", &Method::GET, None).await.unwrap();
@@ -1826,7 +1877,8 @@ mod tests {
             guarded.entry_access("open", &["dir4"], None).await,
             EntryAccess {
                 perm: AccessPerm::ReadWrite,
-                restricted: false
+                restricted: false,
+                deletable: true,
             }
         );
     }

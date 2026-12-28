@@ -35,9 +35,11 @@ does not inherit write access to its target:
 With access rules configured, `MOVE` refuses to relocate a symlink (or a directory containing one)
 to another directory, and refuses to move any directory containing a symlink even within the same
 directory. Both `MOVE` and `DELETE` are rejected when the resolved subtree contains a stricter rule.
-Removing the link entry itself remains allowed; a same-directory rename of a symlink is allowed only
-when its in-root target has no stricter descendant, and is authorized as a write against the
-requested path and, for in-root targets, the resolved target. All entry points follow these rules,
+Removing the link entry itself remains allowed unless the link's request path, or the canonical
+link path when reached through a symlinked parent, has a stricter descendant rule; a
+same-directory rename of a symlink is allowed only when its in-root target has no stricter
+descendant, and is authorized as a write against the requested path and, for in-root targets, the
+resolved target. All entry points follow these rules,
 including `MOVE`/`COPY` destinations, `?zip` archives, search results, and listings, which resolve
 entries and hide or downgrade inaccessible ones; the anonymous `PROPFIND` behavior described below
 is the exception.
