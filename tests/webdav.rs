@@ -725,6 +725,45 @@ fn put_if_none_match(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
 }
 
 #[rstest]
+fn wildcard_preconditions_without_cache_validators(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let url = format!("{}test.txt", server.url());
+    let path = server.path().join("test.txt");
+    let file = std::fs::OpenOptions::new().write(true).open(path)?;
+    file.set_modified(std::time::UNIX_EPOCH - std::time::Duration::from_secs(60 * 60 * 24))?;
+    drop(file);
+
+    // The pre-epoch mtime prevents ETag and Last-Modified from being produced.
+    let resp = fetch!(b"HEAD", &url).send()?;
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers().get(ETAG).is_none());
+    assert!(resp.headers().get(LAST_MODIFIED).is_none());
+
+    let resp = fetch!(b"GET", &url).header(IF_NONE_MATCH, "*").send()?;
+    assert_eq!(resp.status(), 304);
+    let resp = fetch!(b"GET", &url).header(IF_MATCH, "*").send()?;
+    assert_eq!(resp.status(), 200);
+
+    let resp = fetch!(b"PUT", &url)
+        .header(IF_NONE_MATCH, "*")
+        .body("changed")
+        .send()?;
+    assert_eq!(resp.status(), 412);
+    let resp = reqwest::blocking::get(&url)?;
+    assert_eq!(resp.text()?, "This is test.txt");
+
+    let resp = fetch!(b"PUT", &url)
+        .header(IF_MATCH, "*")
+        .body("changed")
+        .send()?;
+    assert_eq!(resp.status(), 201);
+    let resp = reqwest::blocking::get(&url)?;
+    assert_eq!(resp.text()?, "changed");
+    Ok(())
+}
+
+#[rstest]
 fn put_if_unmodified_since(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     let url = format!("{}test.txt", server.url());
     let last_modified = file_last_modified(&server, "test.txt")?;
