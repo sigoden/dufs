@@ -4,7 +4,7 @@ mod utils;
 use fixtures::{server, Error, TestServer};
 use jiff::{fmt::rfc2822, Span};
 use reqwest::header::{
-    HeaderName, CACHE_CONTROL, ETAG, IF_MATCH, IF_MODIFIED_SINCE, IF_NONE_MATCH,
+    HeaderName, ACCEPT_RANGES, CACHE_CONTROL, ETAG, IF_MATCH, IF_MODIFIED_SINCE, IF_NONE_MATCH,
     IF_UNMODIFIED_SINCE, LAST_MODIFIED,
 };
 use reqwest::{Method, StatusCode};
@@ -96,7 +96,9 @@ fn not_modified_preserves_cache_headers(
     let initial = client.get(&url).send()?;
     assert_eq!(initial.status(), StatusCode::OK);
     let etag = initial.headers()[ETAG].clone();
+    let last_modified = initial.headers()[LAST_MODIFIED].clone();
     let cache_control = initial.headers()[CACHE_CONTROL].clone();
+    let accept_ranges = initial.headers()[ACCEPT_RANGES].clone();
     let validator = initial.headers()[validator].clone();
 
     let resp = client
@@ -106,7 +108,9 @@ fn not_modified_preserves_cache_headers(
 
     assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
     assert_eq!(resp.headers().get(ETAG), Some(&etag));
+    assert_eq!(resp.headers().get(LAST_MODIFIED), Some(&last_modified));
     assert_eq!(resp.headers().get(CACHE_CONTROL), Some(&cache_control));
+    assert_eq!(resp.headers().get(ACCEPT_RANGES), Some(&accept_ranges));
     assert!(resp.bytes()?.is_empty());
     Ok(())
 }

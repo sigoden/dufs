@@ -1435,6 +1435,80 @@ fn dangling_symlink_target_dependent_methods(
     Ok(())
 }
 
+/// `DELETE` and `MOVE` operate on the final directory entry, so wildcard
+/// preconditions must see an existing dangling symlink entry even when target
+/// metadata is unavailable.
+#[cfg(unix)]
+#[rstest]
+fn dangling_symlink_entry_wildcard_preconditions(
+    #[with(&["--external-symlinks", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let delete_url = format!("{}delete-me", server.url());
+    symlink_file("missing", server.path().join("delete-me"))?;
+
+    let resp = fetch!(b"DELETE", &delete_url)
+        .header("If-None-Match", "*")
+        .send()?;
+    assert_eq!(resp.status(), 412);
+    assert!(std::fs::symlink_metadata(server.path().join("delete-me"))?.is_symlink());
+
+    let resp = fetch!(b"DELETE", &delete_url)
+        .header("If-Match", "*")
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    assert!(std::fs::symlink_metadata(server.path().join("delete-me")).is_err());
+
+    let move_url = format!("{}move-me", server.url());
+    let moved_url = format!("{}moved", server.url());
+    symlink_file("missing", server.path().join("move-me"))?;
+
+    let resp = fetch!(b"MOVE", &move_url)
+        .header("Destination", &moved_url)
+        .header("If-None-Match", "*")
+        .send()?;
+    assert_eq!(resp.status(), 412);
+    assert!(std::fs::symlink_metadata(server.path().join("move-me"))?.is_symlink());
+
+    let resp = fetch!(b"MOVE", &move_url)
+        .header("Destination", &moved_url)
+        .header("If-Match", "*")
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    assert!(std::fs::symlink_metadata(server.path().join("move-me")).is_err());
+    assert!(std::fs::symlink_metadata(server.path().join("moved"))?.is_symlink());
+    Ok(())
+}
+
+/// `PUT` writes through a dangling symlink to its target, so wildcard
+/// preconditions check whether that target representation exists, not whether
+/// the symlink entry exists.
+#[cfg(unix)]
+#[rstest]
+fn put_dangling_symlink_wildcard_preconditions(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    symlink_file("target.txt", server.path().join("link"))?;
+    let url = format!("{}link", server.url());
+
+    let resp = fetch!(b"PUT", &url)
+        .header("If-Match", "*")
+        .body("blocked")
+        .send()?;
+    assert_eq!(resp.status(), 412);
+    assert!(!server.path().join("target.txt").exists());
+
+    let resp = fetch!(b"PUT", &url)
+        .header("If-None-Match", "*")
+        .body("created")
+        .send()?;
+    assert_eq!(resp.status(), 201);
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("target.txt"))?,
+        "created"
+    );
+    Ok(())
+}
+
 /// Writing through a dangling symlink whose target is inside the served root
 /// must create that target instead of rejecting the link as missing.
 #[cfg(unix)]

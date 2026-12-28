@@ -550,7 +550,12 @@ impl Server {
                     DufsErrorCode::PartialPutNotSupported.respond(&mut res);
                 } else if !allow_delete && size > 0 {
                     DufsErrorCode::DeleteDisabled.respond(&mut res);
-                } else if check_preconditions_for_meta(headers, meta.as_ref(), &mut res) {
+                } else if check_preconditions_for_meta(
+                    headers,
+                    meta.as_ref(),
+                    meta.is_some(),
+                    &mut res,
+                ) {
                     let body = body
                         .take()
                         .ok_or_else(|| anyhow!("request body already consumed"))?;
@@ -577,7 +582,12 @@ impl Server {
                                 DufsErrorCode::DeleteDisabled.respond(&mut res);
                                 return Ok(res);
                             }
-                            if !check_preconditions_for_meta(headers, meta.as_ref(), &mut res) {
+                            if !check_preconditions_for_meta(
+                                headers,
+                                meta.as_ref(),
+                                meta.is_some(),
+                                &mut res,
+                            ) {
                                 return Ok(res);
                             }
                             let body = body
@@ -602,7 +612,12 @@ impl Server {
                     // is not traversed.
                     if is_dir && Self::has_restricted_descendant(&access_paths) {
                         DufsErrorCode::ReadonlyDescendant.respond(&mut res);
-                    } else if check_preconditions_for_meta(headers, meta.as_ref(), &mut res) {
+                    } else if check_preconditions_for_meta(
+                        headers,
+                        meta.as_ref(),
+                        entry_exists,
+                        &mut res,
+                    ) {
                         self.handle_delete(path, is_dir, &mut res).await?
                     }
                 } else {
@@ -619,7 +634,12 @@ impl Server {
                             } else {
                                 access_paths
                             };
-                        if !check_preconditions_for_meta(headers, meta.as_ref(), &mut res) {
+                        if !check_preconditions_for_meta(
+                            headers,
+                            meta.as_ref(),
+                            meta.is_some(),
+                            &mut res,
+                        ) {
                             return Ok(res);
                         }
                         self.handle_propfind_dir(
@@ -635,7 +655,12 @@ impl Server {
                             DufsErrorCode::Forbidden.respond(&mut res);
                             return Ok(res);
                         }
-                        if !check_preconditions_for_meta(headers, meta.as_ref(), &mut res) {
+                        if !check_preconditions_for_meta(
+                            headers,
+                            meta.as_ref(),
+                            meta.is_some(),
+                            &mut res,
+                        ) {
                             return Ok(res);
                         }
                         self.handle_propfind_file(path, &mut res).await?;
@@ -645,7 +670,12 @@ impl Server {
                 }
                 "PROPPATCH" => {
                     if !target_miss {
-                        if check_preconditions_for_meta(headers, meta.as_ref(), &mut res) {
+                        if check_preconditions_for_meta(
+                            headers,
+                            meta.as_ref(),
+                            meta.is_some(),
+                            &mut res,
+                        ) {
                             self.handle_proppatch(req_path, &mut res).await?;
                         }
                     } else {
@@ -657,7 +687,12 @@ impl Server {
                         DufsErrorCode::UploadDisabled.respond(&mut res);
                     } else if !entry_miss {
                         DufsErrorCode::AlreadyExists.respond(&mut res);
-                    } else if check_preconditions_for_meta(headers, meta.as_ref(), &mut res) {
+                    } else if check_preconditions_for_meta(
+                        headers,
+                        meta.as_ref(),
+                        meta.is_some(),
+                        &mut res,
+                    ) {
                         self.handle_mkcol(path, &mut res).await?;
                     }
                 }
@@ -666,7 +701,12 @@ impl Server {
                         DufsErrorCode::UploadDisabled.respond(&mut res);
                     } else if entry_miss {
                         status_not_found(&mut res);
-                    } else if check_preconditions_for_meta(headers, meta.as_ref(), &mut res) {
+                    } else if check_preconditions_for_meta(
+                        headers,
+                        meta.as_ref(),
+                        meta.is_some(),
+                        &mut res,
+                    ) {
                         self.handle_copy(path, &req, user.as_deref(), &mut res)
                             .await?
                     }
@@ -680,7 +720,12 @@ impl Server {
                         status_not_found(&mut res);
                     } else if is_dir && Self::has_restricted_descendant(&access_paths) {
                         DufsErrorCode::ReadonlyDescendant.respond(&mut res);
-                    } else if check_preconditions_for_meta(headers, meta.as_ref(), &mut res) {
+                    } else if check_preconditions_for_meta(
+                        headers,
+                        meta.as_ref(),
+                        entry_exists,
+                        &mut res,
+                    ) {
                         self.handle_move(path, &req, user.as_deref(), &mut res)
                             .await?
                     }
@@ -1293,27 +1338,26 @@ impl Server {
         let (file, meta) = tokio::join!(fs::File::open(path), fs::metadata(path),);
         let (mut file, meta) = (file?, meta?);
         let size = meta.len();
-        let mut use_range = true;
         let cache_headers = extract_cache_headers(&meta);
-        if !check_preconditions(headers, cache_headers.as_ref(), true, res) {
+        if !check_preconditions(headers, true, &cache_headers, true, res) {
             return Ok(());
         }
-        if let Some((etag, last_modified)) = cache_headers {
-            res.headers_mut()
-                .typed_insert(CacheControl::new().with_no_cache());
-            res.headers_mut().typed_insert(last_modified);
-            res.headers_mut().typed_insert(etag.clone());
+        insert_file_cache_headers(res.headers_mut(), &cache_headers);
 
-            if headers.typed_get::<Range>().is_some() {
-                use_range = headers
-                    .typed_get::<IfRange>()
-                    .map(|if_range| !if_range.is_modified(Some(&etag), Some(&last_modified)))
-                    // Always be fresh if there is no validators
-                    .unwrap_or(true);
-            } else {
-                use_range = false;
-            }
-        }
+        let use_range = if headers.typed_get::<Range>().is_some() {
+            headers
+                .typed_get::<IfRange>()
+                .map(|if_range| {
+                    !if_range.is_modified(
+                        cache_headers.etag.as_ref(),
+                        cache_headers.last_modified.as_ref(),
+                    )
+                })
+                // No If-Range means the requested range can be served.
+                .unwrap_or(true)
+        } else {
+            false
+        };
 
         // RFC 9110 §14.2: a server MAY ignore Range when the selected
         // representation has no content. A zero-length representation has no
@@ -1337,8 +1381,6 @@ impl Server {
 
         let filename = try_get_file_name(path)?;
         set_content_disposition(res, true, filename)?;
-
-        res.headers_mut().typed_insert(AcceptRanges::bytes());
 
         if let Some(ranges) = ranges {
             if let Some(ranges) = ranges {
@@ -2980,11 +3022,33 @@ async fn zip_dir<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-fn extract_cache_headers(meta: &Metadata) -> Option<(ETag, LastModified)> {
-    let mtime = meta.modified().ok().or_else(|| meta.created().ok())?;
-    let etag = etag_from_metadata(meta)?.parse::<ETag>().ok()?;
-    let last_modified = to_last_modified(mtime)?;
-    Some((etag, last_modified))
+#[derive(Default)]
+struct CacheHeaders {
+    etag: Option<ETag>,
+    last_modified: Option<LastModified>,
+}
+
+fn extract_cache_headers(meta: &Metadata) -> CacheHeaders {
+    let mtime = meta.modified().ok().or_else(|| meta.created().ok());
+    let etag = etag_from_metadata(meta).and_then(|etag| etag.parse::<ETag>().ok());
+    let last_modified = mtime.and_then(to_last_modified);
+    CacheHeaders {
+        etag,
+        last_modified,
+    }
+}
+
+/// Insert the cache and representation headers shared by file `200` and `304`
+/// responses.
+fn insert_file_cache_headers(headers: &mut HeaderMap<HeaderValue>, cache_headers: &CacheHeaders) {
+    headers.typed_insert(CacheControl::new().with_no_cache());
+    if let Some(etag) = &cache_headers.etag {
+        headers.typed_insert(etag.clone());
+    }
+    if let Some(last_modified) = cache_headers.last_modified {
+        headers.typed_insert(last_modified);
+    }
+    headers.typed_insert(AcceptRanges::bytes());
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2996,36 +3060,57 @@ enum Precondition {
 
 /// Evaluate the conditional request headers against the current representation.
 ///
+/// `exists` is the existence of the target representation, independent from
+/// whether validators such as `ETag` or `Last-Modified` could be produced.
+/// `*` preconditions only depend on `exists`.
+///
 /// `allow_not_modified` is true for GET/HEAD, where a matching `If-None-Match`
 /// or an unchanged `If-Modified-Since` produces `304 Not Modified`. For all
 /// other methods it produces `412 Precondition Failed` instead.
 fn evaluate_preconditions(
     headers: &HeaderMap<HeaderValue>,
-    cache_headers: Option<&(ETag, LastModified)>,
+    exists: bool,
+    cache_headers: &CacheHeaders,
     allow_not_modified: bool,
 ) -> Precondition {
     let if_match = headers.typed_get::<IfMatch>();
     if let Some(if_match) = &if_match {
-        match cache_headers {
-            Some((etag, _)) if if_match.precondition_passes(etag) => {}
-            _ => return Precondition::Failed,
+        let passed = if if_match.is_any() {
+            exists
+        } else {
+            cache_headers
+                .etag
+                .as_ref()
+                .is_some_and(|etag| if_match.precondition_passes(etag))
+        };
+        if !passed {
+            return Precondition::Failed;
         }
     }
 
     // If-Match takes precedence over If-Unmodified-Since.
     if if_match.is_none() {
-        if let (Some(if_unmodified_since), Some((_, last_modified))) =
-            (headers.typed_get::<IfUnmodifiedSince>(), cache_headers)
-        {
-            if !if_unmodified_since.precondition_passes((*last_modified).into()) {
+        if let (Some(if_unmodified_since), Some(last_modified)) = (
+            headers.typed_get::<IfUnmodifiedSince>(),
+            cache_headers.last_modified,
+        ) {
+            if !if_unmodified_since.precondition_passes(last_modified.into()) {
                 return Precondition::Failed;
             }
         }
     }
 
     let if_none_match = headers.typed_get::<IfNoneMatch>();
-    if let (Some(if_none_match), Some((etag, _))) = (&if_none_match, cache_headers) {
-        if !if_none_match.precondition_passes(etag) {
+    if let Some(if_none_match) = &if_none_match {
+        let matched = if if_none_match == &IfNoneMatch::any() {
+            exists
+        } else {
+            cache_headers
+                .etag
+                .as_ref()
+                .is_some_and(|etag| !if_none_match.precondition_passes(etag))
+        };
+        if matched {
             return if allow_not_modified {
                 Precondition::NotModified
             } else {
@@ -3036,10 +3121,11 @@ fn evaluate_preconditions(
 
     // If-None-Match takes precedence over If-Modified-Since.
     if if_none_match.is_none() && allow_not_modified {
-        if let (Some(if_modified_since), Some((_, last_modified))) =
-            (headers.typed_get::<IfModifiedSince>(), cache_headers)
-        {
-            if !if_modified_since.is_modified((*last_modified).into()) {
+        if let (Some(if_modified_since), Some(last_modified)) = (
+            headers.typed_get::<IfModifiedSince>(),
+            cache_headers.last_modified,
+        ) {
+            if !if_modified_since.is_modified(last_modified.into()) {
                 return Precondition::NotModified;
             }
         }
@@ -3052,18 +3138,15 @@ fn evaluate_preconditions(
 /// request must stop. Returns whether the request may proceed.
 fn check_preconditions(
     headers: &HeaderMap<HeaderValue>,
-    cache_headers: Option<&(ETag, LastModified)>,
+    exists: bool,
+    cache_headers: &CacheHeaders,
     allow_not_modified: bool,
     res: &mut Response,
 ) -> bool {
-    match evaluate_preconditions(headers, cache_headers, allow_not_modified) {
+    match evaluate_preconditions(headers, exists, cache_headers, allow_not_modified) {
         Precondition::Passed => true,
         Precondition::NotModified => {
-            if let Some((etag, _)) = cache_headers {
-                res.headers_mut().typed_insert(etag.clone());
-                res.headers_mut()
-                    .typed_insert(CacheControl::new().with_no_cache());
-            }
+            insert_file_cache_headers(res.headers_mut(), cache_headers);
             *res.status_mut() = StatusCode::NOT_MODIFIED;
             false
         }
@@ -3076,13 +3159,19 @@ fn check_preconditions(
 
 /// Check conditional headers against a target path. Used by the WebDAV
 /// methods, where a failed `If-None-Match` must yield `412`, not `304`.
+///
+/// `exists` is passed separately from `meta`: entry operations (`DELETE`,
+/// `MOVE`) still see an existing entry when target metadata is unavailable,
+/// such as for a dangling symlink, while representation operations require
+/// target metadata.
 fn check_preconditions_for_meta(
     headers: &HeaderMap<HeaderValue>,
     meta: Option<&Metadata>,
+    exists: bool,
     res: &mut Response,
 ) -> bool {
-    let cache_headers = meta.and_then(extract_cache_headers);
-    check_preconditions(headers, cache_headers.as_ref(), false, res)
+    let cache_headers = meta.map(extract_cache_headers).unwrap_or_default();
+    check_preconditions(headers, exists, &cache_headers, false, res)
 }
 
 fn status_not_found(res: &mut Response) {
