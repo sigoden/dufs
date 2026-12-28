@@ -374,3 +374,250 @@ impl Server {
         self.path_can_access(path, &Method::PUT, user).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn server(root: &Path, path_prefix: &str) -> Server {
+        Server::init(
+            Args {
+                serve_path: root.to_path_buf(),
+                path_prefix: path_prefix.to_string(),
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(true)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn resolve_path_decodes_and_rejects_unsafe_components() {
+        let server = server(Path::new("/"), "");
+        assert_eq!(server.resolve_path(""), Some(String::new()));
+        assert_eq!(server.resolve_path("/"), Some(String::new()));
+        assert_eq!(server.resolve_path("//a///b/"), Some("a/b".into()));
+        assert_eq!(
+            server.resolve_path("/a/hello%20world.txt"),
+            Some("a/hello world.txt".into())
+        );
+        assert_eq!(
+            server.resolve_path("%E4%B8%AD%E6%96%87"),
+            Some("中文".into())
+        );
+        assert_eq!(server.resolve_path("a/%2e%2e/b"), None);
+        assert_eq!(server.resolve_path("a/../b"), None);
+        assert_eq!(server.resolve_path("a/./b"), None);
+        assert_eq!(server.resolve_path("a/%2f/b"), None);
+        #[cfg(unix)]
+        assert_eq!(server.resolve_path("a/%5c/b"), Some("a/\\/b".into()));
+        #[cfg(windows)]
+        assert_eq!(server.resolve_path("a/%5c/b"), None);
+        assert_eq!(server.resolve_path("a/%00/b"), None);
+        // Malformed percent escapes are kept literally rather than rejected.
+        assert_eq!(server.resolve_path("a/%zz/b"), Some("a/%zz/b".into()));
+        assert_eq!(server.resolve_path("a/%/b"), Some("a/%/b".into()));
+
+        if cfg!(windows) {
+            assert_eq!(server.resolve_path("a\\b"), None);
+            assert_eq!(server.resolve_path("a:b"), None);
+            assert_eq!(server.resolve_path("CON"), None);
+        } else {
+            assert_eq!(server.resolve_path("a:b"), Some("a:b".into()));
+        }
+    }
+
+    #[test]
+    fn resolve_path_strips_configured_prefix() {
+        let server = server(Path::new("/"), "files");
+        assert_eq!(server.resolve_path("/files"), Some(String::new()));
+        assert_eq!(server.resolve_path("/files/"), Some(String::new()));
+        assert_eq!(server.resolve_path("/files/a/b"), Some("a/b".into()));
+        assert_eq!(server.resolve_path("/files/a%20b"), Some("a b".into()));
+        assert_eq!(server.resolve_path("/"), None);
+        assert_eq!(server.resolve_path("/other"), None);
+        assert_eq!(server.resolve_path("/files2/a"), None);
+        assert_eq!(server.resolve_path("/files/../secret"), None);
+    }
+
+    #[test]
+    fn extract_destination_header_returns_uri_path_only() {
+        let server = server(Path::new("/"), "");
+        assert_eq!(server.extract_destination_header(&HeaderMap::new()), None);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "destination",
+            HeaderValue::from_static("http://example.com/files/a%20b?x=1"),
+        );
+        assert_eq!(
+            server.extract_destination_header(&headers),
+            Some("/files/a%20b".into())
+        );
+
+        headers.insert("destination", HeaderValue::from_static("/relative/path"));
+        assert_eq!(
+            server.extract_destination_header(&headers),
+            Some("/relative/path".into())
+        );
+
+        headers.insert("destination", HeaderValue::from_static("not a uri"));
+        assert_eq!(server.extract_destination_header(&headers), None);
+    }
+
+    #[tokio::test]
+    async fn resolve_fs_path_matches_existing_entries_and_validates_missing_tail() {
+        use assert_fs::prelude::*;
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("real.txt").write_str("x").unwrap();
+        dir.child("sub/inner.txt").write_str("x").unwrap();
+        let root = tokio::fs::canonicalize(dir.path()).await.unwrap();
+        let server = server(&root, "");
+
+        assert!(matches!(
+            server.resolve_fs_path("").await,
+            FsPathResolution::Found(path) if path == root
+        ));
+        assert!(matches!(
+            server.resolve_fs_path("sub/inner.txt").await,
+            FsPathResolution::Found(path) if path == root.join("sub/inner.txt")
+        ));
+        assert!(matches!(
+            server.resolve_fs_path("missing/deep/file.txt").await,
+            FsPathResolution::Found(path) if path == root.join("missing/deep/file.txt")
+        ));
+        assert!(matches!(
+            server.resolve_fs_path("bad\0name").await,
+            FsPathResolution::Invalid
+        ));
+        assert!(matches!(
+            server.resolve_fs_path("..").await,
+            FsPathResolution::Invalid
+        ));
+
+        let probe = root.join("DufsCaseProbe.tmp");
+        std::fs::write(&probe, b"").unwrap();
+        let folds_case = root.join("DUFSCASEPROBE.TMP").exists();
+        std::fs::remove_file(&probe).unwrap();
+        if folds_case {
+            assert!(matches!(
+                server.resolve_fs_path("REAL.TXT").await,
+                FsPathResolution::Alias
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn guard_root_contained_checks_root_escape_and_external_symlink_setting() {
+        use assert_fs::prelude::*;
+        let dir = assert_fs::TempDir::new().unwrap();
+        let root_dir = dir.child("root");
+        root_dir.child("sub/file.txt").write_str("x").unwrap();
+        let root = tokio::fs::canonicalize(root_dir.path()).await.unwrap();
+        let server = server(&root, "");
+
+        assert!(
+            !server
+                .guard_root_contained(&root, RootGuardMode::Target)
+                .await
+        );
+        assert!(
+            !server
+                .guard_root_contained(&root.join("sub/file.txt"), RootGuardMode::Target)
+                .await
+        );
+        assert!(
+            !server
+                .guard_root_contained(&root.join("missing/deep/file.txt"), RootGuardMode::Target)
+                .await
+        );
+        assert!(
+            server
+                .guard_root_contained(&dir.path().join("outside.txt"), RootGuardMode::Target)
+                .await
+        );
+
+        let args = Args {
+            serve_path: root.clone(),
+            external_symlinks: true,
+            ..Default::default()
+        };
+        let external = Server::init(args, Arc::new(AtomicBool::new(true))).unwrap();
+        assert!(
+            !external
+                .guard_root_contained(&dir.path().join("outside.txt"), RootGuardMode::Target)
+                .await
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn guard_root_contained_applies_mode_rules_to_final_symlink() {
+        use assert_fs::prelude::*;
+        use std::os::unix::fs::symlink;
+
+        let dir = assert_fs::TempDir::new().unwrap();
+        let root_dir = dir.child("root");
+        root_dir.child("sub").create_dir_all().unwrap();
+        dir.child("outside.txt").write_str("x").unwrap();
+        let root = tokio::fs::canonicalize(root_dir.path()).await.unwrap();
+        symlink("sub", root.join("inside-dir")).unwrap();
+        symlink("inside-dir/missing.txt", root.join("inside-dangling")).unwrap();
+        symlink("../outside.txt", root.join("outside-link")).unwrap();
+        let server = server(&root, "");
+
+        assert!(
+            !server
+                .guard_root_contained(&root.join("inside-dir"), RootGuardMode::Target)
+                .await
+        );
+        assert!(
+            server
+                .guard_root_contained(&root.join("outside-link"), RootGuardMode::Target)
+                .await
+        );
+        // Operating on the final link entry only requires its parent inside root.
+        assert!(
+            !server
+                .guard_root_contained(&root.join("outside-link"), RootGuardMode::FinalSymlinkEntry)
+                .await
+        );
+        assert!(
+            !server
+                .guard_root_contained(&root.join("inside-dangling"), RootGuardMode::Target)
+                .await
+        );
+        assert!(
+            !server
+                .guard_root_contained(
+                    &root.join("inside-dangling"),
+                    RootGuardMode::FinalSymlinkEntry
+                )
+                .await
+        );
+        // COPY may read a dangling entry without resolving its target.
+        assert!(
+            !server
+                .guard_root_contained(&root.join("inside-dangling"), RootGuardMode::CopyEntry)
+                .await
+        );
+        assert!(
+            server
+                .guard_root_contained(&root.join("outside-link"), RootGuardMode::CopyEntry)
+                .await
+        );
+    }
+
+    #[test]
+    fn relative_parts_returns_normal_components_below_root() {
+        let root = if cfg!(windows) {
+            Path::new("C:\\root")
+        } else {
+            Path::new("/root")
+        };
+        let server = server(root, "");
+        let path = root.join("a").join("b.txt");
+        assert_eq!(server.relative_parts(&path), vec!["a", "b.txt"]);
+        assert!(server.relative_parts(Path::new("outside")).is_empty());
+    }
+}

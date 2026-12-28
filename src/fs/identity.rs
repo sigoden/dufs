@@ -312,3 +312,150 @@ pub(crate) async fn path_identity(
     path.push(name);
     entry_identity(&path).await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_normal(step: Option<ResolveStep>, expected: &str) {
+        match step {
+            Some(ResolveStep::Normal(name)) => assert_eq!(name, expected),
+            _ => panic!("expected normal component `{expected}`"),
+        }
+    }
+
+    #[test]
+    fn push_resolve_steps_prepends_before_pending_work() {
+        let mut pending = VecDeque::new();
+        pending.push_back(ResolveStep::Normal(OsString::from("z")));
+        push_resolve_steps(&mut pending, Path::new("a/./b"));
+        assert_eq!(pending.len(), 3);
+        assert_normal(pending.pop_front(), "a");
+        assert_normal(pending.pop_front(), "b");
+        assert_normal(pending.pop_front(), "z");
+    }
+
+    #[test]
+    fn push_resolve_steps_preserves_parent_components() {
+        let mut pending = VecDeque::new();
+        push_resolve_steps(&mut pending, Path::new("a/../b"));
+        assert_eq!(pending.len(), 3);
+        assert_normal(pending.pop_front(), "a");
+        assert!(matches!(pending.pop_front(), Some(ResolveStep::Parent)));
+        assert_normal(pending.pop_front(), "b");
+        assert!(!matches!(pending.pop_front(), Some(ResolveStep::Prefix(_))));
+    }
+
+    #[tokio::test]
+    async fn dest_parent_in_dir_handles_inside_outside_and_missing_paths() {
+        use assert_fs::prelude::*;
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("src").create_dir_all().unwrap();
+        dir.child("other").create_dir_all().unwrap();
+        let root = tokio::fs::canonicalize(dir.path()).await.unwrap();
+        let src = root.join("src");
+
+        assert!(dest_parent_in_dir(&src.join("file.txt"), &src).await);
+        assert!(dest_parent_in_dir(&src.join("missing/deep/file.txt"), &src).await);
+        assert!(!dest_parent_in_dir(&root.join("other/file.txt"), &src).await);
+        assert!(!dest_parent_in_dir(&root.join("file.txt"), &src).await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dest_parent_in_dir_resolves_symlink_aliases() {
+        use assert_fs::prelude::*;
+        use std::os::unix::fs::symlink;
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("src").create_dir_all().unwrap();
+        dir.child("outside").create_dir_all().unwrap();
+        let root = tokio::fs::canonicalize(dir.path()).await.unwrap();
+        let src = root.join("src");
+        symlink("src", root.join("alias")).unwrap();
+        symlink("outside", root.join("escape")).unwrap();
+
+        assert!(dest_parent_in_dir(&root.join("alias/new/file.txt"), &src).await);
+        assert!(!dest_parent_in_dir(&root.join("escape/new/file.txt"), &src).await);
+    }
+
+    #[tokio::test]
+    async fn entry_identity_distinguishes_existing_and_missing_paths() {
+        use assert_fs::prelude::*;
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("file.txt").write_str("x").unwrap();
+        let path = dir.path().join("file.txt");
+
+        assert!(entry_identity(&path).await.is_some());
+        assert!(same_entry(&path, &path).await);
+        assert!(!same_entry(&path, &dir.path().join("missing.txt")).await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_move_would_loop_detects_self_references() {
+        use assert_fs::prelude::*;
+        use std::os::unix::fs::symlink;
+
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("dest.txt").write_str("data").unwrap();
+        dir.child("other.txt").write_str("data").unwrap();
+        dir.child("sub").create_dir_all().unwrap();
+        dir.child("target-dir").create_dir_all().unwrap();
+        let root = dir.path();
+        let dest = root.join("dest.txt");
+
+        let link = root.join("link");
+        let make_link = |target: &str| {
+            let _ = std::fs::remove_file(&link);
+            symlink(target, &link).unwrap();
+        };
+
+        make_link("dest.txt");
+        assert!(symlink_move_would_loop(&link, &dest).await);
+
+        make_link("./sub/../dest.txt");
+        assert!(symlink_move_would_loop(&link, &dest).await);
+
+        make_link(dest.to_str().unwrap());
+        assert!(symlink_move_would_loop(&link, &dest).await);
+
+        make_link("other.txt");
+        assert!(!symlink_move_would_loop(&link, &dest).await);
+
+        make_link("missing.txt");
+        assert!(!symlink_move_would_loop(&link, &dest).await);
+
+        make_link("dest.txt");
+        assert!(!symlink_move_would_loop(&link, &root.join("missing.txt")).await);
+        assert!(!symlink_move_would_loop(&link, &root.join("target-dir")).await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_move_would_loop_follows_intermediate_links() {
+        use assert_fs::prelude::*;
+        use std::os::unix::fs::symlink;
+
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("dest.txt").write_str("data").unwrap();
+        let root = dir.path();
+        let dest = root.join("dest.txt");
+        symlink("dest.txt", root.join("chain")).unwrap();
+        let link = root.join("link");
+        symlink("chain", &link).unwrap();
+
+        assert!(symlink_move_would_loop(&link, &dest).await);
+    }
+
+    #[tokio::test]
+    async fn symlink_move_would_loop_ignores_non_symlink_sources() {
+        use assert_fs::prelude::*;
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("dest.txt").write_str("data").unwrap();
+        dir.child("source.txt").write_str("data").unwrap();
+        assert!(
+            !symlink_move_would_loop(&dir.path().join("source.txt"), &dir.path().join("dest.txt"))
+                .await
+        );
+    }
+}

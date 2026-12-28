@@ -180,3 +180,249 @@ pub(crate) fn check_preconditions_for_meta(
     let cache_headers = meta.map(extract_cache_headers).unwrap_or_default();
     check_preconditions(headers, exists, &cache_headers, false, res)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    fn cache(etag: Option<&str>, modified: Option<SystemTime>) -> CacheHeaders {
+        CacheHeaders {
+            etag: etag.map(|value| value.parse().unwrap()),
+            last_modified: modified.and_then(to_last_modified),
+        }
+    }
+
+    fn time(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    fn with_if_match(value: &str) -> HeaderMap<HeaderValue> {
+        let mut headers = HeaderMap::new();
+        headers.typed_insert(IfMatch::from(value.parse::<ETag>().unwrap()));
+        headers
+    }
+
+    #[test]
+    fn no_condition_headers_pass() {
+        let headers = HeaderMap::new();
+        assert_eq!(
+            evaluate_preconditions(&headers, false, &CacheHeaders::default(), true),
+            Precondition::Passed
+        );
+        assert_eq!(
+            evaluate_preconditions(&headers, true, &cache(Some("\"abc\""), None), false),
+            Precondition::Passed
+        );
+    }
+
+    #[test]
+    fn if_match_uses_existence_for_star_and_etag_for_specific_value() {
+        let mut any = HeaderMap::new();
+        any.insert("if-match", HeaderValue::from_static("*"));
+        assert_eq!(
+            evaluate_preconditions(&any, true, &CacheHeaders::default(), false),
+            Precondition::Passed
+        );
+        assert_eq!(
+            evaluate_preconditions(&any, false, &CacheHeaders::default(), false),
+            Precondition::Failed
+        );
+
+        let specific = with_if_match("\"abc\"");
+        assert_eq!(
+            evaluate_preconditions(&specific, true, &cache(Some("\"abc\""), None), true),
+            Precondition::Passed
+        );
+        assert_eq!(
+            evaluate_preconditions(&specific, true, &cache(Some("\"other\""), None), true),
+            Precondition::Failed
+        );
+        // A missing validator cannot satisfy a specific If-Match.
+        assert_eq!(
+            evaluate_preconditions(&specific, true, &CacheHeaders::default(), true),
+            Precondition::Failed
+        );
+    }
+
+    #[test]
+    fn if_match_overrides_if_unmodified_since() {
+        let modified = time(1_700_000_000);
+        let mut headers = with_if_match("\"abc\"");
+        headers.typed_insert(IfUnmodifiedSince::from(time(1_600_000_000)));
+        assert_eq!(
+            evaluate_preconditions(
+                &headers,
+                true,
+                &cache(Some("\"abc\""), Some(modified)),
+                false
+            ),
+            Precondition::Passed
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.typed_insert(IfUnmodifiedSince::from(time(1_600_000_000)));
+        assert_eq!(
+            evaluate_preconditions(&headers, true, &cache(None, Some(modified)), false),
+            Precondition::Failed
+        );
+        headers.typed_insert(IfUnmodifiedSince::from(time(1_800_000_000)));
+        assert_eq!(
+            evaluate_preconditions(&headers, true, &cache(None, Some(modified)), false),
+            Precondition::Passed
+        );
+    }
+
+    #[test]
+    fn if_none_match_result_depends_on_method_and_existence() {
+        let mut headers = HeaderMap::new();
+        headers.insert("if-none-match", HeaderValue::from_static("*"));
+        assert_eq!(
+            evaluate_preconditions(&headers, true, &CacheHeaders::default(), true),
+            Precondition::NotModified
+        );
+        assert_eq!(
+            evaluate_preconditions(&headers, true, &CacheHeaders::default(), false),
+            Precondition::Failed
+        );
+        assert_eq!(
+            evaluate_preconditions(&headers, false, &CacheHeaders::default(), true),
+            Precondition::Passed
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert("if-none-match", HeaderValue::from_static("\"abc\""));
+        assert_eq!(
+            evaluate_preconditions(&headers, true, &cache(Some("\"abc\""), None), true),
+            Precondition::NotModified
+        );
+        assert_eq!(
+            evaluate_preconditions(&headers, true, &cache(Some("\"other\""), None), true),
+            Precondition::Passed
+        );
+        assert_eq!(
+            evaluate_preconditions(&headers, true, &CacheHeaders::default(), true),
+            Precondition::Passed
+        );
+    }
+
+    #[test]
+    fn if_none_match_overrides_if_modified_since() {
+        let modified = time(1_700_000_000);
+        let mut headers = HeaderMap::new();
+        headers.insert("if-none-match", HeaderValue::from_static("\"other\""));
+        headers.typed_insert(IfModifiedSince::from(time(1_800_000_000)));
+        // The ETag does not match, so If-Modified-Since must not turn it into 304.
+        assert_eq!(
+            evaluate_preconditions(
+                &headers,
+                true,
+                &cache(Some("\"abc\""), Some(modified)),
+                true
+            ),
+            Precondition::Passed
+        );
+    }
+
+    #[test]
+    fn if_modified_since_only_applies_to_get_and_head() {
+        let modified = time(1_700_000_000);
+        let mut headers = HeaderMap::new();
+        headers.typed_insert(IfModifiedSince::from(modified));
+        assert_eq!(
+            evaluate_preconditions(&headers, true, &cache(None, Some(modified)), true),
+            Precondition::NotModified
+        );
+        assert_eq!(
+            evaluate_preconditions(&headers, true, &cache(None, Some(modified)), false),
+            Precondition::Passed
+        );
+        let mut headers = HeaderMap::new();
+        headers.typed_insert(IfModifiedSince::from(time(1_600_000_000)));
+        assert_eq!(
+            evaluate_preconditions(&headers, true, &cache(None, Some(modified)), true),
+            Precondition::Passed
+        );
+    }
+
+    #[test]
+    fn check_preconditions_writes_304_with_cache_headers() {
+        let cache_headers = cache(Some("\"abc\""), Some(time(1_700_000_000)));
+        let mut headers = HeaderMap::new();
+        headers.insert("if-none-match", HeaderValue::from_static("\"abc\""));
+        let mut res = Response::new(body_full(""));
+        assert!(!check_preconditions(
+            &headers,
+            true,
+            &cache_headers,
+            true,
+            &mut res
+        ));
+        assert_eq!(res.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(res.headers().get("etag").unwrap(), "\"abc\"");
+        assert_eq!(res.headers().get("cache-control").unwrap(), "no-cache");
+        assert_eq!(res.headers().get("accept-ranges").unwrap(), "bytes");
+        assert!(res.headers().contains_key("last-modified"));
+    }
+
+    #[test]
+    fn check_preconditions_writes_412_on_failed_precondition() {
+        let mut headers = HeaderMap::new();
+        headers.insert("if-match", HeaderValue::from_static("\"other\""));
+        let mut res = Response::new(body_full(""));
+        assert!(!check_preconditions(
+            &headers,
+            true,
+            &cache(Some("\"abc\""), None),
+            true,
+            &mut res
+        ));
+        assert_eq!(res.status(), StatusCode::PRECONDITION_FAILED);
+        assert_eq!(
+            res.headers().get("x-dufs-error-code").unwrap(),
+            "precondition-failed"
+        );
+        assert!(!res.headers().contains_key("etag"));
+    }
+
+    #[tokio::test]
+    async fn check_preconditions_for_meta_distinguishes_entry_from_target() {
+        use assert_fs::prelude::*;
+        let dir = assert_fs::TempDir::new().unwrap();
+        let file = dir.child("file.txt");
+        file.write_str("data").unwrap();
+        let meta = tokio::fs::metadata(file.path()).await.unwrap();
+
+        let etag = extract_cache_headers(&meta).etag.unwrap();
+        let mut headers = HeaderMap::new();
+        headers.typed_insert(IfNoneMatch::from(etag));
+
+        let mut res = Response::new(body_full(""));
+        // An existing entry without target metadata has no ETag to match.
+        assert!(check_preconditions_for_meta(&headers, None, true, &mut res));
+
+        let mut res = Response::new(body_full(""));
+        assert!(!check_preconditions_for_meta(
+            &headers,
+            Some(&meta),
+            true,
+            &mut res
+        ));
+        assert_eq!(res.status(), StatusCode::PRECONDITION_FAILED);
+    }
+
+    #[test]
+    fn metadata_cache_headers_track_file_changes() {
+        use assert_fs::prelude::*;
+        let dir = assert_fs::TempDir::new().unwrap();
+        let file = dir.child("file.txt");
+        file.write_str("a").unwrap();
+        let first = extract_cache_headers(&std::fs::metadata(file.path()).unwrap());
+        assert!(first.etag.is_some());
+        assert!(first.last_modified.is_some());
+
+        file.write_str("longer content").unwrap();
+        let second = extract_cache_headers(&std::fs::metadata(file.path()).unwrap());
+        assert_ne!(first.etag, second.etag);
+    }
+}

@@ -186,3 +186,158 @@ impl QueryParams {
             .unwrap_or(default)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn range_headers(value: &str) -> HeaderMap<HeaderValue> {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-update-range", value.parse().unwrap());
+        headers
+    }
+
+    #[test]
+    fn parse_overwrite_accepts_case_insensitive_boolean_literals() {
+        assert_eq!(parse_overwrite(&HeaderMap::new()), Some(true));
+
+        for (value, expected) in [
+            ("T", Some(true)),
+            ("t", Some(true)),
+            ("F", Some(false)),
+            ("f", Some(false)),
+            ("true", None),
+            ("0", None),
+            (" T", None),
+            ("", None),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("overwrite", value.parse().unwrap());
+            assert_eq!(parse_overwrite(&headers), expected, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn parse_explicit_append_requires_exact_eof_start() {
+        assert_eq!(parse_explicit_append_offset("bytes=10-", 10), Some(10));
+        assert_eq!(parse_explicit_append_offset("bytes=10-20", 10), Some(10));
+        assert_eq!(parse_explicit_append_offset("bytes=10-10", 10), Some(10));
+        assert_eq!(parse_explicit_append_offset("bytes=10-9", 10), None);
+        assert_eq!(parse_explicit_append_offset("bytes=9-", 10), None);
+        assert_eq!(parse_explicit_append_offset("bytes=11-", 10), None);
+        assert_eq!(parse_explicit_append_offset("bytes=10-20,11-12", 10), None);
+        assert_eq!(parse_explicit_append_offset("items=10-", 10), None);
+        assert_eq!(parse_explicit_append_offset("bytes=x-", 10), None);
+    }
+
+    #[test]
+    fn parse_upload_offset_supports_append_and_strict_ranges() {
+        assert_eq!(parse_upload_offset(&HeaderMap::new(), 20).unwrap(), None);
+        assert_eq!(
+            parse_upload_offset(&range_headers("append"), 20).unwrap(),
+            Some(20)
+        );
+        assert_eq!(
+            parse_upload_offset(&range_headers("bytes=20-"), 20).unwrap(),
+            Some(20)
+        );
+        assert_eq!(
+            parse_upload_offset(&range_headers("bytes=5-8"), 20).unwrap(),
+            Some(5)
+        );
+        // The whole header is rejected when an earlier range is out of bounds.
+        assert!(parse_upload_offset(&range_headers("bytes=25-,0-5"), 20).is_err());
+        assert!(parse_upload_offset(&range_headers("bytes=0-5,25-"), 20).is_err());
+        assert!(parse_upload_offset(&range_headers("bytes=5-3"), 20).is_err());
+        assert!(parse_upload_offset(&range_headers("bytes=0-5,"), 20).is_err());
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-update-range", HeaderValue::from_bytes(&[0xff]).unwrap());
+        assert!(parse_upload_offset(&headers, 20).is_err());
+    }
+
+    #[test]
+    fn is_hidden_matches_files_directories_and_directory_only_patterns() {
+        let hidden = vec![
+            "*.tmp".to_string(),
+            ".git".to_string(),
+            "private/".to_string(),
+            "cache*".to_string(),
+        ];
+        assert!(is_hidden(&hidden, "draft.tmp", false));
+        assert!(is_hidden(&hidden, ".git", true));
+        // A trailing slash only matches directories.
+        assert!(is_hidden(&hidden, "private", true));
+        assert!(!is_hidden(&hidden, "private", false));
+        assert!(is_hidden(&hidden, "cache-data", true));
+        assert!(!is_hidden(&hidden, "public.txt", false));
+        assert!(!is_hidden(&[], "anything", false));
+    }
+
+    #[test]
+    fn query_params_decode_flags_and_sort_defaults() {
+        let params = QueryParams::parse("flag&empty=&encoded=a%20b&plus=a+b&sort=size&order=desc");
+        assert!(params.flag("flag"));
+        assert!(params.contains("empty"));
+        // An explicit empty value is indistinguishable from a valueless flag.
+        assert!(params.flag("empty"));
+        assert_eq!(params.get("encoded"), Some("a b"));
+        assert_eq!(params.get("plus"), Some("a b"));
+        assert_eq!(params.get("missing"), None);
+        assert_eq!(params.sort(SortBy::Name), SortBy::Size);
+        assert_eq!(params.order(SortOrder::Asc), SortOrder::Desc);
+
+        let invalid = QueryParams::parse("flag=1&sort=unknown&order=unknown");
+        assert!(!invalid.flag("flag"));
+        assert_eq!(invalid.sort(SortBy::Mtime), SortBy::Mtime);
+        assert_eq!(invalid.order(SortOrder::Desc), SortOrder::Desc);
+
+        let mut params = QueryParams::default();
+        params.set_flag("json");
+        assert!(params.flag("json"));
+        params.set_flag("json");
+        assert_eq!(params.get("json"), Some(""));
+    }
+
+    #[tokio::test]
+    async fn copy_new_file_copies_contents_without_overwriting() {
+        use assert_fs::prelude::*;
+        let dir = assert_fs::TempDir::new().unwrap();
+        let src = dir.child("src.txt");
+        let dest = dir.child("dest.txt");
+        src.write_str("source data").unwrap();
+
+        copy_new_file(src.path(), dest.path()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(dest.path()).unwrap(), "source data");
+
+        let other = dir.child("other.txt");
+        other.write_str("replacement").unwrap();
+        assert!(copy_new_file(other.path(), dest.path()).await.is_err());
+        assert_eq!(std::fs::read_to_string(dest.path()).unwrap(), "source data");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn contains_symlink_detects_direct_and_nested_links() {
+        use assert_fs::prelude::*;
+        use std::os::unix::fs::symlink;
+
+        let dir = assert_fs::TempDir::new().unwrap();
+        let tree = dir.child("tree");
+        tree.child("a/b/file.txt").write_str("x").unwrap();
+        assert!(!contains_symlink(tree.path()).await);
+        assert!(!contains_symlink(&dir.path().join("missing")).await);
+
+        let file = tree.child("a/b/file.txt");
+        assert!(!contains_symlink(file.path()).await);
+        symlink("file.txt", tree.path().join("a/link")).unwrap();
+        assert!(contains_symlink(tree.path()).await);
+        assert!(contains_symlink(&tree.path().join("a/link")).await);
+        assert!(contains_symlink(&tree.path().join("a")).await);
+        assert!(!contains_symlink(&tree.path().join("a/b")).await);
+
+        let dangling = dir.child("dangling");
+        symlink("missing", dangling.path()).unwrap();
+        assert!(contains_symlink(dangling.path()).await);
+    }
+}

@@ -260,4 +260,90 @@ mod tests {
             assert_eq!(resolve_target_rel(path, &root).await, expected, "{path}");
         }
     }
+
+    #[test]
+    fn relative_paths_reject_parent_and_absolute_components() {
+        assert_eq!(path_to_rel(Path::new("")), Some(String::new()));
+        assert_eq!(path_to_rel(Path::new("a/b.txt")), Some("a/b.txt".into()));
+        assert_eq!(path_to_rel(Path::new("a/./b")), Some("a/b".into()));
+        assert_eq!(path_to_rel(Path::new("../a")), None);
+        #[cfg(unix)]
+        assert_eq!(path_to_rel(Path::new("/a")), None);
+
+        let root = Path::new("root");
+        assert_eq!(
+            relative_path(root, &root.join("a/b.txt")),
+            Some("a/b.txt".into())
+        );
+        assert_eq!(relative_path(root, root), Some(String::new()));
+        assert_eq!(relative_path(root, Path::new("other/a")), None);
+        assert_eq!(relative_path(root, &root.join("../other")), None);
+    }
+
+    #[tokio::test]
+    async fn resolve_missing_rel_starts_from_nearest_existing_ancestor() {
+        use assert_fs::prelude::*;
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("existing/dir").create_dir_all().unwrap();
+        let outside = assert_fs::TempDir::new().unwrap();
+        outside.child("existing").create_dir_all().unwrap();
+        let root = tokio::fs::canonicalize(dir.path()).await.unwrap();
+
+        let inside = root.join("existing/dir/missing/deep/file.txt");
+        assert_eq!(
+            resolve_missing_rel(&inside, &root).await,
+            ResolvedTarget::Inside("existing/dir/missing/deep/file.txt".into())
+        );
+
+        let escaped = outside.path().join("missing/file.txt");
+        assert_eq!(
+            resolve_missing_rel(&escaped, &root).await,
+            ResolvedTarget::Outside
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resolve_missing_rel_follows_links_in_existing_ancestors() {
+        use assert_fs::prelude::*;
+        use std::os::unix::fs::symlink;
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("real").create_dir_all().unwrap();
+        let root = tokio::fs::canonicalize(dir.path()).await.unwrap();
+        symlink("real", root.join("alias")).unwrap();
+
+        assert_eq!(
+            resolve_missing_rel(&root.join("alias/new/file.txt"), &root).await,
+            ResolvedTarget::Inside("real/new/file.txt".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn has_unusable_ancestor_detects_non_directory_parents() {
+        use assert_fs::prelude::*;
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("file.txt").write_str("x").unwrap();
+        dir.child("dir/sub").create_dir_all().unwrap();
+        let root = dir.path();
+
+        assert!(has_unusable_ancestor(&root.join("file.txt/child")).await);
+        assert!(!has_unusable_ancestor(&root.join("dir/sub/child")).await);
+        assert!(!has_unusable_ancestor(&root.join("missing/deep/child")).await);
+        assert!(!has_unusable_ancestor(&root.join("dir/sub")).await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn has_unusable_ancestor_checks_symlink_targets() {
+        use assert_fs::prelude::*;
+        use std::os::unix::fs::symlink;
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("real").create_dir_all().unwrap();
+        let root = dir.path();
+        symlink("real", root.join("dir-link")).unwrap();
+        symlink("missing", root.join("dangling")).unwrap();
+
+        assert!(!has_unusable_ancestor(&root.join("dir-link/child")).await);
+        assert!(has_unusable_ancestor(&root.join("dangling/child")).await);
+    }
 }
