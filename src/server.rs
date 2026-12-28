@@ -3273,8 +3273,11 @@ fn parse_upload_offset(headers: &HeaderMap<HeaderValue>, size: u64) -> Result<Op
     if let Some(offset) = parse_explicit_append_offset(value, size) {
         return Ok(Some(offset));
     }
-    // use the first range
-    let ranges = parse_range(value, size).ok_or_else(err)?;
+    parse_range(value, size).ok_or_else(err)?;
+    // use the first range, which has to be satisfiable itself: `parse_range`
+    // skips unsatisfiable ranges, and a later range is not the upload offset
+    let first = value.split(',').next().unwrap_or(value);
+    let ranges = parse_range(first, size).ok_or_else(err)?;
     let (start, _) = ranges.first().ok_or_else(err)?;
     Ok(Some(*start))
 }

@@ -202,13 +202,18 @@ fn get_file_multipart_range_last_pos_beyond_eof(server: TestServer) -> Result<()
 
 #[rstest]
 fn get_file_multipart_range_first_pos_beyond_eof(server: TestServer) -> Result<(), Error> {
-    // Mixed satisfiable + unsatisfiable (first-pos >= size) is still 416
+    // RFC 9110 §14.1.1: a range set with at least one satisfiable range is
+    // satisfiable, the unsatisfiable range (first-pos >= size) is skipped
     let resp = fetch!(b"GET", format!("{}index.html", server.url()))
         .header("range", HeaderValue::from_static("bytes=0-19, 20-"))
         .send()?;
-    assert_eq!(resp.status(), 416);
-    assert_eq!(resp.headers().get("content-range").unwrap(), "bytes */18");
+    assert_eq!(resp.status(), 206);
+    assert_eq!(
+        resp.headers().get("content-range").unwrap(),
+        "bytes 0-17/18"
+    );
     assert_eq!(resp.headers().get("accept-ranges").unwrap(), "bytes");
+    assert_eq!(resp.text()?, "This is index.html");
     Ok(())
 }
 
@@ -358,12 +363,41 @@ fn get_file_multipart_range_large(#[with(&["-A"])] server: TestServer) -> Result
 #[rstest]
 fn get_file_multipart_range_invalid(server: TestServer) -> Result<(), Error> {
     let resp = fetch!(b"GET", format!("{}index.html", server.url()))
-        .header("range", HeaderValue::from_static("bytes=0-6, 20-30"))
+        .header("range", HeaderValue::from_static("bytes=20-30, 40-"))
         .send()?;
     assert_eq!(resp.status(), 416);
     assert_eq!(resp.headers().get("content-range").unwrap(), "bytes */18");
     assert_eq!(resp.headers().get("accept-ranges").unwrap(), "bytes");
     assert_eq!(resp.headers().get("content-length").unwrap(), "0");
+    Ok(())
+}
+
+#[rstest]
+fn get_file_multipart_range_skip_unsatisfiable(server: TestServer) -> Result<(), Error> {
+    // only the satisfiable ranges of the set are served
+    let resp = fetch!(b"GET", format!("{}index.html", server.url()))
+        .header(
+            "range",
+            HeaderValue::from_static("bytes=20-30, 0-6, -0, 8-12"),
+        )
+        .send()?;
+    assert_eq!(resp.status(), 206);
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()?
+        .to_string();
+    let boundary = content_type
+        .strip_prefix("multipart/byteranges; boundary=")
+        .unwrap();
+    let body = resp.text()?;
+    let parts = parse_multipart_body(&body, boundary);
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].0.get("content-range").unwrap(), "bytes 0-6/18");
+    assert_eq!(parts[0].1, "This is");
+    assert_eq!(parts[1].0.get("content-range").unwrap(), "bytes 8-12/18");
+    assert_eq!(parts[1].1, "index");
     Ok(())
 }
 
