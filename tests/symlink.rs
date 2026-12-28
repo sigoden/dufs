@@ -984,6 +984,143 @@ fn delete_symlink_through_symlink_parent_enforces_canonical_link_rule(
     Ok(())
 }
 
+/// Renaming a final symlink within its parent acts on the canonical link
+/// entry, so a read-only rule for it must also apply when it is reached
+/// through a writable symlink alias of its parent directory.
+#[cfg(unix)]
+#[rstest]
+fn move_symlink_through_symlink_parent_enforces_canonical_link_rule(
+    #[with(&["--auth", "alice:alice@/public:rw,/private:rw,/private/link:ro", "-A"])]
+    server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir_all(server.path().join("public"))?;
+    std::fs::create_dir_all(server.path().join("private"))?;
+    std::fs::write(server.path().join("public/target.txt"), "TARGET")?;
+    symlink_file("../public/target.txt", server.path().join("private/link"))?;
+    symlink_file("../private", server.path().join("public/alias"))?;
+
+    for (src, dest) in [
+        ("public/alias/link", "public/alias/renamed"),
+        ("private/link", "private/renamed"),
+    ] {
+        let resp = fetch!(b"MOVE", format!("{}{}", server.url(), src))
+            .basic_auth("alice", Some("alice"))
+            .header("Destination", format!("{}{}", server.url(), dest))
+            .send()?;
+        assert_eq!(resp.status(), 403, "{src}");
+    }
+    assert!(server.path().join("private/link").is_symlink());
+    assert!(std::fs::symlink_metadata(server.path().join("private/renamed")).is_err());
+    Ok(())
+}
+
+/// A directory symlink renamed through a symlink alias must still honor
+/// stricter descendant rules configured under the canonical link path.
+#[cfg(unix)]
+#[rstest]
+fn move_dir_symlink_through_alias_enforces_canonical_link_descendant(
+    #[with(&["--auth", "alice:alice@/public:rw,/private:rw,/private/link/sub:ro", "-A"])]
+    server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir_all(server.path().join("public"))?;
+    std::fs::create_dir_all(server.path().join("private/target/sub"))?;
+    symlink_file("target", server.path().join("private/link"))?;
+    symlink_file("../private", server.path().join("public/alias"))?;
+
+    for (src, dest) in [
+        ("public/alias/link", "public/alias/renamed"),
+        ("private/link", "private/renamed"),
+    ] {
+        let resp = fetch!(b"MOVE", format!("{}{}", server.url(), src))
+            .basic_auth("alice", Some("alice"))
+            .header("Destination", format!("{}{}", server.url(), dest))
+            .send()?;
+        assert_eq!(resp.status(), 403, "{src}");
+    }
+    assert!(server.path().join("private/link").is_symlink());
+    assert!(std::fs::symlink_metadata(server.path().join("private/renamed")).is_err());
+    Ok(())
+}
+
+/// Overwriting a final symlink destination through a symlink alias must honor
+/// a read-only rule on the canonical destination link entry.
+#[cfg(unix)]
+#[rstest]
+fn move_onto_symlink_destination_through_alias_enforces_canonical_link_rule(
+    #[with(&["--auth", "alice:alice@/public:rw,/private:rw,/private/dest:ro", "-A"])]
+    server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir_all(server.path().join("public"))?;
+    std::fs::create_dir_all(server.path().join("private"))?;
+    std::fs::write(server.path().join("public/src.txt"), "SOURCE")?;
+    std::fs::write(server.path().join("private/target.txt"), "TARGET")?;
+    symlink_file("target.txt", server.path().join("private/dest"))?;
+    symlink_file("../private", server.path().join("public/alias"))?;
+
+    for dest in ["public/alias/dest", "private/dest"] {
+        let resp = fetch!(b"MOVE", format!("{}public/src.txt", server.url()))
+            .basic_auth("alice", Some("alice"))
+            .header("Destination", format!("{}{}", server.url(), dest))
+            .header("Overwrite", "T")
+            .send()?;
+        assert_eq!(resp.status(), 403, "{dest}");
+    }
+    assert!(server.path().join("private/dest").is_symlink());
+    assert_eq!(
+        std::fs::read_link(server.path().join("private/dest"))?,
+        std::path::PathBuf::from("target.txt")
+    );
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("public/src.txt"))?,
+        "SOURCE"
+    );
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("private/target.txt"))?,
+        "TARGET"
+    );
+    Ok(())
+}
+
+/// A writable rule for the canonical link item overrides a read-only parent
+/// when the link is renamed through a symlink alias, provided the destination
+/// and the in-root link target are also writable.
+#[cfg(unix)]
+#[rstest]
+fn move_symlink_through_symlink_parent_allows_canonical_link_override(
+    #[with(&[
+        "--auth",
+        "alice:alice@/public:rw,/private:ro,/private/link:rw,/private/renamed:rw",
+        "-A",
+    ])]
+    server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir_all(server.path().join("public"))?;
+    std::fs::create_dir_all(server.path().join("private"))?;
+    std::fs::write(server.path().join("public/target.txt"), "TARGET")?;
+    symlink_file("../public/target.txt", server.path().join("private/link"))?;
+    symlink_file("../private", server.path().join("public/alias"))?;
+
+    let resp = fetch!(b"MOVE", format!("{}public/alias/link", server.url()))
+        .basic_auth("alice", Some("alice"))
+        .header(
+            "Destination",
+            format!("{}public/alias/renamed", server.url()),
+        )
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    assert!(std::fs::symlink_metadata(server.path().join("private/link")).is_err());
+    assert!(server.path().join("private/renamed").is_symlink());
+    assert_eq!(
+        std::fs::read_link(server.path().join("private/renamed"))?,
+        std::path::PathBuf::from("../public/target.txt")
+    );
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("public/target.txt"))?,
+        "TARGET"
+    );
+    Ok(())
+}
+
 /// A writable rule for the canonical link item overrides a read-only parent
 /// even when the link is deleted through a symlink alias.
 #[cfg(unix)]
