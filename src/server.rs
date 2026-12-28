@@ -2090,10 +2090,11 @@ impl Server {
         };
         let target = resolve_target_rel(&rel, root).await;
         if is_symlink_path(path).await {
-            let target_exists = fs::metadata(path).await.is_ok();
             let check_parent = match mode {
                 RootGuardMode::FinalSymlinkEntry => true,
-                RootGuardMode::CopyEntry => !target_exists,
+                RootGuardMode::CopyEntry => fs::metadata(path).await.is_err(),
+                // A dangling symlink is resolved through its link text, so its
+                // current existence must not override an inside-root target.
                 RootGuardMode::Target => false,
             };
             if check_parent {
@@ -2102,9 +2103,6 @@ impl Server {
                     None => ResolvedTarget::Inside(String::new()),
                 };
                 return !matches!(parent_target, ResolvedTarget::Inside(_));
-            }
-            if !target_exists {
-                return true;
             }
         }
         !matches!(target, ResolvedTarget::Inside(_))
