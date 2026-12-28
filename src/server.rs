@@ -13,8 +13,8 @@ use crate::path_utils::{
 };
 use crate::utils::{
     contains_ntfs_stream_syntax, decode_uri, encode_uri, get_file_name, glob,
-    is_valid_new_component, join_within, names_case_equivalent, parse_range, to_last_modified,
-    try_get_file_name,
+    is_valid_new_component, join_within, names_case_equivalent, parse_range, parse_range_strict,
+    to_last_modified, try_get_file_name,
 };
 use crate::Args;
 
@@ -3273,8 +3273,9 @@ fn parse_upload_offset(headers: &HeaderMap<HeaderValue>, size: u64) -> Result<Op
     if let Some(offset) = parse_explicit_append_offset(value, size) {
         return Ok(Some(offset));
     }
-    // use the first range
-    let ranges = parse_range(value, size).ok_or_else(err)?;
+    // Unlike GET, reject the whole header if any range is unsatisfiable so an
+    // out-of-bounds first range cannot fall through to a later valid range.
+    let ranges = parse_range_strict(value, size).ok_or_else(err)?;
     let (start, _) = ranges.first().ok_or_else(err)?;
     Ok(Some(*start))
 }

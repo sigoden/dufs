@@ -203,6 +203,19 @@ pub fn load_private_key<T: AsRef<Path>>(file_name: T) -> Result<PrivateKeyDer<'s
 }
 
 pub fn parse_range(range: &str, size: u64) -> Option<Vec<(u64, u64)>> {
+    parse_ranges(range, size, true)
+}
+
+/// Parse a range set where every range has to be satisfiable.
+///
+/// `X-Update-Range` takes its offset from the first range and never serves the
+/// others, so reject the header as a whole if any range is out of bounds
+/// instead of silently ignoring it.
+pub fn parse_range_strict(range: &str, size: u64) -> Option<Vec<(u64, u64)>> {
+    parse_ranges(range, size, false)
+}
+
+fn parse_ranges(range: &str, size: u64, skip_unsatisfiable: bool) -> Option<Vec<(u64, u64)>> {
     let (unit, ranges) = range.split_once('=')?;
     if unit != "bytes" {
         return None;
@@ -215,6 +228,9 @@ pub fn parse_range(range: &str, size: u64) -> Option<Vec<(u64, u64)>> {
             let offset = end.parse::<u64>().ok()?;
             // A zero-length suffix range is unsatisfiable.
             if offset == 0 {
+                if skip_unsatisfiable {
+                    continue;
+                }
                 return None;
             }
             // A zero-length representation has no representable byte range
@@ -222,6 +238,9 @@ pub fn parse_range(range: &str, size: u64) -> Option<Vec<(u64, u64)>> {
             // Range entirely for zero-length representations (RFC 9110 §14.2),
             // so this only affects callers such as X-Update-Range.
             if size == 0 {
+                if skip_unsatisfiable {
+                    continue;
+                }
                 return None;
             }
             // RFC 9110 §14.1.2: a suffix longer than the representation
@@ -229,19 +248,26 @@ pub fn parse_range(range: &str, size: u64) -> Option<Vec<(u64, u64)>> {
             (size.saturating_sub(offset), size - 1)
         } else {
             let start = start.parse::<u64>().ok()?;
-            if start >= size {
-                return None;
-            }
-            if end.is_empty() {
-                (start, size - 1)
+            let end = if end.is_empty() {
+                u64::MAX
             } else {
                 let end = end.parse::<u64>().ok()?;
                 if start > end {
                     return None;
                 }
-                // RFC 9110 §14.1.2: clamp last-pos to size - 1
-                (start, end.min(size - 1))
+                end
+            };
+            // RFC 9110 §14.1.1: a range set is satisfiable if at least one of
+            // its ranges is, so an unsatisfiable range is skipped rather than
+            // failing the whole set.
+            if start >= size {
+                if skip_unsatisfiable {
+                    continue;
+                }
+                return None;
             }
+            // RFC 9110 §14.1.2: clamp last-pos to size - 1
+            (start, end.min(size - 1))
         };
         // Ignore duplicate ranges so they can't be used to amplify work.
         if !result.contains(&item) {
@@ -252,7 +278,8 @@ pub fn parse_range(range: &str, size: u64) -> Option<Vec<(u64, u64)>> {
         }
     }
 
-    Some(result)
+    // No satisfiable range at all.
+    (!result.is_empty()).then_some(result)
 }
 
 pub fn is_ipv6_available() -> bool {
@@ -384,7 +411,26 @@ mod tests {
         // server ignores Range for it and answers 200 (RFC 9110 §14.2).
         assert_eq!(parse_range("bytes=-5", 0), None);
         assert_eq!(parse_range("bytes=0-199,", 500), None);
-        assert_eq!(parse_range("bytes=0-199, 500-", 500), None);
+        // RFC 9110 §14.1.1: unsatisfiable ranges are skipped as long as one
+        // range of the set is satisfiable
+        assert_eq!(parse_range("bytes=0-199, 500-", 500), Some(vec![(0, 199)]));
+        assert_eq!(
+            parse_range("bytes=500-, 600-699, 0-199, -0", 500),
+            Some(vec![(0, 199)])
+        );
+        assert_eq!(parse_range("bytes=500-, 600-699, -0", 500), None);
+        // a malformed range still invalidates the whole set
+        assert_eq!(parse_range("bytes=0-199, 600-x", 500), None);
+        assert_eq!(parse_range("bytes=0-199, 600-599", 500), None);
+        // strict parsing (used by X-Update-Range) requires every range to be
+        // satisfiable
+        assert_eq!(
+            parse_range_strict("bytes=0-199, 100-399", 500),
+            Some(vec![(0, 199), (100, 399)])
+        );
+        assert_eq!(parse_range_strict("bytes=0-199, 500-", 500), None);
+        assert_eq!(parse_range_strict("bytes=500-, 0-199", 500), None);
+        assert_eq!(parse_range_strict("bytes=0-199, -0", 500), None);
         // a zero-length suffix range is unsatisfiable and must not underflow
         assert_eq!(parse_range("bytes=-0", 500), None);
         assert_eq!(parse_range("bytes=-0", 0), None);
