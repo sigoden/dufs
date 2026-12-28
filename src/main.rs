@@ -1,25 +1,25 @@
-mod args;
 mod auth;
+mod cli;
 mod error;
+mod fs;
+mod html;
+mod http;
 mod http_logger;
-mod http_utils;
 mod logger;
-mod noscript;
-mod path_utils;
 mod server;
 mod utils;
 
 #[macro_use]
 extern crate log;
 
-use crate::args::{build_cli, print_completions, print_settings_help, Args};
-use crate::http_utils::{LingerCloseIo, StartupTimeoutIo};
+use crate::cli::{build_cli, print_completions, print_settings_help, Args};
+use crate::http::{LingerCloseIo, StartupTimeoutIo};
 use crate::server::Server;
 #[cfg(feature = "tls")]
 use crate::utils::{load_certs, load_private_key};
 
+use crate::cli::BindAddr;
 use anyhow::{anyhow, bail, Context, Result};
-use args::BindAddr;
 use clap_complete::Shell;
 use futures_util::future::join_all;
 
