@@ -91,6 +91,23 @@ fn render_spa2(#[with(&["--render-spa"])] server: TestServer) -> Result<(), Erro
     Ok(())
 }
 
+/// A dangling root index symlink resolves inside the root, but there is still
+/// no file to serve, so SPA rendering must fall back to 404.
+#[cfg(unix)]
+#[rstest]
+fn render_spa_dangling_index_falls_back_to_not_found(
+    #[with(&["--render-spa"])] server: TestServer,
+) -> Result<(), Error> {
+    std::fs::remove_file(server.path().join("index.html"))?;
+    std::os::unix::fs::symlink("missing.html", server.path().join("index.html"))?;
+
+    for path in ["", DIR_NO_FOUND] {
+        let resp = reqwest::blocking::get(format!("{}{}", server.url(), path))?;
+        assert_eq!(resp.status(), 404, "{path}");
+    }
+    Ok(())
+}
+
 #[rstest]
 #[case(&["--render-index"], 404)]
 #[case(&["--render-try-index"], 200)]

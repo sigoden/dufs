@@ -1064,6 +1064,68 @@ fn dangling_symlink_target_dependent_methods(
     Ok(())
 }
 
+/// Writing through a dangling symlink whose target is inside the served root
+/// must create that target instead of rejecting the link as missing.
+#[cfg(unix)]
+#[rstest]
+fn put_dangling_symlink_inside_root_creates_target(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    symlink_file("target.txt", server.path().join("link"))?;
+
+    let resp = fetch!(b"PUT", format!("{}link", server.url()))
+        .body("created through link")
+        .send()?;
+    assert_eq!(resp.status(), 201);
+    assert!(std::fs::symlink_metadata(server.path().join("link"))?.is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("target.txt"))?,
+        "created through link"
+    );
+    Ok(())
+}
+
+/// `COPY` with overwrite must follow the same resolution for a dangling
+/// interior symlink destination.
+#[cfg(unix)]
+#[rstest]
+fn copy_to_dangling_symlink_inside_root_creates_target(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    symlink_file("target.txt", server.path().join("link"))?;
+
+    let resp = fetch!(b"COPY", format!("{}test.txt", server.url()))
+        .header("Destination", format!("{}link", server.url()))
+        .header("Overwrite", "T")
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    assert!(std::fs::symlink_metadata(server.path().join("link"))?.is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("target.txt"))?,
+        "This is test.txt"
+    );
+    Ok(())
+}
+
+/// A dangling symlink whose target text escapes the served root must remain
+/// rejected even though the target does not exist yet.
+#[cfg(unix)]
+#[rstest]
+fn put_dangling_symlink_outside_root_rejected(
+    #[with(&["-A"])] server: TestServer,
+    tmpdir: TempDir,
+) -> Result<(), Error> {
+    let outside = tmpdir.path().join("outside.txt");
+    symlink_file(&outside, server.path().join("link"))?;
+
+    let resp = fetch!(b"PUT", format!("{}link", server.url()))
+        .body("escaped")
+        .send()?;
+    assert_eq!(resp.status(), 404);
+    assert!(!outside.exists());
+    Ok(())
+}
+
 /// A symlink loop is still an existing directory entry; MKCOL must reject it
 /// as already existing instead of failing inside `create_dir_all`.
 #[cfg(unix)]
