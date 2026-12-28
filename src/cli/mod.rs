@@ -23,6 +23,3 @@ pub(crate) use self::args::*;
 pub(crate) use self::command::*;
 pub(crate) use self::serde_util::*;
 pub(crate) use self::settings::*;
-
-#[cfg(test)]
-mod tests;

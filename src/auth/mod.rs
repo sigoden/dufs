@@ -36,6 +36,19 @@ pub(crate) use self::access_control::*;
 pub(crate) use self::access_paths::*;
 pub(crate) use self::credential::*;
 pub(crate) use self::secrets::*;
-
 #[cfg(test)]
-mod tests;
+mod test_util {
+    use super::*;
+
+    pub(crate) fn test_nonce_secret() -> NonceSecret {
+        NonceSecret::from_str("test-nonce-secret")
+    }
+
+    /// Mint a valid nonce whose timestamp is `offset` seconds in the past.
+    /// Tests use distinct offsets so they do not share nonces.
+    pub(crate) fn nonce_with_offset(offset: u32) -> String {
+        let secs = (unix_now().as_secs() as u32).saturating_sub(offset);
+        let random = offset as u64 + 1;
+        build_nonce(&test_nonce_secret(), secs, random)
+    }
+}

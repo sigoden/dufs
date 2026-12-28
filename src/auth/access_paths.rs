@@ -616,3 +616,375 @@ pub(crate) fn is_valid_access_path(path: &str) -> bool {
     }
     true
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_access_paths() {
+        let mut paths = AccessPaths::default();
+        paths.add("/dir1", AccessPerm::ReadWrite);
+        paths.add("/dir2/dir21", AccessPerm::ReadWrite);
+        paths.add("/dir2/dir21/dir211", AccessPerm::ReadOnly);
+        paths.add("/dir2/dir22", AccessPerm::ReadOnly);
+        paths.add("/dir2/dir22/dir221", AccessPerm::ReadWrite);
+        paths.add("/dir2/dir23/dir231", AccessPerm::ReadWrite);
+        assert_eq!(
+            paths.entry_paths(Path::new("/tmp")),
+            [
+                "/tmp/dir1",
+                "/tmp/dir2/dir21",
+                "/tmp/dir2/dir22",
+                "/tmp/dir2/dir23/dir231",
+            ]
+            .iter()
+            .map(PathBuf::from)
+            .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            paths
+                .find("dir2", None)
+                .await
+                .map(|v| v.entry_paths(Path::new("/tmp/dir2"))),
+            Some(
+                [
+                    "/tmp/dir2/dir21",
+                    "/tmp/dir2/dir22",
+                    "/tmp/dir2/dir23/dir231"
+                ]
+                .iter()
+                .map(PathBuf::from)
+                .collect::<Vec<_>>()
+            )
+        );
+        assert_eq!(
+            paths.find("dir1/file", None).await,
+            Some(AccessPaths::new(AccessPerm::ReadWrite))
+        );
+        assert_eq!(
+            paths.find("dir2/dir21/file", None).await,
+            Some(AccessPaths::new(AccessPerm::ReadWrite))
+        );
+        assert_eq!(
+            paths.find("dir2/dir21/dir211/file", None).await,
+            Some(AccessPaths::new(AccessPerm::ReadOnly))
+        );
+        assert_eq!(
+            paths.find("dir2/dir22/file", None).await,
+            Some(AccessPaths::new(AccessPerm::ReadOnly))
+        );
+        assert_eq!(
+            paths.find("dir2/dir22/dir221/file", None).await,
+            Some(AccessPaths::new(AccessPerm::ReadWrite))
+        );
+        assert_eq!(paths.find("dir2/dir23/file", None).await, None);
+        assert_eq!(
+            paths.find("dir2/dir23//dir231/file", None).await,
+            Some(AccessPaths::new(AccessPerm::ReadWrite))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_has_stricter_descendant() {
+        let mut paths = AccessPaths::default();
+        paths.add("/", AccessPerm::ReadWrite);
+        paths.add("/dir1", AccessPerm::ReadWrite);
+        paths.add("/dir1/protected", AccessPerm::ReadOnly);
+        paths.add("/dir1/open", AccessPerm::ReadWrite);
+        paths.add("/dir2/deep/protected", AccessPerm::ReadOnly);
+
+        let guarded = paths.guard("", &Method::DELETE, None).await.unwrap();
+        // A stricter rule below a writable path must be found.
+        assert!(guarded.has_stricter_descendant(AccessPerm::ReadWrite));
+
+        let guarded = paths.guard("dir1", &Method::DELETE, None).await.unwrap();
+        assert!(guarded.has_stricter_descendant(AccessPerm::ReadWrite));
+
+        // Intermediate index-only nodes inherit the writable permission.
+        let guarded = paths.guard("dir2", &Method::DELETE, None).await.unwrap();
+        assert!(guarded.has_stricter_descendant(AccessPerm::ReadWrite));
+
+        // Nothing stricter below a fully writable path.
+        let guarded = paths
+            .guard("dir1/open", &Method::DELETE, None)
+            .await
+            .unwrap();
+        assert!(!guarded.has_stricter_descendant(AccessPerm::ReadWrite));
+
+        // A path without configured rules has nothing to protect.
+        let guarded = paths.guard("unknown", &Method::DELETE, None).await.unwrap();
+        assert!(!guarded.has_stricter_descendant(AccessPerm::ReadWrite));
+
+        // Read-only requests are not affected by read-only descendants.
+        let guarded = paths.guard("dir1", &Method::GET, None).await.unwrap();
+        assert!(!guarded.has_stricter_descendant(AccessPerm::ReadOnly));
+    }
+
+    #[tokio::test]
+    async fn test_entry_access() {
+        let mut paths = AccessPaths::default();
+        paths.add("/", AccessPerm::ReadWrite);
+        paths.add("/dir1", AccessPerm::ReadOnly);
+        paths.add("/dir2/protected", AccessPerm::ReadOnly);
+        paths.add("/dir3/open", AccessPerm::ReadWrite);
+        paths.add("/dir4", AccessPerm::ReadOnly);
+        paths.add("/dir4/open", AccessPerm::ReadWrite);
+
+        assert_eq!(
+            paths.entry_access("dir1", &[], None).await,
+            EntryAccess {
+                perm: AccessPerm::ReadOnly,
+                restricted: false,
+                deletable: false,
+            }
+        );
+        // A writable directory with a read-only descendant cannot be removed.
+        assert_eq!(
+            paths.entry_access("dir2", &[], None).await,
+            EntryAccess {
+                perm: AccessPerm::ReadWrite,
+                restricted: true,
+                deletable: true,
+            }
+        );
+        // Intermediate index-only nodes inherit their parent's permission.
+        assert_eq!(
+            paths.entry_access("dir3", &[], None).await,
+            EntryAccess {
+                perm: AccessPerm::ReadWrite,
+                restricted: false,
+                deletable: true,
+            }
+        );
+        assert_eq!(
+            paths.entry_access("unknown", &[], None).await,
+            EntryAccess {
+                perm: AccessPerm::ReadWrite,
+                restricted: false,
+                deletable: true,
+            }
+        );
+
+        // Direct children resolve from the guarded node, including a writable
+        // child below a read-only parent.
+        let guarded = paths.guard("dir2", &Method::GET, None).await.unwrap();
+        assert_eq!(
+            guarded.entry_access("protected", &["dir2"], None).await,
+            EntryAccess {
+                perm: AccessPerm::ReadOnly,
+                restricted: false,
+                deletable: false,
+            }
+        );
+        let guarded = paths.guard("dir4", &Method::GET, None).await.unwrap();
+        assert_eq!(
+            guarded.entry_access("open", &["dir4"], None).await,
+            EntryAccess {
+                perm: AccessPerm::ReadWrite,
+                restricted: false,
+                deletable: true,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn test_missing_names_use_exact_lexical_matching() {
+        use assert_fs::prelude::*;
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("public/file.txt").write_str("x").unwrap();
+        dir.child("123").create_dir_all().unwrap();
+
+        // Missing names have no directory-entry identity. They inherit the
+        // parent permission instead of being predicted to alias a rule.
+        let mut paths = AccessPaths::default();
+        paths.add("/", AccessPerm::ReadOnly);
+        paths.add("/public", AccessPerm::ReadWrite);
+        paths.add("/Café", AccessPerm::ReadWrite);
+        let root = Some(dir.path());
+        for path in ["x~", "秘密", "Cafe\u{301}"] {
+            assert_eq!(
+                paths.find(path, root).await,
+                Some(AccessPaths::new(AccessPerm::ReadOnly)),
+                "{path}"
+            );
+        }
+        // On a case-insensitive filesystem `PUBLIC` is not a missing name but
+        // an existing alias of `public`, so it legitimately matches that rule.
+        if std::fs::symlink_metadata(dir.path().join("PUBLIC")).is_err() {
+            assert_eq!(
+                paths.find("PUBLIC", root).await,
+                Some(AccessPaths::new(AccessPerm::ReadOnly))
+            );
+        }
+        // Existing entries still match their exact rules.
+        assert_eq!(
+            paths.find("public", root).await,
+            Some(AccessPaths::new(AccessPerm::ReadWrite))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_find_alias() {
+        use assert_fs::prelude::*;
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("dir1/test.txt").write_str("x").unwrap();
+        dir.child("dir1/other.txt").write_str("x").unwrap();
+        dir.child("Protected/file.txt").write_str("x").unwrap();
+
+        let mut paths = AccessPaths::default();
+        paths.add("/", AccessPerm::ReadWrite);
+        paths.add("/dir1/test.txt", AccessPerm::ReadOnly);
+        paths.add("/Protected", AccessPerm::ReadOnly);
+
+        let root = Some(dir.path());
+        // exact spellings
+        assert_eq!(
+            paths.find("dir1/test.txt", root).await,
+            Some(AccessPaths::new(AccessPerm::ReadOnly))
+        );
+        // an unrelated sibling still inherits the parent permission
+        assert_eq!(
+            paths.find("dir1/other.txt", root).await,
+            Some(AccessPaths::new(AccessPerm::ReadWrite))
+        );
+
+        // Missing alias spellings are not predicted; they inherit the parent
+        // permission. On case-insensitive filesystems these spellings name
+        // existing entries and are matched by entry identity instead.
+        if std::fs::symlink_metadata(dir.path().join("dir1/TEST.TXT")).is_err() {
+            assert_eq!(
+                paths.find("dir1/TEST.TXT", root).await,
+                Some(AccessPaths::new(AccessPerm::ReadWrite))
+            );
+        }
+        if std::fs::symlink_metadata(dir.path().join("PROTECTED/file.txt")).is_err() {
+            assert_eq!(
+                paths.find("PROTECTED/file.txt", root).await,
+                Some(AccessPaths::new(AccessPerm::ReadWrite))
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_find_alias_matches_existing_entry_identity() {
+        let dir = assert_fs::TempDir::new().unwrap();
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, "SECRET").unwrap();
+        // A second existing directory entry with the same inode proves an
+        // alias without dufs having to model filesystem name folding.
+        std::fs::hard_link(&secret, dir.path().join("alias.txt")).unwrap();
+
+        let mut paths = AccessPaths::default();
+        paths.add("/", AccessPerm::ReadWrite);
+        paths.add("/secret.txt", AccessPerm::ReadOnly);
+
+        assert_eq!(
+            paths.find("alias.txt", Some(dir.path())).await,
+            Some(AccessPaths::new(AccessPerm::ReadOnly))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_find_alias_does_not_match_symlink_target() {
+        use assert_fs::prelude::*;
+        use std::os::unix::fs::symlink;
+
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("actual/file.txt").write_str("ACTUAL").unwrap();
+        symlink("actual", dir.path().join("Link")).unwrap();
+        dir.child("target/file.txt").write_str("TARGET").unwrap();
+        dir.child("资料").create_dir_all().unwrap();
+        symlink("target", dir.path().join("链接")).unwrap();
+
+        let mut paths = AccessPaths::default();
+        paths.add("/", AccessPerm::ReadOnly);
+        paths.add("/Link", AccessPerm::ReadWrite);
+        paths.add("/链接", AccessPerm::ReadWrite);
+
+        let root = Some(dir.path());
+        // A rule for a symlink must not authorize its target through entry
+        // identity matching.
+        assert_eq!(
+            paths.find("actual/file.txt", root).await,
+            Some(AccessPaths::new(AccessPerm::ReadOnly))
+        );
+        assert_eq!(
+            paths.find("target/file.txt", root).await,
+            Some(AccessPaths::new(AccessPerm::ReadOnly))
+        );
+        // The link itself still matches its exact rule.
+        assert_eq!(
+            paths.find("Link/file.txt", root).await,
+            Some(AccessPaths::new(AccessPerm::ReadWrite))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_intersect_access_merges_exact_child_keys() {
+        let mut request = AccessPaths::default();
+        request.add("/", AccessPerm::ReadWrite);
+        request.add("/public/link/Foo", AccessPerm::ReadWrite);
+        let mut target = AccessPaths::default();
+        target.add("/", AccessPerm::ReadWrite);
+        target.add("/secret/Foo", AccessPerm::ReadOnly);
+        target.add("/secret/baz", AccessPerm::ReadOnly);
+
+        let request_node = request
+            .guard("public/link", &Method::GET, None)
+            .await
+            .unwrap();
+        let target_node = target.guard("secret", &Method::GET, None).await.unwrap();
+        let merged = intersect_access_trees(&request_node, &target_node);
+
+        assert_eq!(
+            merged.entry_access("Foo", &[], None).await.perm,
+            AccessPerm::ReadOnly
+        );
+        assert_eq!(
+            merged.entry_access("baz", &[], None).await.perm,
+            AccessPerm::ReadOnly
+        );
+
+        // Unrelated siblings keep their own permissions.
+        let mut other = AccessPaths::default();
+        other.add("/", AccessPerm::ReadWrite);
+        other.add("/secret/bar", AccessPerm::ReadOnly);
+        let other_node = other.guard("secret", &Method::GET, None).await.unwrap();
+        let merged = intersect_access_trees(&request_node, &other_node);
+        assert_eq!(
+            merged.entry_access("Foo", &[], None).await.perm,
+            AccessPerm::ReadWrite
+        );
+        assert_eq!(
+            merged.entry_access("bar", &[], None).await.perm,
+            AccessPerm::ReadOnly
+        );
+    }
+
+    #[tokio::test]
+    async fn test_guard_rejects_ntfs_stream_paths_on_windows() {
+        let mut paths = AccessPaths::default();
+        paths.add("/", AccessPerm::ReadWrite);
+        paths.add("/dir1/test.txt", AccessPerm::ReadOnly);
+
+        for path in [
+            "dir1/test.txt:seedstream",
+            "dir1/test.txt:stream:$DATA",
+            "dir1/test.txt::$DATA",
+            "dir1/TEST.TXT:stream",
+        ] {
+            let guarded = paths.guard(path, &Method::PUT, None).await;
+            if cfg!(windows) {
+                assert!(guarded.is_none(), "stream path `{path}` was allowed");
+            } else {
+                assert!(
+                    guarded.is_some(),
+                    "colon is a valid Unix file name character"
+                );
+            }
+        }
+    }
+}

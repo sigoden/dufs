@@ -262,3 +262,268 @@ pub(crate) fn to_headermap(header: &[u8]) -> Result<HashMap<&[u8], &[u8]>, ()> {
     }
     Ok(ret)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::test_util::*;
+
+    fn digest_authorization(
+        user: &str,
+        pass: &str,
+        nonce: &str,
+        uri: &str,
+        nc: &str,
+    ) -> HeaderValue {
+        let mut ha1 = Context::new();
+        ha1.consume(format!("{user}:{REALM}:{pass}").as_bytes());
+        let ha1 = format!("{:x}", ha1.finalize());
+        let mut ha2 = Context::new();
+        ha2.consume(b"GET:");
+        ha2.consume(uri.as_bytes());
+        let ha2 = format!("{:x}", ha2.finalize());
+        let cnonce = "0123456789abcdef";
+        let mut resp = Context::new();
+        resp.consume(ha1.as_bytes());
+        resp.consume(b":");
+        resp.consume(nonce.as_bytes());
+        resp.consume(b":");
+        resp.consume(nc.as_bytes());
+        resp.consume(b":");
+        resp.consume(cnonce.as_bytes());
+        resp.consume(b":auth:");
+        resp.consume(ha2.as_bytes());
+        let response = format!("{:x}", resp.finalize());
+        HeaderValue::from_str(&format!(
+            "Digest username=\"{user}\", realm=\"{REALM}\", nonce=\"{nonce}\", uri=\"{uri}\", response=\"{response}\", qop=auth, nc={nc}, cnonce=\"{cnonce}\""
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn test_digest_rejects_hashed_password_and_auth_int() {
+        let user = "hashed-user";
+        let hash = "$6$salt$hash";
+        let nonce = nonce_with_offset(50);
+        let auth = digest_authorization(user, hash, &nonce, "/file.txt", "00000001");
+        assert_eq!(
+            check_auth(&auth, "GET", "/file.txt", user, hash),
+            AuthResult::Invalid
+        );
+
+        let user = "auth-int-user";
+        let nonce = nonce_with_offset(51);
+        let mut ha1 = Context::new();
+        ha1.consume(format!("{user}:{REALM}:pass").as_bytes());
+        let ha1 = format!("{:x}", ha1.finalize());
+        let mut ha2 = Context::new();
+        ha2.consume(b"GET:/file.txt");
+        let ha2 = format!("{:x}", ha2.finalize());
+        let mut resp = Context::new();
+        resp.consume(ha1.as_bytes());
+        resp.consume(b":");
+        resp.consume(nonce.as_bytes());
+        resp.consume(b":00000001:0123456789abcdef:auth-int:");
+        resp.consume(ha2.as_bytes());
+        let response = format!("{:x}", resp.finalize());
+        let auth = HeaderValue::from_str(&format!(
+            "Digest username=\"{user}\", realm=\"{REALM}\", nonce=\"{nonce}\", uri=\"/file.txt\", response=\"{response}\", qop=auth-int, nc=00000001, cnonce=\"0123456789abcdef\""
+        ))
+        .unwrap();
+        assert_eq!(
+            check_auth(&auth, "GET", "/file.txt", user, "pass"),
+            AuthResult::Invalid
+        );
+    }
+
+    #[test]
+    fn test_to_headermap() {
+        let map = to_headermap(br#"username="user", realm="DUFS", nonce="abc""#).unwrap();
+        assert_eq!(map.get(b"username".as_ref()), Some(&b"user".as_ref()));
+        assert_eq!(map.get(b"realm".as_ref()), Some(&b"DUFS".as_ref()));
+        assert_eq!(map.get(b"nonce".as_ref()), Some(&b"abc".as_ref()));
+    }
+
+    #[test]
+    fn test_to_headermap_malformed_no_panic() {
+        for header in [
+            &b"a=\""[..],
+            b"a==,",
+            b"a=",
+            b"=,",
+            b"a=\"b",
+            b"a=\"\"",
+            b"a=\"b\",",
+            b"a=\"b\" , c",
+            b" , =, \"",
+            b"",
+            b",",
+            b"\"",
+        ] {
+            // must not panic; the caller treats Err as invalid credentials
+            let _ = to_headermap(header);
+        }
+    }
+
+    #[test]
+    fn test_validate_nonce_custom_timeout() {
+        let secret = test_nonce_secret();
+        let nonce = nonce_with_offset(120);
+        assert!(!validate_nonce(nonce.as_bytes(), &secret, Duration::from_secs(60)).unwrap());
+        assert!(validate_nonce(nonce.as_bytes(), &secret, Duration::from_secs(300)).unwrap());
+
+        let user = "custom-timeout";
+        let auth = digest_authorization(user, "pass", &nonce, "/file.txt", "00000001");
+        assert_eq!(
+            check_auth_with_timeout(
+                &auth,
+                "GET",
+                "/file.txt",
+                user,
+                "pass",
+                &secret,
+                Duration::from_secs(60)
+            ),
+            AuthResult::Stale
+        );
+        let valid_nonce = nonce_with_offset(121);
+        let auth = digest_authorization(user, "pass", &valid_nonce, "/file.txt", "00000001");
+        assert_eq!(
+            check_auth_with_timeout(
+                &auth,
+                "GET",
+                "/file.txt",
+                user,
+                "pass",
+                &secret,
+                Duration::from_secs(300)
+            ),
+            AuthResult::Valid
+        );
+    }
+
+    #[test]
+    fn test_digest_binds_uri_to_request_target() {
+        let user = "uri-user";
+        let nonce = nonce_with_offset(10);
+        let auth = digest_authorization(user, "pass", &nonce, "/public/hello.txt", "00000001");
+        assert_eq!(
+            check_auth(&auth, "GET", "/public/hello.txt", user, "pass"),
+            AuthResult::Valid
+        );
+        // the same header must not authenticate a different resource
+        assert_eq!(
+            check_auth(&auth, "GET", "/private/secret.txt", user, "pass"),
+            AuthResult::Invalid
+        );
+    }
+
+    #[test]
+    fn test_digest_binds_query_to_request_target() {
+        let user = "query-user";
+        let nonce = nonce_with_offset(20);
+        let auth = digest_authorization(user, "pass", &nonce, "/dir/?simple", "00000001");
+        assert_eq!(
+            check_auth(&auth, "GET", "/dir/?simple", user, "pass"),
+            AuthResult::Valid
+        );
+        // query flags such as ?zip must be covered by the digest too
+        assert_eq!(
+            check_auth(&auth, "GET", "/dir/?zip", user, "pass"),
+            AuthResult::Invalid
+        );
+    }
+
+    #[test]
+    fn test_digest_replay_is_allowed() {
+        let user = "replay-user";
+        let nonce = nonce_with_offset(30);
+        let auth = digest_authorization(user, "pass", &nonce, "/file.txt", "00000001");
+        assert_eq!(
+            check_auth(&auth, "GET", "/file.txt", user, "pass"),
+            AuthResult::Valid
+        );
+        // Digest replay protection is intentionally not tracked: replaying the
+        // same header while the nonce is valid is accepted.
+        assert_eq!(
+            check_auth(&auth, "GET", "/file.txt", user, "pass"),
+            AuthResult::Valid
+        );
+        // Counts out of order and repeated are accepted for the same reason.
+        let next = digest_authorization(user, "pass", &nonce, "/file.txt", "00000002");
+        assert_eq!(
+            check_auth(&next, "GET", "/file.txt", user, "pass"),
+            AuthResult::Valid
+        );
+        let older = digest_authorization(user, "pass", &nonce, "/file.txt", "00000001");
+        assert_eq!(
+            check_auth(&older, "GET", "/file.txt", user, "pass"),
+            AuthResult::Valid
+        );
+        // malformed / non-8-digit counts are still rejected
+        let malformed = digest_authorization(user, "pass", &nonce, "/file.txt", "000003");
+        assert_eq!(
+            check_auth(&malformed, "GET", "/file.txt", user, "pass"),
+            AuthResult::Invalid
+        );
+    }
+
+    #[test]
+    fn test_digest_expired_nonce_is_stale() {
+        let user = "stale-user";
+        let nonce = nonce_with_offset(DEFAULT_DIGEST_AUTH_TIMEOUT.as_secs() as u32 + 60);
+        let auth = digest_authorization(user, "pass", &nonce, "/file.txt", "00000001");
+        assert_eq!(
+            check_auth(&auth, "GET", "/file.txt", user, "pass"),
+            AuthResult::Stale
+        );
+
+        // Only a valid digest gets the stale hint.
+        let wrong_pass = digest_authorization(user, "wrong", &nonce, "/file.txt", "00000001");
+        assert_eq!(
+            check_auth(&wrong_pass, "GET", "/file.txt", user, "pass"),
+            AuthResult::Invalid
+        );
+        let wrong_uri = digest_authorization(user, "pass", &nonce, "/other.txt", "00000001");
+        assert_eq!(
+            check_auth(&wrong_uri, "GET", "/file.txt", user, "pass"),
+            AuthResult::Invalid
+        );
+
+        // A forged nonce must never be reported as stale.
+        let mut tampered = nonce.into_bytes();
+        let last = tampered.last_mut().unwrap();
+        *last = if *last == b'0' { b'1' } else { b'0' };
+        let tampered = std::str::from_utf8(&tampered).unwrap().to_string();
+        let forged = digest_authorization(user, "pass", &tampered, "/file.txt", "00000001");
+        assert_eq!(
+            check_auth(&forged, "GET", "/file.txt", user, "pass"),
+            AuthResult::Invalid
+        );
+    }
+
+    #[test]
+    fn test_www_authenticate_stale_flag() {
+        let args = Args::default();
+
+        let mut res = Response::default();
+        www_authenticate(&mut res, &args, true).unwrap();
+        let challenges: Vec<&str> = res
+            .headers()
+            .get_all(WWW_AUTHENTICATE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert!(challenges.iter().any(|v| v.contains("stale=true")));
+
+        let mut res = Response::default();
+        www_authenticate(&mut res, &args, false).unwrap();
+        let challenges: Vec<&str> = res
+            .headers()
+            .get_all(WWW_AUTHENTICATE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert!(challenges.iter().all(|v| !v.contains("stale=true")));
+    }
+}

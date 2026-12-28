@@ -570,3 +570,283 @@ pub(crate) fn split_rules(rules: &[&str]) -> Vec<String> {
     }
     output
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_split_account_paths() {
+        assert_eq!(
+            split_account_paths("user:pass@/:rw"),
+            Some(("user:pass", "/:rw"))
+        );
+        assert_eq!(
+            split_account_paths("user:pass@@/:rw"),
+            Some(("user:pass@", "/:rw"))
+        );
+        assert_eq!(
+            split_account_paths("user:pass@1@/:rw"),
+            Some(("user:pass@1", "/:rw"))
+        );
+    }
+
+    #[test]
+    fn test_reject_ambiguous_and_invalid_auth_paths() {
+        for rule in [
+            "user:pass@/:rw,/Foo:ro,/foo:rw",
+            "user:pass@/:rw,/café:ro,/cafe\u{301}:rw",
+            "user:pass@/:rw,/Σ:ro,/ς:rw",
+            "user:pass@/:rw,/s:ro,/ſ:rw",
+            "user:pass@/:rw,/µ:ro,/μ:rw",
+            "user:pass@/:rw,/dir/../secret:ro",
+            "user:pass@/:rw,/dir//secret:ro",
+            "user:pass@/:rw,/dir\\secret:ro",
+            "user:pass@/:rw,/dir:ro,/dir:rw",
+            "user:pass@/public,,/other",
+            "user:pass@/public,,,,/other",
+            "user:pass@/dir:rw,:rw",
+            "user:pass@/dir:rw,:ro",
+            "@/public,,/other",
+            "@/dir:rw,:rw",
+            "@/dir:rw,:ro",
+            "user@/:rw",
+        ] {
+            assert!(AccessControl::new(&[rule]).is_err(), "{rule}");
+        }
+        assert!(AccessControl::new(&["user:pass@/:rw,/dir:ro,/dir/sub:rw"]).is_ok());
+        assert!(AccessControl::new(&["@/"]).is_ok());
+        assert!(AccessControl::new(&["@/:ro"]).is_ok());
+        assert!(AccessControl::new(&["@/:rw"]).is_ok());
+    }
+
+    #[test]
+    fn test_tokengen_secret() {
+        let mut auth = AccessControl::new(&["user:pass@/:rw"]).unwrap();
+        auth.set_tokengen_secret("instance-secret").unwrap();
+        let token = auth
+            .generate_token("index.html", "user", Duration::from_secs(60))
+            .unwrap();
+        assert!(auth.verify_token(&token, "index.html").is_ok());
+        assert!(auth.verify_token(&token, "other.html").is_err());
+
+        let mut same = AccessControl::new(&["user:pass@/:rw"]).unwrap();
+        same.set_tokengen_secret("instance-secret").unwrap();
+        assert!(same.verify_token(&token, "index.html").is_ok());
+
+        let mut different = AccessControl::new(&["user:pass@/:rw"]).unwrap();
+        different.set_tokengen_secret("another-secret").unwrap();
+        assert!(different.verify_token(&token, "index.html").is_err());
+
+        let mut changed_password = AccessControl::new(&["user:newpass@/:rw"]).unwrap();
+        changed_password
+            .set_tokengen_secret("instance-secret")
+            .unwrap();
+        assert!(changed_password.verify_token(&token, "index.html").is_err());
+    }
+
+    #[test]
+    fn test_tokengen_secret_default_is_random() {
+        let a = AccessControl::new(&["user:pass@/:rw"]).unwrap();
+        let b = AccessControl::new(&["user:pass@/:rw"]).unwrap();
+        let token = a
+            .generate_token("index.html", "user", Duration::from_secs(60))
+            .unwrap();
+        assert!(a.verify_token(&token, "index.html").is_ok());
+        assert!(b.verify_token(&token, "index.html").is_err());
+    }
+
+    #[test]
+    fn test_tokengen_secret_rejects_empty() {
+        let mut auth = AccessControl::new(&["user:pass@/:rw"]).unwrap();
+        assert!(auth.set_tokengen_secret("").is_err());
+        assert!(auth.set_tokengen_secret("   ").is_err());
+    }
+
+    #[test]
+    fn test_compact_split_rules() {
+        assert_eq!(
+            split_rules(&["user1:pass1@/:rw|user2:pass2@/:rw"]),
+            ["user1:pass1@/:rw", "user2:pass2@/:rw"]
+        );
+        assert_eq!(
+            split_rules(&["user1:pa|ss1@/:rw|user2:pa|ss2@/:rw"]),
+            ["user1:pa|ss1@/:rw", "user2:pa|ss2@/:rw"]
+        );
+        assert_eq!(
+            split_rules(&["user1:pa|ss1@/:rw|@/"]),
+            ["user1:pa|ss1@/:rw", "@/"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_guard_caps_request_permission_by_canonical_target() {
+        use assert_fs::prelude::*;
+        use std::os::unix::fs::symlink;
+
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("public").create_dir_all().unwrap();
+        dir.child("locked/secret").write_str("SECRET").unwrap();
+        symlink("../locked", dir.path().join("public/link")).unwrap();
+
+        let auth =
+            AccessControl::new(&["alice:pass@/:ro,/public:rw,/public/link/child:rw,/locked:ro"])
+                .unwrap();
+        let (_, paths) = auth.users.get("alice").unwrap();
+        let root = tokio::fs::canonicalize(dir.path()).await.unwrap();
+
+        let guarded = auth
+            .guard_with_target(paths, "public/link", &Method::GET, &root)
+            .await
+            .unwrap();
+        assert_eq!(guarded.perm(), AccessPerm::ReadOnly);
+        assert_eq!(
+            guarded
+                .entry_access("secret", &["public", "link"], Some(&root))
+                .await
+                .perm,
+            AccessPerm::ReadOnly
+        );
+        // A writable rule below the requested path cannot override the
+        // read-only rule inherited from the canonical target.
+        assert_eq!(
+            guarded
+                .entry_access("child", &["public", "link"], Some(&root))
+                .await
+                .perm,
+            AccessPerm::ReadOnly
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_symlink_target_without_explicit_rule_follows_request_path() {
+        use assert_fs::prelude::*;
+        use std::os::unix::fs::symlink;
+
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("public").create_dir_all().unwrap();
+        dir.child("locked/secret").create_dir_all().unwrap();
+        dir.child("locked/secret/inner").write_str("INNER").unwrap();
+        dir.child("open/file").write_str("OPEN").unwrap();
+        symlink("../locked/secret", dir.path().join("public/link")).unwrap();
+        symlink("../open", dir.path().join("public/open-link")).unwrap();
+
+        let auth =
+            AccessControl::new(&["alice:pass@/public:rw,/locked/secret/inner:ro,/readonly:ro"])
+                .unwrap();
+        let root = tokio::fs::canonicalize(dir.path()).await.unwrap();
+        // The link target has no explicit rule of its own or on an ancestor,
+        // so the request path governs even though the direct `locked/secret`
+        // path only has the default index-only permission.
+        assert!(
+            auth.can_access_file(Some("alice"), "public/link", &Method::GET, &root)
+                .await
+        );
+        assert!(
+            auth.can_access_file(Some("alice"), "public/link", &Method::PUT, &root)
+                .await
+        );
+        assert!(
+            !auth
+                .can_access_file(Some("alice"), "locked/secret", &Method::GET, &root)
+                .await
+        );
+        // A target descendant rule stays confined to that descendant.
+        assert!(
+            auth.can_access_file(Some("alice"), "public/link", &Method::GET, &root)
+                .await
+        );
+        assert!(
+            auth.can_access_file(Some("alice"), "public/link/inner", &Method::GET, &root)
+                .await
+        );
+        assert!(
+            !auth
+                .can_access_file(Some("alice"), "public/link/inner", &Method::PUT, &root)
+                .await
+        );
+        // An explicit rule on a target ancestor caps the request path.
+        dir.child("readonly/doc").write_str("DOC").unwrap();
+        symlink("../readonly/doc", dir.path().join("public/ro-link")).unwrap();
+        assert!(
+            auth.can_access_file(Some("alice"), "public/ro-link", &Method::GET, &root)
+                .await
+        );
+        assert!(
+            !auth
+                .can_access_file(Some("alice"), "public/ro-link", &Method::PUT, &root)
+                .await
+        );
+        // A neutral target with explicit descendant rules applies them.
+        let guarded = auth
+            .guard_with_target(
+                &auth.users.get("alice").unwrap().1,
+                "public/open-link",
+                &Method::GET,
+                &root,
+            )
+            .await
+            .unwrap();
+        assert_eq!(guarded.perm(), AccessPerm::ReadWrite);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_guard_symlink_target_explicit_root_rule_overrides_default() {
+        use assert_fs::prelude::*;
+        use std::os::unix::fs::symlink;
+
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("public").create_dir_all().unwrap();
+        dir.child("locked/doc").write_str("DOC").unwrap();
+        symlink("../locked/doc", dir.path().join("public/link")).unwrap();
+
+        let auth = AccessControl::new(&["alice:pass@/:ro,/public:rw"]).unwrap();
+        let root = tokio::fs::canonicalize(dir.path()).await.unwrap();
+        assert!(
+            auth.can_access_file(Some("alice"), "public/link", &Method::GET, &root)
+                .await
+        );
+        assert!(
+            !auth
+                .can_access_file(Some("alice"), "public/link", &Method::PUT, &root)
+                .await
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_ambiguous_target_aliases_stay_denied_through_symlink() {
+        use assert_fs::prelude::*;
+        use std::os::unix::fs::symlink;
+
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("public").create_dir_all().unwrap();
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, "SECRET").unwrap();
+        std::fs::hard_link(&secret, dir.path().join("alias.txt")).unwrap();
+        std::fs::hard_link(&secret, dir.path().join("c.txt")).unwrap();
+        symlink("../c.txt", dir.path().join("public/link")).unwrap();
+
+        let auth =
+            AccessControl::new(&["alice:pass@/public:rw,/secret.txt:ro,/alias.txt:rw"]).unwrap();
+        let root = tokio::fs::canonicalize(dir.path()).await.unwrap();
+        // The target entry's name resolves to two conflicting configured rules.
+        for path in ["c.txt", "public/link"] {
+            for method in [Method::GET, Method::PUT] {
+                assert!(
+                    !auth
+                        .can_access_file(Some("alice"), path, &method, &root)
+                        .await,
+                    "{path} {method}"
+                );
+            }
+        }
+        assert!(
+            auth.target_has_restricted_descendant(Some("alice"), "public/link", &root)
+                .await
+        );
+    }
+}

@@ -122,3 +122,66 @@ pub fn glob(pattern: &str, target: &str) -> bool {
     };
     pat.matches(target)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_name_conflicts() {
+        assert!(names_conflict("Foo", "foo"));
+        assert!(names_conflict("café", "cafe\u{301}"));
+        assert!(names_conflict("CON", "CON."));
+        assert!(!names_conflict("a", "b"));
+        // Full Unicode case folding, not just lowercase()
+        for (a, b) in [
+            ("Σ", "σ"),
+            ("Σ", "ς"),
+            ("σ", "ς"),
+            ("s", "ſ"),
+            ("µ", "μ"),
+            ("µ", "Μ"),
+            ("ß", "ss"),
+            ("ﬀ", "ff"),
+        ] {
+            assert!(names_conflict(a, b), "{a} / {b}");
+            assert_eq!(name_collision_key(a), name_collision_key(b), "{a} / {b}");
+        }
+    }
+
+    #[test]
+    fn test_windows_reserved_name() {
+        for name in [
+            "CON", "con.txt", "NUL", "COM1", "lpt9.log", "COM¹", "CONOUT$",
+        ] {
+            assert!(is_windows_reserved_name(name), "{name}");
+        }
+        for name in ["console", "COM0", "file.txt", "NUL2"] {
+            assert!(!is_windows_reserved_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn test_glob_key() {
+        assert!(glob("", ""));
+        assert!(glob(".*", ".git"));
+        assert!(glob("abc", "abc"));
+        assert!(glob("a*c", "abc"));
+        assert!(glob("a?c", "abc"));
+        assert!(glob("a*c", "abbc"));
+        assert!(glob("*c", "abc"));
+        assert!(glob("a*", "abc"));
+        assert!(glob("?c", "bc"));
+        assert!(glob("a?", "ab"));
+        assert!(!glob("abc", "adc"));
+        assert!(!glob("abc", "abcd"));
+        assert!(!glob("a?c", "abbc"));
+        assert!(!glob("*.log", "log"));
+        assert!(glob("*.abc-cba", "xyz.abc-cba"));
+        assert!(glob("*.abc-cba", "123.xyz.abc-cba"));
+        assert!(glob("*.log", ".log"));
+        assert!(glob("*.log", "a.log"));
+        assert!(glob("*/", "abc/"));
+        assert!(!glob("*/", "abc"));
+    }
+}

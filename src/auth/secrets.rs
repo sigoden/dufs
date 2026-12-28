@@ -173,3 +173,75 @@ pub(crate) fn build_nonce(nonce_secret: &NonceSecret, secs: u32, random: u64) ->
     let tag = hex::encode(nonce_secret.tag(secs, random));
     format!("{:08x}{:016x}{}", secs, random, &tag[..NONCE_HASH_LEN])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::test_util::*;
+
+    #[test]
+    fn test_validate_nonce_no_panic() {
+        let secret = test_nonce_secret();
+        // a multi-byte UTF-8 char straddling the byte-8 boundary must not panic
+        let mut nonce = b"0000000".to_vec();
+        nonce.extend_from_slice("é".as_bytes());
+        nonce.extend_from_slice(&[b'A'; NONCE_LEN - 9]);
+        assert_eq!(nonce.len(), NONCE_LEN);
+        assert!(validate_nonce(&nonce, &secret, DEFAULT_DIGEST_AUTH_TIMEOUT).is_err());
+
+        assert!(validate_nonce(b"short", &secret, DEFAULT_DIGEST_AUTH_TIMEOUT).is_err());
+        assert!(validate_nonce(&[0xff; NONCE_LEN], &secret, DEFAULT_DIGEST_AUTH_TIMEOUT).is_err());
+
+        // a freshly created nonce still validates
+        let nonce = create_nonce(&secret).unwrap();
+        assert!(matches!(
+            validate_nonce(nonce.as_bytes(), &secret, DEFAULT_DIGEST_AUTH_TIMEOUT),
+            Ok(true)
+        ));
+
+        // nonces minted back to back must differ, even within the same second
+        assert_ne!(nonce, create_nonce(&secret).unwrap());
+    }
+
+    #[test]
+    fn test_nonce_secret_cross_instance() {
+        let a = NonceSecret::from_str("shared-nonce-secret");
+        let b = NonceSecret::from_str("shared-nonce-secret");
+        let other = NonceSecret::from_str("other-secret");
+        let nonce = build_nonce(&a, unix_now().as_secs() as u32, 42);
+        assert!(validate_nonce(nonce.as_bytes(), &b, DEFAULT_DIGEST_AUTH_TIMEOUT).unwrap());
+        assert!(validate_nonce(nonce.as_bytes(), &other, DEFAULT_DIGEST_AUTH_TIMEOUT).is_err());
+    }
+
+    #[test]
+    fn test_validate_nonce_clock_skew() {
+        let secret = test_nonce_secret();
+        let now: i64 = 1_700_000_000;
+        let timeout = Duration::from_secs(300);
+
+        for skew in 0..=NONCE_MAX_CLOCK_SKEW_SECS {
+            let nonce = build_nonce(&secret, (now + skew) as u32, 42);
+            assert!(validate_nonce_at(nonce.as_bytes(), &secret, timeout, now).unwrap());
+        }
+
+        let far_future = build_nonce(&secret, (now + NONCE_MAX_CLOCK_SKEW_SECS + 1) as u32, 42);
+        assert!(validate_nonce_at(far_future.as_bytes(), &secret, timeout, now).is_err());
+
+        let forged_future =
+            build_nonce(&NonceSecret::from_str("other-secret"), (now + 1) as u32, 42);
+        assert!(validate_nonce_at(forged_future.as_bytes(), &secret, timeout, now).is_err());
+
+        let expired = build_nonce(&secret, (now - timeout.as_secs() as i64) as u32, 42);
+        assert!(!validate_nonce_at(expired.as_bytes(), &secret, timeout, now).unwrap());
+    }
+
+    #[test]
+    fn test_nonce_secret_default_is_random_and_empty_rejected() {
+        let a = NonceSecret::random();
+        let b = NonceSecret::random();
+        assert_ne!(a, b);
+        let mut auth = AccessControl::new(&["user:pass@/:rw"]).unwrap();
+        assert!(auth.set_nonce_secret("").is_err());
+        assert!(auth.set_nonce_secret("   ").is_err());
+    }
+}

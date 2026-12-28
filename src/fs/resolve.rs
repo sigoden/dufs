@@ -169,3 +169,95 @@ pub(crate) async fn has_unusable_ancestor(path: &Path) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_resolve_target_rel() {
+        use assert_fs::prelude::*;
+        use std::os::unix::fs::symlink;
+
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("public/locked/secret.txt")
+            .write_str("x")
+            .unwrap();
+        dir.child("private/secret.txt").write_str("x").unwrap();
+        dir.child("deep/inner").create_dir_all().unwrap();
+        let outside = assert_fs::TempDir::new().unwrap();
+        outside.child("secret.txt").write_str("x").unwrap();
+        symlink("locked", dir.path().join("public/linkdir")).unwrap();
+        symlink("locked/secret.txt", dir.path().join("public/linkfile")).unwrap();
+        symlink("locked/notyet.txt", dir.path().join("public/dangling")).unwrap();
+        symlink("../private/secret.txt", dir.path().join("public/inside")).unwrap();
+        symlink(outside.path(), dir.path().join("public/escape")).unwrap();
+        // A dangling link whose target text traverses another link must resolve
+        // through that link instead of falling back to the link text.
+        symlink("../private", dir.path().join("public/aliasdir")).unwrap();
+        symlink(
+            "aliasdir/notyet.txt",
+            dir.path().join("public/deep-dangling"),
+        )
+        .unwrap();
+        symlink(
+            "escape/notyet.txt",
+            dir.path().join("public/escape-dangling"),
+        )
+        .unwrap();
+        // `..` after a link is resolved against the link's target, not against
+        // the link text.
+        symlink("../deep/inner", dir.path().join("public/to-deep")).unwrap();
+        symlink(
+            "to-deep/../missing.txt",
+            dir.path().join("public/dotdot-dangling"),
+        )
+        .unwrap();
+        // A link loop cannot be resolved and must not be authorized.
+        symlink("loop-b", dir.path().join("public/loop-a")).unwrap();
+        symlink("loop-a", dir.path().join("public/loop-b")).unwrap();
+        let root = tokio::fs::canonicalize(dir.path()).await.unwrap();
+
+        let cases = [
+            (
+                "public/linkdir",
+                ResolvedTarget::Inside("public/locked".into()),
+            ),
+            (
+                "public/linkfile",
+                ResolvedTarget::Inside("public/locked/secret.txt".into()),
+            ),
+            (
+                "public/dangling",
+                ResolvedTarget::Inside("public/locked/notyet.txt".into()),
+            ),
+            (
+                "public/deep-dangling",
+                ResolvedTarget::Inside("private/notyet.txt".into()),
+            ),
+            (
+                "public/dotdot-dangling",
+                ResolvedTarget::Inside("deep/missing.txt".into()),
+            ),
+            ("public/escape-dangling", ResolvedTarget::Outside),
+            (
+                "public/inside",
+                ResolvedTarget::Inside("private/secret.txt".into()),
+            ),
+            (
+                "public/new.txt",
+                ResolvedTarget::Inside("public/new.txt".into()),
+            ),
+            (
+                "public/missing/deep.txt",
+                ResolvedTarget::Inside("public/missing/deep.txt".into()),
+            ),
+            ("public/escape", ResolvedTarget::Outside),
+            ("public/loop-a", ResolvedTarget::Unresolved),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(resolve_target_rel(path, &root).await, expected, "{path}");
+        }
+    }
+}
