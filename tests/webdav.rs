@@ -69,7 +69,7 @@ fn propfind_dir_depth2(server: TestServer) -> Result<(), Error> {
         .send()?;
     assert_eq!(resp.status(), 400);
     let body = resp.text()?;
-    assert_eq!(body, "Invalid depth: only 0 and 1 are allowed.");
+    assert_eq!(body, "Invalid depth: expected 0, 1, or infinity.");
     Ok(())
 }
 
@@ -174,19 +174,27 @@ fn propfind_getetag_if_match(#[with(&["-A"])] server: TestServer) -> Result<(), 
 
 #[rstest]
 fn proppatch_file(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"PROPPATCH", format!("{}test.html", server.url())).send()?;
+    let resp = fetch!(b"PROPPATCH", format!("{}test.html", server.url()))
+        .body(r#"<D:propertyupdate xmlns:D="DAV:" xmlns:X="urn:test"><D:set><D:prop><X:title>New</X:title></D:prop></D:set></D:propertyupdate>"#)
+        .send()?;
     assert_eq!(resp.status(), 207);
     let body = resp.text()?;
     assert!(body.contains("<D:href>/test.html</D:href>"));
+    assert!(body.contains("title"));
+    assert!(body.contains("403 Forbidden"));
     Ok(())
 }
 
 #[rstest]
 fn proppatch_dir(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"PROPPATCH", format!("{}dir1", server.url())).send()?;
+    let resp = fetch!(b"PROPPATCH", format!("{}dir1", server.url()))
+        .body(r#"<D:propertyupdate xmlns:D="DAV:"><D:remove><D:prop><D:displayname/></D:prop></D:remove></D:propertyupdate>"#)
+        .send()?;
     assert_eq!(resp.status(), 207);
     let body = resp.text()?;
     assert!(body.contains("<D:href>/dir1</D:href>"));
+    assert!(body.contains("displayname"));
+    assert!(body.contains("403 Forbidden"));
     Ok(())
 }
 
@@ -649,11 +657,10 @@ fn move_overwrite_nonempty_directory(#[with(&["-A"])] server: TestServer) -> Res
         .header("Destination", format!("{}dest-dir", server.url()))
         .header("Overwrite", "T")
         .send()?;
-    assert_eq!(resp.status(), 409);
-    assert_eq!(resp.headers().get("x-dufs-error-code").unwrap(), "conflict");
-    assert_eq!(resp.text()?, "Conflict: destination directory is not empty");
-    assert_eq!(std::fs::read(src.join("src.txt"))?, b"source");
-    assert_eq!(std::fs::read(dest.join("dest.txt"))?, b"destination");
+    assert_eq!(resp.status(), 204);
+    assert_eq!(std::fs::read(dest.join("src.txt"))?, b"source");
+    assert!(!dest.join("dest.txt").exists());
+    assert!(!src.exists());
     Ok(())
 }
 
@@ -711,32 +718,16 @@ fn move_file_404(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
 }
 
 #[rstest]
-fn lock_file(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+fn lock_not_supported(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     let resp = fetch!(b"LOCK", format!("{}test.html", server.url())).send()?;
-    assert_eq!(resp.status(), 200);
-    let body = resp.text()?;
-    assert!(body.contains("<D:href>/test.html</D:href>"));
+    assert_eq!(resp.status(), 501);
     Ok(())
 }
 
 #[rstest]
-fn lock_file_404(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"LOCK", format!("{}404", server.url())).send()?;
-    assert_eq!(resp.status(), 404);
-    Ok(())
-}
-
-#[rstest]
-fn unlock_file(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"LOCK", format!("{}test.html", server.url())).send()?;
-    assert_eq!(resp.status(), 200);
-    Ok(())
-}
-
-#[rstest]
-fn unlock_file_404(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"LOCK", format!("{}404", server.url())).send()?;
-    assert_eq!(resp.status(), 404);
+fn unlock_not_supported(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    let resp = fetch!(b"UNLOCK", format!("{}test.html", server.url())).send()?;
+    assert_eq!(resp.status(), 501);
     Ok(())
 }
 
@@ -986,5 +977,494 @@ fn patch_if_match(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     assert_eq!(resp.status(), 204);
     let resp = reqwest::blocking::get(&url)?;
     assert_eq!(resp.text()?, "changed test.txt");
+    Ok(())
+}
+
+#[rstest]
+fn propfind_named_properties_and_missing_propstat(server: TestServer) -> Result<(), Error> {
+    let body = r#"<D:propfind xmlns:D="DAV:"><D:prop><D:displayname/><D:getcontentlength/><D:missing/></D:prop></D:propfind>"#;
+    let resp = fetch!(b"PROPFIND", format!("{}test.html", server.url()))
+        .header("Depth", "0")
+        .body(body)
+        .send()?;
+    assert_eq!(resp.status(), 207);
+    let text = resp.text()?;
+    assert!(text.contains("<D:displayname>test.html</D:displayname>"));
+    assert!(text.contains("<D:getcontentlength>"));
+    assert!(text.contains("<D:missing/>"));
+    assert!(text.contains("HTTP/1.1 404 Not Found"));
+    assert!(!text.contains("getlastmodified"));
+    Ok(())
+}
+
+#[rstest]
+fn propfind_propname_and_empty_body(server: TestServer) -> Result<(), Error> {
+    let body = r#"<D:propfind xmlns:D="DAV:"><D:propname/></D:propfind>"#;
+    let resp = fetch!(b"PROPFIND", format!("{}test.html", server.url()))
+        .header("Depth", "0")
+        .body(body)
+        .send()?;
+    assert_eq!(resp.status(), 207);
+    let text = resp.text()?;
+    assert!(text.contains("<D:displayname/>"));
+    assert!(text.contains("<D:getcontentlength/>"));
+    assert!(!text.contains("<D:displayname>test.html</D:displayname>"));
+
+    let resp = fetch!(b"PROPFIND", format!("{}test.html", server.url()))
+        .header("Depth", "0")
+        .send()?;
+    assert_eq!(resp.status(), 207);
+    assert!(resp
+        .text()?
+        .contains("<D:displayname>test.html</D:displayname>"));
+    Ok(())
+}
+
+#[rstest]
+fn propfind_invalid_xml(server: TestServer) -> Result<(), Error> {
+    let resp = fetch!(b"PROPFIND", format!("{}test.html", server.url()))
+        .header("Depth", "0")
+        .body("<D:propfind")
+        .send()?;
+    assert_eq!(resp.status(), 400);
+    Ok(())
+}
+
+#[rstest]
+fn propfind_ignores_depth_on_file(server: TestServer) -> Result<(), Error> {
+    let resp = fetch!(b"PROPFIND", format!("{}test.html", server.url()))
+        .header("Depth", "2")
+        .send()?;
+    assert_eq!(resp.status(), 207);
+    Ok(())
+}
+
+#[rstest]
+fn propfind_missing_depth_dir_defaults_to_depth_one(server: TestServer) -> Result<(), Error> {
+    std::fs::create_dir(server.path().join("dir1/nested"))?;
+    std::fs::write(server.path().join("dir1/nested/deep.txt"), "deep")?;
+
+    let resp = fetch!(b"PROPFIND", format!("{}dir1", server.url())).send()?;
+    assert_eq!(resp.status(), 207);
+    let body = resp.text()?;
+    assert!(body.contains("<D:href>/dir1/</D:href>"));
+    assert!(body.contains("<D:href>/dir1/nested/</D:href>"));
+    assert!(!body.contains("<D:href>/dir1/nested/deep.txt</D:href>"));
+    Ok(())
+}
+
+#[rstest]
+fn propfind_rejects_unknown_or_empty_xml_directives(server: TestServer) -> Result<(), Error> {
+    for body in [
+        r#"<D:propfind xmlns:D="DAV:"><E:expired-props xmlns:E="urn:test"/></D:propfind>"#,
+        r#"<D:propfind xmlns:D="DAV:"/>"#,
+        r#"<D:propfind xmlns:D="DAV:"><D:propname><D:displayname/></D:propname></D:propfind>"#,
+        r#"<D:propfind xmlns:D="DAV:"><D:allprop/><D:prop><D:displayname/></D:prop></D:propfind>"#,
+    ] {
+        let resp = fetch!(b"PROPFIND", format!("{}test.html", server.url()))
+            .header("Depth", "0")
+            .body(body)
+            .send()?;
+        assert_eq!(resp.status(), 400, "body: {body}");
+    }
+    Ok(())
+}
+
+#[rstest]
+fn webdav_methods_reject_unhandled_bodies(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let resp = fetch!(b"MKCOL", format!("{}body-dir", server.url()))
+        .body("ignored")
+        .send()?;
+    assert_eq!(resp.status(), 415);
+    assert!(!server.path().join("body-dir").exists());
+
+    let resp = fetch!(b"DELETE", format!("{}test.txt", server.url()))
+        .body("ignored")
+        .send()?;
+    assert_eq!(resp.status(), 415);
+    assert!(server.path().join("test.txt").exists());
+
+    let resp = fetch!(b"COPY", format!("{}test.txt", server.url()))
+        .header("Destination", format!("{}copied.txt", server.url()))
+        .body("ignored")
+        .send()?;
+    assert_eq!(resp.status(), 415);
+    assert!(!server.path().join("copied.txt").exists());
+
+    let resp = fetch!(b"MOVE", format!("{}test.txt", server.url()))
+        .header("Destination", format!("{}moved.txt", server.url()))
+        .body("ignored")
+        .send()?;
+    assert_eq!(resp.status(), 415);
+    assert!(server.path().join("test.txt").exists());
+    assert!(!server.path().join("moved.txt").exists());
+    Ok(())
+}
+
+#[rstest]
+fn webdav_does_not_create_missing_parents(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let resp = fetch!(b"MKCOL", format!("{}missing/child", server.url())).send()?;
+    assert_eq!(resp.status(), 409);
+    assert!(!server.path().join("missing").exists());
+
+    let resp = fetch!(b"COPY", format!("{}test.txt", server.url()))
+        .header("Destination", format!("{}missing/copied.txt", server.url()))
+        .send()?;
+    assert_eq!(resp.status(), 409);
+    assert!(!server.path().join("missing").exists());
+
+    let resp = fetch!(b"MOVE", format!("{}test.txt", server.url()))
+        .header("Destination", format!("{}missing/moved.txt", server.url()))
+        .send()?;
+    assert_eq!(resp.status(), 409);
+    assert!(!server.path().join("missing").exists());
+    assert!(server.path().join("test.txt").exists());
+    Ok(())
+}
+
+#[rstest]
+fn copy_collection_recursively_and_depth0(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let src = server.path().join("src-coll");
+    std::fs::create_dir_all(src.join("nested"))?;
+    std::fs::write(src.join("a.txt"), "a")?;
+    std::fs::write(src.join("nested/b.txt"), "b")?;
+
+    let resp = fetch!(b"COPY", format!("{}src-coll", server.url()))
+        .header("Destination", format!("{}copy-coll", server.url()))
+        .send()?;
+    assert_eq!(resp.status(), 201);
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("copy-coll/a.txt"))?,
+        "a"
+    );
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("copy-coll/nested/b.txt"))?,
+        "b"
+    );
+
+    let resp = fetch!(b"COPY", format!("{}src-coll", server.url()))
+        .header("Destination", format!("{}shell", server.url()))
+        .header("Depth", "0")
+        .send()?;
+    assert_eq!(resp.status(), 201);
+    assert!(server.path().join("shell").is_dir());
+    assert!(!server.path().join("shell/a.txt").exists());
+
+    let resp = fetch!(b"COPY", format!("{}src-coll", server.url()))
+        .header("Destination", format!("{}copy-coll", server.url()))
+        .header("Overwrite", "T")
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    assert!(!server.path().join("copy-coll/old.txt").exists());
+    Ok(())
+}
+
+#[rstest]
+fn proppatch_rejects_unexpected_xml_elements(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    for body in [
+        r#"<D:propertyupdate xmlns:D="DAV:"><E:unknown xmlns:E="urn:test"/></D:propertyupdate>"#,
+        r#"<D:propertyupdate xmlns:D="DAV:"><D:set><E:unknown xmlns:E="urn:test"/></D:set></D:propertyupdate>"#,
+        r#"<D:propertyupdate xmlns:D="DAV:"><D:remove><D:prop><E:unknown xmlns:E="urn:test"><X:nested/></E:unknown></D:prop></D:remove></D:propertyupdate>"#,
+    ] {
+        let resp = fetch!(b"PROPPATCH", format!("{}test.html", server.url()))
+            .body(body)
+            .send()?;
+        assert_eq!(resp.status(), 400, "body: {body}");
+    }
+    Ok(())
+}
+
+#[rstest]
+fn webdav_ignores_extension_elements_alongside_known_directives(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    // RFC 4918 §17 and Appendix A.4: unknown elements (and their children)
+    // must be ignored when a recognized directive is also present.
+    let body = r#"<D:propfind xmlns:D="DAV:" xmlns:E="urn:test"><D:propname/><E:leave-out>*boss*<E:nested>ignored</E:nested></E:leave-out></D:propfind>"#;
+    let resp = fetch!(b"PROPFIND", format!("{}test.html", server.url()))
+        .header("Depth", "0")
+        .body(body)
+        .send()?;
+    assert_eq!(resp.status(), 207);
+    let text = resp.text()?;
+    assert!(text.contains("<D:displayname/>"), "{text}");
+    assert!(!text.contains("ignored"), "{text}");
+
+    let body = r#"<D:propfind xmlns:D="DAV:" xmlns:E="urn:test"><E:expired-props><E:nested>ignored</E:nested></E:expired-props><D:allprop/></D:propfind>"#;
+    let resp = fetch!(b"PROPFIND", format!("{}test.html", server.url()))
+        .header("Depth", "0")
+        .body(body)
+        .send()?;
+    assert_eq!(resp.status(), 207);
+    let text = resp.text()?;
+    assert!(
+        text.contains("<D:displayname>test.html</D:displayname>"),
+        "{text}"
+    );
+    assert!(!text.contains("ignored"), "{text}");
+
+    let body = r#"<D:propertyupdate xmlns:D="DAV:" xmlns:E="urn:test" xmlns:X="urn:test"><D:set><E:ext><E:nested>ignored</E:nested></E:ext><D:prop><X:title>New</X:title></D:prop></D:set><E:unknown>ignored</E:unknown></D:propertyupdate>"#;
+    let resp = fetch!(b"PROPPATCH", format!("{}test.html", server.url()))
+        .body(body)
+        .send()?;
+    assert_eq!(resp.status(), 207);
+    let text = resp.text()?;
+    assert!(text.contains("title"), "{text}");
+    assert!(text.contains("HTTP/1.1 403 Forbidden"), "{text}");
+    assert!(!text.contains("ignored"), "{text}");
+    Ok(())
+}
+
+#[rstest]
+fn copy_collection_rejects_depth_one(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    let resp = fetch!(b"COPY", format!("{}dir1", server.url()))
+        .header("Destination", format!("{}copied", server.url()))
+        .header("Depth", "1")
+        .send()?;
+    assert_eq!(resp.status(), 400);
+    assert_eq!(resp.text()?, "Invalid depth: expected 0 or infinity.");
+    Ok(())
+}
+
+#[rstest]
+fn proppatch_requires_xml_and_reports_requested_properties(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let resp = fetch!(b"PROPPATCH", format!("{}test.html", server.url())).send()?;
+    assert_eq!(resp.status(), 400);
+    let resp = fetch!(b"PROPPATCH", format!("{}test.html", server.url()))
+        .body("<not-xml")
+        .send()?;
+    assert_eq!(resp.status(), 400);
+
+    let body = r#"<D:propertyupdate xmlns:D="DAV:" xmlns:X="urn:test"><D:set><D:prop><X:title>New</X:title></D:prop></D:set><D:remove><D:prop><D:displayname/></D:prop></D:remove></D:propertyupdate>"#;
+    let resp = fetch!(b"PROPPATCH", format!("{}test.html", server.url()))
+        .body(body)
+        .send()?;
+    assert_eq!(resp.status(), 207);
+    let text = resp.text()?;
+    assert!(text.contains("title"));
+    assert!(text.contains("<D:displayname/>"));
+    assert!(text.contains("HTTP/1.1 403 Forbidden"));
+    Ok(())
+}
+
+#[rstest]
+fn proppatch_escapes_href(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    std::fs::write(server.path().join("a&b.txt"), "data")?;
+    let url = format!("{}a&b.txt", server.url());
+    let body = r#"<D:propertyupdate xmlns:D="DAV:"><D:set><D:prop><D:displayname>x</D:displayname></D:prop></D:set></D:propertyupdate>"#;
+    let resp = fetch!(b"PROPPATCH", &url).body(body).send()?;
+    assert_eq!(resp.status(), 207);
+    let text = resp.text()?;
+    assert!(text.contains("<D:href>/a&amp;b.txt</D:href>"));
+    assert!(!text.contains("<D:href>/a&b.txt</D:href>"));
+    Ok(())
+}
+
+#[rstest]
+fn if_header_etags_and_state_tokens(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    let url = format!("{}test.txt", server.url());
+    let etag = file_etag(&server, "test.txt")?;
+
+    let resp = fetch!(b"PUT", &url)
+        .header("If", format!("([{etag}])"))
+        .body("changed")
+        .send()?;
+    assert_eq!(resp.status(), 204);
+
+    let resp = fetch!(b"PUT", &url)
+        .header("If", "([\"stale\"])")
+        .body("bad")
+        .send()?;
+    assert_eq!(resp.status(), 412);
+
+    let resp = fetch!(b"PUT", &url)
+        .header("If", "(<opaquelocktoken:missing>)")
+        .body("bad")
+        .send()?;
+    assert_eq!(resp.status(), 412);
+
+    let resp = fetch!(b"PUT", &url)
+        .header("If", "(Not <opaquelocktoken:missing>)")
+        .body("allowed")
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    assert_eq!(reqwest::blocking::get(&url)?.text()?, "allowed");
+
+    let resp = fetch!(b"PUT", &url)
+        .header("If", "(not <opaquelocktoken:missing>)")
+        .body("allowed-lowercase")
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    assert_eq!(reqwest::blocking::get(&url)?.text()?, "allowed-lowercase");
+
+    let etag = file_etag(&server, "test.txt")?;
+    let tagged = format!("<{url}> ([{etag}])");
+    let resp = fetch!(b"PUT", &url)
+        .header("If", tagged)
+        .body("tagged")
+        .send()?;
+    assert_eq!(resp.status(), 204);
+
+    let resp = fetch!(b"PUT", &url).header("If", "([").body("bad").send()?;
+    assert_eq!(resp.status(), 400);
+
+    // `]` is legal inside a quoted ETag opaque-tag; a valid but non-matching
+    // condition must yield 412, not a 400 parse error.
+    for condition in [r#"(["a]b"])"#, r#"([W/"a]b"])"#] {
+        let resp = fetch!(b"PUT", &url)
+            .header("If", condition)
+            .body("bad")
+            .send()?;
+        assert_eq!(resp.status(), 412, "condition: {condition}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[rstest]
+fn if_header_tagged_etag_cannot_probe_outside_root_symlinks(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    use std::os::unix::fs::MetadataExt;
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let outside =
+        std::env::temp_dir().join(format!("dufs-outside-{}-{unique}", std::process::id()));
+    std::fs::write(&outside, "outside secret")?;
+    std::os::unix::fs::symlink(&outside, server.path().join("outside-link"))?;
+
+    let meta = std::fs::metadata(&outside)?;
+    let timestamp = meta
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let etag = format!(
+        r#""{timestamp}-{}-{:x}-{:x}""#,
+        meta.len(),
+        meta.dev(),
+        meta.ino()
+    );
+
+    let resp = fetch!(b"GET", format!("{}outside-link", server.url())).send()?;
+    assert_eq!(resp.status(), 404);
+
+    let resp = fetch!(b"PUT", format!("{}test.txt", server.url()))
+        .header("If", format!("</outside-link> ([{etag}])"))
+        .body("bad")
+        .send()?;
+    assert_eq!(resp.status(), 412);
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("test.txt"))?,
+        "This is test.txt"
+    );
+
+    let _ = std::fs::remove_file(outside);
+    Ok(())
+}
+
+#[rstest]
+fn propfind_and_proppatch_reject_property_values(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let url = format!("{}test.html", server.url());
+    for body in [
+        r#"<D:propfind xmlns:D="DAV:"><D:prop><D:displayname>value</D:displayname></D:prop></D:propfind>"#,
+        r#"<D:propfind xmlns:D="DAV:"><D:allprop/><D:include><D:displayname>value</D:displayname></D:include></D:propfind>"#,
+    ] {
+        let resp = fetch!(b"PROPFIND", &url)
+            .header("Depth", "0")
+            .body(body)
+            .send()?;
+        assert_eq!(resp.status(), 400, "body: {body}");
+    }
+
+    let body = r#"<D:propertyupdate xmlns:D="DAV:"><D:remove><D:prop><D:displayname>value</D:displayname></D:prop></D:remove></D:propertyupdate>"#;
+    let resp = fetch!(b"PROPPATCH", &url).body(body).send()?;
+    assert_eq!(resp.status(), 400);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[rstest]
+fn options_symlink_dir_does_not_advertise_copy(server: TestServer) -> Result<(), Error> {
+    std::fs::create_dir(server.path().join("real-dir"))?;
+    std::os::unix::fs::symlink("real-dir", server.path().join("dirlink"))?;
+
+    let resp = fetch!(b"OPTIONS", format!("{}dirlink", server.url())).send()?;
+    assert_eq!(resp.status(), 200);
+    let allow = resp.headers().get("allow").unwrap().to_str()?;
+    assert!(!allow.split(',').any(|method| method == "COPY"), "{allow}");
+    assert!(allow.split(',').any(|method| method == "PROPFIND"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[rstest]
+fn copy_collection_child_failure_returns_multistatus(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let src = server.path().join("src-fail");
+    std::fs::create_dir_all(src.join("nested"))?;
+    std::fs::write(src.join("ok.txt"), "ok")?;
+    let blocked = src.join("nested/secret.txt");
+    std::fs::write(&blocked, "secret")?;
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000))?;
+    if std::fs::File::open(&blocked).is_ok() {
+        // Privileged test runners ignore chmod; skip the unreadable-file case.
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o644))?;
+        return Ok(());
+    }
+
+    let resp = fetch!(b"COPY", format!("{}src-fail", server.url()))
+        .header("Destination", format!("{}dest-fail", server.url()))
+        .send()?;
+    assert_eq!(resp.status(), 207);
+    let body = resp.text()?;
+    assert!(
+        body.contains("<D:href>/dest-fail/nested/secret.txt</D:href>"),
+        "{body}"
+    );
+    assert!(body.contains("HTTP/1.1 403 Forbidden"), "{body}");
+    assert!(!server.path().join("dest-fail").exists());
+
+    // Overwrite T removes the existing destination before copying and reports
+    // the logical destination URL without creating temporary siblings.
+    let dest = server.path().join("dest-fail");
+    std::fs::create_dir(&dest)?;
+    std::fs::write(dest.join("old.txt"), "old")?;
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000))?;
+    let resp = fetch!(b"COPY", format!("{}src-fail", server.url()))
+        .header("Destination", format!("{}dest-fail", server.url()))
+        .header("Overwrite", "T")
+        .send()?;
+    assert_eq!(resp.status(), 207);
+    let body = resp.text()?;
+    assert!(
+        body.contains("<D:href>/dest-fail/nested/secret.txt</D:href>"),
+        "{body}"
+    );
+    assert!(!body.contains(".dufs-tmp-"), "{body}");
+    assert!(!dest.exists());
+    assert!(!std::fs::read_dir(server.path())?.any(|entry| entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".dufs-tmp-")));
+
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o644))?;
     Ok(())
 }

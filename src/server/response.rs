@@ -3,11 +3,11 @@ use super::*;
 /// Request headers understood by the server, including WebDAV and conditional
 /// request headers. `Authorization` must be listed explicitly: the Fetch
 /// wildcard does not cover it.
-const CORS_ALLOW_HEADERS: &str = "Authorization,Content-Type,Content-Range,Range,If-Match,If-None-Match,If-Modified-Since,If-Unmodified-Since,If-Range,If,Lock-Token,Depth,Destination,Overwrite,Timeout,X-Update-Range";
+const CORS_ALLOW_HEADERS: &str = "Authorization,Content-Type,Content-Range,Range,If-Match,If-None-Match,If-Modified-Since,If-Unmodified-Since,If-Range,If,Depth,Destination,Overwrite,X-Update-Range";
 
 /// Response headers useful to cross-origin API clients, including WebDAV
 /// metadata, error details, and authentication challenges.
-const CORS_EXPOSE_HEADERS: &str = "Accept-Ranges,Allow,Content-Disposition,Content-Range,DAV,ETag,Last-Modified,Lock-Token,Location,WWW-Authenticate,X-Dufs-Destination-Entry-Is-Dir,X-Dufs-Destination-Is-Dir,X-Dufs-Error-Code,X-Dufs-Search-Truncated";
+const CORS_EXPOSE_HEADERS: &str = "Accept-Ranges,Allow,Content-Disposition,Content-Range,DAV,ETag,Last-Modified,Location,WWW-Authenticate,X-Dufs-Destination-Entry-Is-Dir,X-Dufs-Destination-Is-Dir,X-Dufs-Error-Code,X-Dufs-Search-Truncated";
 
 pub(crate) fn add_cors(res: &mut Response) {
     // A wildcard origin cannot be combined with credentialed requests, so the
@@ -58,6 +58,34 @@ pub(crate) fn status_no_content(res: &mut Response) {
     *res.status_mut() = StatusCode::NO_CONTENT;
 }
 
+pub(crate) fn status_unsupported_media_type(res: &mut Response) {
+    *res.status_mut() = StatusCode::UNSUPPORTED_MEDIA_TYPE;
+    res.headers_mut()
+        .typed_insert(ContentType::from(mime_guess::mime::TEXT_PLAIN_UTF_8));
+    *res.body_mut() = body_full("Unsupported Media Type");
+}
+
+pub(crate) fn status_bad_request(res: &mut Response, message: impl Into<String>) {
+    *res.status_mut() = StatusCode::BAD_REQUEST;
+    res.headers_mut()
+        .typed_insert(ContentType::from(mime_guess::mime::TEXT_PLAIN_UTF_8));
+    *res.body_mut() = body_full(message.into());
+}
+
+pub(crate) fn status_payload_too_large(res: &mut Response) {
+    *res.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
+    res.headers_mut()
+        .typed_insert(ContentType::from(mime_guess::mime::TEXT_PLAIN_UTF_8));
+    *res.body_mut() = body_full("Request body is too large");
+}
+
+pub(crate) fn status_forbidden_message(res: &mut Response, message: impl Into<String>) {
+    *res.status_mut() = StatusCode::FORBIDDEN;
+    res.headers_mut()
+        .typed_insert(ContentType::from(mime_guess::mime::TEXT_PLAIN_UTF_8));
+    *res.body_mut() = body_full(message.into());
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Disposition {
     Inline,
@@ -102,7 +130,7 @@ pub(crate) fn set_content_disposition(
 /// Full list of methods dufs implements, used when the target's permissions
 /// are not known (e.g., 401 responses).
 pub(crate) const ALLOW_METHODS: &str =
-    "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,MKCOL,COPY,PROPPATCH,DELETE,MOVE,LOCK,UNLOCK";
+    "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,MKCOL,COPY,PROPPATCH,DELETE,MOVE";
 
 /// Whether a resource is a directory or file, exists as a directory entry,
 /// and resolves to an existing target. A dangling symlink exists as an entry
@@ -111,6 +139,9 @@ pub(crate) const ALLOW_METHODS: &str =
 pub(crate) struct AllowTarget {
     pub(crate) is_dir: bool,
     pub(crate) is_file: bool,
+    /// A link entry whose target is a directory. COPY acts on the link entry
+    /// and refuses to copy through it, so Allow must not advertise COPY.
+    pub(crate) is_symlink_dir: bool,
     pub(crate) entry_miss: bool,
     pub(crate) target_miss: bool,
 }
@@ -128,6 +159,7 @@ pub(crate) fn allow_methods(
     let AllowTarget {
         is_dir,
         is_file,
+        is_symlink_dir,
         entry_miss,
         target_miss,
     } = target;
@@ -147,7 +179,7 @@ pub(crate) fn allow_methods(
             if entry_miss {
                 methods.push("MKCOL");
             }
-            if is_file {
+            if is_file || (is_dir && !is_symlink_dir) {
                 methods.push("COPY");
             }
             if !target_miss {
@@ -159,12 +191,6 @@ pub(crate) fn allow_methods(
             if allow_upload {
                 methods.push("MOVE");
             }
-        }
-        if is_file {
-            methods.push("LOCK");
-        }
-        if !target_miss {
-            methods.push("UNLOCK");
         }
     }
     HeaderValue::from_str(&methods.join(",")).unwrap()
@@ -188,7 +214,7 @@ pub(crate) fn set_webdav_headers(res: &mut Response, allow: Option<HeaderValue>)
         allow.unwrap_or_else(|| HeaderValue::from_static(ALLOW_METHODS)),
     );
     res.headers_mut()
-        .insert("DAV", HeaderValue::from_static("1, 2, 3"));
+        .insert("DAV", HeaderValue::from_static("1, 3"));
 }
 
 const SNIFF_LEN: usize = 1024;
@@ -266,18 +292,28 @@ mod tests {
         let file = AllowTarget {
             is_dir: false,
             is_file: true,
+            is_symlink_dir: false,
             entry_miss: false,
             target_miss: false,
         };
         let dir = AllowTarget {
             is_dir: true,
             is_file: false,
+            is_symlink_dir: false,
+            entry_miss: false,
+            target_miss: false,
+        };
+        let symlink_dir = AllowTarget {
+            is_dir: true,
+            is_file: false,
+            is_symlink_dir: true,
             entry_miss: false,
             target_miss: false,
         };
         let missing = AllowTarget {
             is_dir: false,
             is_file: false,
+            is_symlink_dir: false,
             entry_miss: true,
             target_miss: true,
         };
@@ -288,25 +324,31 @@ mod tests {
         let delete_only = allow_methods(AccessPerm::ReadWrite, false, true, file);
         assert_eq!(
             delete_only,
-            "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,DELETE,LOCK,UNLOCK"
+            "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,DELETE"
         );
 
         let upload_only = allow_methods(AccessPerm::ReadWrite, true, false, file);
         assert_eq!(
             upload_only,
-            "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,LOCK,UNLOCK"
+            "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH"
         );
 
         let full_file = allow_methods(AccessPerm::ReadWrite, true, true, file);
         assert_eq!(
             full_file,
-            "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,DELETE,MOVE,LOCK,UNLOCK"
+            "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,DELETE,MOVE"
         );
 
         let full_dir = allow_methods(AccessPerm::ReadWrite, true, true, dir);
         assert_eq!(
             full_dir,
-            "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PROPPATCH,DELETE,MOVE,UNLOCK"
+            "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,COPY,PROPPATCH,DELETE,MOVE"
+        );
+
+        let full_symlink_dir = allow_methods(AccessPerm::ReadWrite, true, true, symlink_dir);
+        assert_eq!(
+            full_symlink_dir,
+            "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PROPPATCH,DELETE,MOVE"
         );
 
         let full_missing = allow_methods(AccessPerm::ReadWrite, true, true, missing);
@@ -324,7 +366,7 @@ mod tests {
         let allowed = allow_without(&HeaderValue::from_static(ALLOW_METHODS), "MKCOL");
         assert_eq!(
             allowed,
-            "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,DELETE,MOVE,LOCK,UNLOCK"
+            "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,DELETE,MOVE"
         );
     }
 

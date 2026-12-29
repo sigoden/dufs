@@ -17,15 +17,15 @@ fn cors(#[with(&["--enable-cors"])] server: TestServer) -> Result<(), Error> {
         .is_none());
     assert_eq!(
         resp.headers().get("access-control-allow-methods").unwrap(),
-        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,MKCOL,COPY,PROPPATCH,DELETE,MOVE,LOCK,UNLOCK"
+        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,MKCOL,COPY,PROPPATCH,DELETE,MOVE"
     );
     assert_eq!(
         resp.headers().get("access-control-allow-headers").unwrap(),
-        "Authorization,Content-Type,Content-Range,Range,If-Match,If-None-Match,If-Modified-Since,If-Unmodified-Since,If-Range,If,Lock-Token,Depth,Destination,Overwrite,Timeout,X-Update-Range"
+        "Authorization,Content-Type,Content-Range,Range,If-Match,If-None-Match,If-Modified-Since,If-Unmodified-Since,If-Range,If,Depth,Destination,Overwrite,X-Update-Range"
     );
     assert_eq!(
         resp.headers().get("access-control-expose-headers").unwrap(),
-        "Accept-Ranges,Allow,Content-Disposition,Content-Range,DAV,ETag,Last-Modified,Lock-Token,Location,WWW-Authenticate,X-Dufs-Destination-Entry-Is-Dir,X-Dufs-Destination-Is-Dir,X-Dufs-Error-Code,X-Dufs-Search-Truncated"
+        "Accept-Ranges,Allow,Content-Disposition,Content-Range,DAV,ETag,Last-Modified,Location,WWW-Authenticate,X-Dufs-Destination-Entry-Is-Dir,X-Dufs-Destination-Is-Dir,X-Dufs-Error-Code,X-Dufs-Search-Truncated"
     );
     Ok(())
 }

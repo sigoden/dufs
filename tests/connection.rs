@@ -326,3 +326,43 @@ fn failed_put_sets_connection_close(#[with(&["-A"])] server: TestServer) -> Resu
     assert_connection_close(&headers);
     Ok(())
 }
+
+#[rstest]
+fn empty_chunked_body_is_allowed_for_delete(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let (mut stream, mut reader) = connect_raw(&server)?;
+    let head = format!(
+        "DELETE /test.txt HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        server.port()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.flush()?;
+
+    let (status, _) = utils::read_http_response_head(&mut reader)?;
+    assert_eq!(status, 204);
+    assert!(!server.path().join("test.txt").exists());
+    Ok(())
+}
+
+#[rstest]
+fn rejected_dav_body_sets_connection_close(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let (mut stream, mut reader) = connect_raw(&server)?;
+    let body = vec![b'x'; 128 * 1024];
+    let head = format!(
+        "DELETE /test.txt HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: {}\r\n\r\n",
+        server.port(),
+        body.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(&body)?;
+    stream.flush()?;
+
+    let (status, headers) = utils::read_http_response_head(&mut reader)?;
+    assert_eq!(status, 415);
+    assert_connection_close(&headers);
+    assert!(server.path().join("test.txt").exists());
+    Ok(())
+}

@@ -297,7 +297,7 @@ fn auth_options_allow_reflects_authenticated_permission(
     assert_eq!(resp.status(), 200);
     assert_eq!(
         resp.headers().get("allow").unwrap(),
-        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,DELETE,MOVE,LOCK,UNLOCK"
+        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,DELETE,MOVE"
     );
     Ok(())
 }
@@ -311,7 +311,7 @@ fn auth_anonymous_options_allow_reflects_permission(
     assert_eq!(resp.status(), 200);
     assert_eq!(
         resp.headers().get("allow").unwrap(),
-        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,DELETE,MOVE,LOCK,UNLOCK"
+        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,DELETE,MOVE"
     );
     Ok(())
 }
@@ -1407,6 +1407,7 @@ fn move_destination_allowed_without_restricted_descendant(
 ) -> Result<(), Error> {
     std::fs::create_dir_all(server.path().join("stage/shared"))?;
     std::fs::write(server.path().join("stage/shared/file.txt"), "ok")?;
+    std::fs::create_dir_all(server.path().join("team"))?;
 
     let resp = fetch!(b"MOVE", format!("{}stage", server.url()))
         .basic_auth("user", Some("pass"))

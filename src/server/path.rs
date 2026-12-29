@@ -123,7 +123,9 @@ impl Server {
             DufsErrorCode::Forbidden.respond(res);
             return None;
         };
-        if req.method().as_str() == "MOVE" && Self::has_restricted_descendant(&access_paths) {
+        if matches!(req.method().as_str(), "MOVE" | "COPY")
+            && Self::has_restricted_descendant(&access_paths)
+        {
             DufsErrorCode::ReadonlyDescendant.respond(res);
             return None;
         }

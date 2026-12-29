@@ -638,9 +638,9 @@ fn options_dir(server: TestServer) -> Result<(), Error> {
     assert_eq!(resp.status(), 200);
     assert_eq!(
         resp.headers().get("allow").unwrap(),
-        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,LOCK,UNLOCK"
+        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT"
     );
-    assert_eq!(resp.headers().get("dav").unwrap(), "1, 2, 3");
+    assert_eq!(resp.headers().get("dav").unwrap(), "1, 3");
     Ok(())
 }
 
@@ -650,7 +650,7 @@ fn options_dir_readwrite(#[with(&["-A"])] server: TestServer) -> Result<(), Erro
     assert_eq!(resp.status(), 200);
     assert_eq!(
         resp.headers().get("allow").unwrap(),
-        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,DELETE,MOVE,LOCK,UNLOCK"
+        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,DELETE,MOVE"
     );
     Ok(())
 }
@@ -661,7 +661,7 @@ fn options_existing_directory_readwrite(#[with(&["-A"])] server: TestServer) -> 
     assert_eq!(resp.status(), 200);
     assert_eq!(
         resp.headers().get("allow").unwrap(),
-        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PROPPATCH,DELETE,MOVE,UNLOCK"
+        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,COPY,PROPPATCH,DELETE,MOVE"
     );
     Ok(())
 }

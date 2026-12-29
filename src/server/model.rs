@@ -65,51 +65,12 @@ impl PathItem {
         self.path_type.is_dir()
     }
 
-    pub fn to_dav_xml(&self, prefix: &str) -> String {
-        let mtime = Timestamp::from_millisecond(self.mtime as i64)
-            .ok()
-            .and_then(|v| DateTimePrinter::new().timestamp_to_rfc9110_string(&v).ok())
-            .unwrap_or_default();
+    pub fn dav_href(&self, prefix: &str) -> String {
         let mut href = encode_uri(&format!("{}{}", prefix, self.name));
         if self.is_dir() && !href.ends_with('/') {
             href.push('/');
         }
-        let displayname = escape_str_pcdata(self.base_name());
-        let etag = self
-            .etag
-            .as_deref()
-            .map(|etag| format!("<D:getetag>{}</D:getetag>\n", escape_str_pcdata(etag)))
-            .unwrap_or_default();
-        match self.path_type {
-            PathType::Dir | PathType::SymlinkDir => format!(
-                r#"<D:response>
-<D:href>{href}</D:href>
-<D:propstat>
-<D:prop>
-<D:displayname>{displayname}</D:displayname>
-<D:getlastmodified>{mtime}</D:getlastmodified>
-<D:resourcetype><D:collection/></D:resourcetype>
-</D:prop>
-<D:status>HTTP/1.1 200 OK</D:status>
-</D:propstat>
-</D:response>"#
-            ),
-            PathType::File | PathType::SymlinkFile => format!(
-                r#"<D:response>
-<D:href>{href}</D:href>
-<D:propstat>
-<D:prop>
-<D:displayname>{displayname}</D:displayname>
-{etag}<D:getcontentlength>{}</D:getcontentlength>
-<D:getlastmodified>{mtime}</D:getlastmodified>
-<D:resourcetype></D:resourcetype>
-</D:prop>
-<D:status>HTTP/1.1 200 OK</D:status>
-</D:propstat>
-</D:response>"#,
-                self.size
-            ),
-        }
+        escape_str_pcdata(&href).into_owned()
     }
 
     pub fn base_name(&self) -> &str {

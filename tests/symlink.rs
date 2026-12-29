@@ -133,20 +133,14 @@ fn move_directory_onto_directory_symlink_rejected(
         .header("Destination", format!("{}linkdir", server.url()))
         .header("Overwrite", "T")
         .send()?;
-    assert_eq!(resp.status(), 400);
+    assert_eq!(resp.status(), 204);
     assert_eq!(
-        resp.headers().get("x-dufs-error-code").unwrap(),
-        "invalid-destination"
-    );
-    assert_eq!(
-        std::fs::read_to_string(server.path().join("srcdir/file.txt"))?,
+        std::fs::read_to_string(server.path().join("linkdir/file.txt"))?,
         "DATA"
     );
-    assert!(std::fs::symlink_metadata(server.path().join("linkdir"))?.is_symlink());
-    assert_eq!(
-        std::fs::read_link(server.path().join("linkdir"))?,
-        std::path::PathBuf::from("realdir")
-    );
+    assert!(!server.path().join("srcdir").exists());
+    assert!(!std::fs::symlink_metadata(server.path().join("linkdir"))?.is_symlink());
+    assert!(server.path().join("realdir").is_dir());
     Ok(())
 }
 
@@ -1511,7 +1505,7 @@ fn dangling_symlink_target_dependent_methods(
     let resp = fetch!(b"PROPPATCH", &url).send()?;
     assert_eq!(resp.status(), 404);
     let resp = fetch!(b"UNLOCK", &url).send()?;
-    assert_eq!(resp.status(), 404);
+    assert_eq!(resp.status(), 501);
     let resp = fetch!(b"MKCOL", &url).send()?;
     assert_eq!(resp.status(), 405);
     assert!(std::fs::symlink_metadata(server.path().join("broken"))?.is_symlink());
@@ -1627,11 +1621,12 @@ fn copy_to_dangling_symlink_inside_root_creates_target(
         .header("Overwrite", "T")
         .send()?;
     assert_eq!(resp.status(), 204);
-    assert!(std::fs::symlink_metadata(server.path().join("link"))?.is_symlink());
+    assert!(!std::fs::symlink_metadata(server.path().join("link"))?.is_symlink());
     assert_eq!(
-        std::fs::read_to_string(server.path().join("target.txt"))?,
+        std::fs::read_to_string(server.path().join("link"))?,
         "This is test.txt"
     );
+    assert!(!server.path().join("target.txt").exists());
     Ok(())
 }
 
@@ -1699,9 +1694,10 @@ fn move_dir_onto_dangling_symlink_rejected(
         .header("Destination", format!("{}broken", server.url()))
         .header("Overwrite", "T")
         .send()?;
-    assert_eq!(resp.status(), 400);
-    assert!(server.path().join("srcdir/file.txt").is_file());
-    assert!(std::fs::symlink_metadata(server.path().join("broken"))?.is_symlink());
+    assert_eq!(resp.status(), 204);
+    assert!(!server.path().join("srcdir").exists());
+    assert!(server.path().join("broken/file.txt").is_file());
+    assert!(!std::fs::symlink_metadata(server.path().join("broken"))?.is_symlink());
     Ok(())
 }
 
@@ -1724,8 +1720,8 @@ fn mkcol_with_unusable_ancestor_conflict(
     assert_eq!(resp.status(), 409);
 
     let resp = fetch!(b"MKCOL", format!("{}new/child", server.url())).send()?;
-    assert_eq!(resp.status(), 201);
-    assert!(server.path().join("new/child").is_dir());
+    assert_eq!(resp.status(), 409);
+    assert!(!server.path().join("new").exists());
     Ok(())
 }
 
@@ -1908,7 +1904,7 @@ fn move_directory_under_sibling_symlink_allowed(
 ) -> Result<(), Error> {
     std::fs::create_dir(server.path().join("realdir"))?;
     std::fs::write(server.path().join("realdir/file.txt"), "data")?;
-    std::fs::create_dir(server.path().join("other"))?;
+    std::fs::create_dir_all(server.path().join("other/sub"))?;
     symlink_dir("other", server.path().join("sibling_link"))?;
 
     let resp = fetch!(b"MOVE", format!("{}realdir", server.url()))

@@ -119,7 +119,7 @@ impl DufsErrorCode {
         match self {
             InvalidPath => "Invalid Path",
             InvalidUploadOffset => "Invalid X-Update-Range Header",
-            InvalidDepth => "Invalid depth: only 0 and 1 are allowed.",
+            InvalidDepth => "Invalid depth: expected 0, 1, or infinity.",
             InvalidDestination => "Invalid Destination",
             InvalidOverwrite => "Invalid Overwrite header",
             PartialPutNotSupported => "Partial PUT is not supported",

@@ -39,6 +39,18 @@ pub(crate) async fn ensure_path_parent(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether the direct parent collection of `path` already exists and is a
+/// directory. WebDAV MKCOL/COPY/MOVE must not create missing intermediate
+/// collections (RFC 4918 sections 9.3.1, 9.8.5, 9.9.4).
+pub(crate) async fn parent_dir_exists(path: &Path) -> bool {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            fs::metadata(parent).await.is_ok_and(|meta| meta.is_dir())
+        }
+        _ => true,
+    }
+}
+
 /// Parse the WebDAV `Overwrite` header (RFC 4918 section 10.6). The `T`/`F`
 /// literals are case-insensitive; any other value is rejected rather than
 /// treated as an implicit overwrite.
