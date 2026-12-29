@@ -519,21 +519,16 @@ impl Server {
             self.handle_not_found(&ctx, &mut res).await?;
             return Ok(res);
         }
-        if headers.contains_key("if") {
-            match self
-                .evaluate_if_header(headers, meta.as_ref(), ctx.user())
+        // RFC 9110 §13.2.1: preconditions are ignored when the same request
+        // without them would fail before processing request content. COPY/MOVE
+        // validate Destination and Overwrite inside their handlers, so their
+        // conditional headers are evaluated there instead.
+        if !matches!(method.as_str(), "COPY" | "MOVE")
+            && !self
+                .check_if_header(headers, meta.as_ref(), ctx.user(), &mut res)
                 .await
-            {
-                Some(true) => {}
-                Some(false) => {
-                    DufsErrorCode::PreconditionFailed.respond(&mut res);
-                    return Ok(res);
-                }
-                None => {
-                    status_bad_request(&mut res, "Invalid If header");
-                    return Ok(res);
-                }
-            }
+        {
+            return Ok(res);
         }
 
         match &method {
@@ -783,14 +778,18 @@ impl Server {
                         DufsErrorCode::UploadDisabled.respond(&mut res);
                     } else if entry_miss {
                         status_not_found(&mut res);
-                    } else if check_preconditions_for_meta(
-                        headers,
-                        meta.as_ref(),
-                        meta.is_some(),
-                        &mut res,
-                    ) && !reject_unexpected_dav_body(body, &mut res).await
-                    {
-                        self.handle_copy(path, &req, &ctx, &mut res).await?
+                    } else if !reject_unexpected_dav_body(body, &mut res).await {
+                        self.handle_copy(
+                            path,
+                            &req,
+                            &ctx,
+                            PreconditionTarget {
+                                meta: meta.as_ref(),
+                                exists: meta.is_some(),
+                            },
+                            &mut res,
+                        )
+                        .await?
                     }
                 }
                 "MOVE" => {
@@ -802,14 +801,18 @@ impl Server {
                         status_not_found(&mut res);
                     } else if is_dir && Self::has_restricted_descendant(&ctx.access_paths) {
                         DufsErrorCode::ReadonlyDescendant.respond(&mut res);
-                    } else if check_preconditions_for_meta(
-                        headers,
-                        meta.as_ref(),
-                        entry_exists,
-                        &mut res,
-                    ) && !reject_unexpected_dav_body(body, &mut res).await
-                    {
-                        self.handle_move(path, &req, &ctx, &mut res).await?
+                    } else if !reject_unexpected_dav_body(body, &mut res).await {
+                        self.handle_move(
+                            path,
+                            &req,
+                            &ctx,
+                            PreconditionTarget {
+                                meta: meta.as_ref(),
+                                exists: entry_exists,
+                            },
+                            &mut res,
+                        )
+                        .await?
                     }
                 }
                 _ => {

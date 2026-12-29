@@ -211,6 +211,12 @@ pub(crate) fn check_preconditions(
     }
 }
 
+/// Target state used to evaluate conditional headers for a WebDAV operation.
+pub(crate) struct PreconditionTarget<'a> {
+    pub(crate) meta: Option<&'a Metadata>,
+    pub(crate) exists: bool,
+}
+
 /// Check conditional headers against a target path. Used by the WebDAV
 /// methods, where a failed `If-None-Match` must yield `412`, not `304`.
 ///
@@ -923,5 +929,45 @@ impl Server {
                 Some(passed)
             }
         }
+    }
+
+    /// Evaluate the `If` header, responding with `412` on a failed condition or
+    /// `400` on a malformed header. Returns whether the request may proceed.
+    pub(crate) async fn check_if_header(
+        &self,
+        headers: &HeaderMap<HeaderValue>,
+        meta: Option<&Metadata>,
+        user: Option<&str>,
+        res: &mut Response,
+    ) -> bool {
+        if !headers.contains_key("if") {
+            return true;
+        }
+        match self.evaluate_if_header(headers, meta, user).await {
+            Some(true) => true,
+            Some(false) => {
+                DufsErrorCode::PreconditionFailed.respond(res);
+                false
+            }
+            None => {
+                status_bad_request(res, "Invalid If header");
+                false
+            }
+        }
+    }
+
+    /// Evaluate WebDAV conditional headers, checking `If` first so a failed or
+    /// malformed `If` takes precedence over other conditional headers
+    /// (RFC 9110 §13.2.1, RFC 4918 §10.4). Called only after all
+    /// non-precondition validations have passed.
+    pub(crate) async fn check_dav_preconditions(
+        &self,
+        headers: &HeaderMap<HeaderValue>,
+        target: PreconditionTarget<'_>,
+        user: Option<&str>,
+        res: &mut Response,
+    ) -> bool {
+        self.check_if_header(headers, target.meta, user, res).await
+            && check_preconditions_for_meta(headers, target.meta, target.exists, res)
     }
 }

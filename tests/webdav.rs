@@ -27,6 +27,12 @@ fn file_last_modified(server: &TestServer, name: &str) -> Result<String, Error> 
         .to_owned())
 }
 
+fn dav_error_code(resp: &reqwest::blocking::Response) -> Option<&str> {
+    resp.headers()
+        .get("x-dufs-error-code")
+        .and_then(|v| v.to_str().ok())
+}
+
 #[rstest]
 fn propfind_dir(server: TestServer) -> Result<(), Error> {
     let resp = fetch!(b"PROPFIND", format!("{}dir1", server.url())).send()?;
@@ -914,6 +920,185 @@ fn move_if_match(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     assert_eq!(resp.text()?, "This is test.txt");
     let resp = reqwest::blocking::get(&url)?;
     assert_eq!(resp.status(), 404);
+    Ok(())
+}
+
+/// RFC 9110 §13.2.1: if the request without preconditions would fail with a
+/// status other than 2xx/412, conditional headers (including `If`) are ignored.
+#[rstest]
+fn copy_move_ignore_preconditions_on_invalid_destination(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let src = format!("{}test.txt", server.url());
+    let invalid_dest = format!("{}../outside.txt", server.url());
+    let client = reqwest::blocking::Client::new();
+
+    for method in [b"COPY".as_slice(), b"MOVE".as_slice()] {
+        // Missing Destination + failing If-Match -> 400, not 412.
+        let resp = client
+            .request(reqwest::Method::from_bytes(method)?, &src)
+            .header(IF_MATCH, "\"stale\"")
+            .send()?;
+        assert_eq!(resp.status(), 400, "{method:?}");
+        assert_eq!(dav_error_code(&resp), Some("invalid-destination"));
+
+        // Invalid Destination + failing If-Match -> 400.
+        let resp = client
+            .request(reqwest::Method::from_bytes(method)?, &src)
+            .header("Destination", &invalid_dest)
+            .header(IF_MATCH, "\"stale\"")
+            .send()?;
+        assert_eq!(resp.status(), 400, "{method:?}");
+        assert_eq!(dav_error_code(&resp), Some("invalid-destination"));
+
+        // Missing Destination + failing If -> 400.
+        let resp = client
+            .request(reqwest::Method::from_bytes(method)?, &src)
+            .header("If", "([\"stale\"])")
+            .send()?;
+        assert_eq!(resp.status(), 400, "{method:?}");
+        assert_eq!(dav_error_code(&resp), Some("invalid-destination"));
+
+        // Missing Destination + malformed If -> 400 (invalid destination).
+        let resp = client
+            .request(reqwest::Method::from_bytes(method)?, &src)
+            .header("If", "([\"")
+            .header(IF_MATCH, "\"stale\"")
+            .send()?;
+        assert_eq!(resp.status(), 400, "{method:?}");
+        assert_eq!(dav_error_code(&resp), Some("invalid-destination"));
+    }
+
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("test.txt"))?,
+        "This is test.txt"
+    );
+    Ok(())
+}
+
+#[rstest]
+fn copy_move_ignore_preconditions_on_invalid_overwrite(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let src = format!("{}test.txt", server.url());
+    let new_dest = format!("{}test2.txt", server.url());
+    let existing_dest = format!("{}index.html", server.url());
+    let client = reqwest::blocking::Client::new();
+
+    for method in [b"COPY".as_slice(), b"MOVE".as_slice()] {
+        let resp = client
+            .request(reqwest::Method::from_bytes(method)?, &src)
+            .header("Destination", &new_dest)
+            .header("Overwrite", "false")
+            .header(IF_MATCH, "\"stale\"")
+            .send()?;
+        assert_eq!(resp.status(), 400, "{method:?}");
+        assert_eq!(dav_error_code(&resp), Some("invalid-overwrite"));
+
+        let resp = client
+            .request(reqwest::Method::from_bytes(method)?, &src)
+            .header("Destination", &new_dest)
+            .header("Overwrite", "false")
+            .header("If", "([\"stale\"])")
+            .send()?;
+        assert_eq!(resp.status(), 400, "{method:?}");
+        assert_eq!(dav_error_code(&resp), Some("invalid-overwrite"));
+
+        // DestinationExists itself is a 412; its specific error takes
+        // precedence over the conditional headers.
+        let resp = client
+            .request(reqwest::Method::from_bytes(method)?, &src)
+            .header("Destination", &existing_dest)
+            .header("Overwrite", "F")
+            .header(IF_MATCH, "\"stale\"")
+            .send()?;
+        assert_eq!(resp.status(), 412, "{method:?}");
+        assert_eq!(dav_error_code(&resp), Some("destination-exists"));
+    }
+
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("test.txt"))?,
+        "This is test.txt"
+    );
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("index.html"))?,
+        "This is index.html"
+    );
+    assert!(!server.path().join("test2.txt").exists());
+    Ok(())
+}
+
+#[rstest]
+fn copy_move_ignore_preconditions_on_forbidden_destination(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let url = format!("{}test.txt", server.url());
+    let client = reqwest::blocking::Client::new();
+
+    for method in [b"COPY".as_slice(), b"MOVE".as_slice()] {
+        let resp = client
+            .request(reqwest::Method::from_bytes(method)?, &url)
+            .header("Destination", &url)
+            .header("Overwrite", "T")
+            .header(IF_MATCH, "\"stale\"")
+            .send()?;
+        assert_eq!(resp.status(), 403, "{method:?}");
+
+        let resp = client
+            .request(reqwest::Method::from_bytes(method)?, &url)
+            .header("Destination", &url)
+            .header("Overwrite", "T")
+            .header("If", "([\"stale\"])")
+            .send()?;
+        assert_eq!(resp.status(), 403, "{method:?}");
+    }
+
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("test.txt"))?,
+        "This is test.txt"
+    );
+    Ok(())
+}
+
+#[rstest]
+fn copy_move_if_header_precedes_conditional_headers(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let src = format!("{}test.txt", server.url());
+    let dest = format!("{}test2.txt", server.url());
+    let etag = file_etag(&server, "test.txt")?;
+
+    // A failing `If` takes precedence over a passing If-Match.
+    let client = reqwest::blocking::Client::new();
+    for method in [b"COPY".as_slice(), b"MOVE".as_slice()] {
+        let resp = client
+            .request(reqwest::Method::from_bytes(method)?, &src)
+            .header("Destination", &dest)
+            .header(IF_MATCH, etag.as_str())
+            .header("If", "([\"stale\"])")
+            .send()?;
+        assert_eq!(resp.status(), 412, "{method:?}");
+        assert_eq!(dav_error_code(&resp), Some("precondition-failed"));
+
+        let resp = client
+            .request(reqwest::Method::from_bytes(method)?, &src)
+            .header("Destination", &dest)
+            .header(IF_MATCH, "\"stale\"")
+            .header("If", "([\"")
+            .send()?;
+        assert_eq!(resp.status(), 400, "{method:?}");
+        assert!(!server.path().join("test2.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(server.path().join("test.txt"))?,
+            "This is test.txt"
+        );
+    }
+
+    let resp = fetch!(b"COPY", &src)
+        .header("Destination", &dest)
+        .header("If", format!("([{etag}])"))
+        .send()?;
+    assert_eq!(resp.status(), 201);
     Ok(())
 }
 

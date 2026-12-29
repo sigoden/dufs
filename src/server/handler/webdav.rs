@@ -525,6 +525,7 @@ impl Server {
         path: &Path,
         req: &HeadRequest,
         ctx: &RequestContext<'_>,
+        target: PreconditionTarget<'_>,
         res: &mut Response,
     ) -> Result<()> {
         let Some(dest) = self.extract_dest(req, path, ctx.user(), res).await else {
@@ -636,6 +637,15 @@ impl Server {
             }
         }
 
+        // RFC 9110 §13.2.1: ignore conditional headers when the same request
+        // without them would have failed before processing request content.
+        if !self
+            .check_dav_preconditions(req.headers(), target, ctx.user(), res)
+            .await
+        {
+            return Ok(());
+        }
+
         let mut failures = Vec::new();
         // RFC 4918 §9.8.5: an existing destination is removed before the copy
         // when Overwrite is T. No temporary sibling is created in the parent.
@@ -675,6 +685,7 @@ impl Server {
         path: &Path,
         req: &HeadRequest,
         ctx: &RequestContext<'_>,
+        target: PreconditionTarget<'_>,
         res: &mut Response,
     ) -> Result<()> {
         let Some(dest) = self.extract_dest(req, path, ctx.user(), res).await else {
@@ -782,6 +793,15 @@ impl Server {
                 res,
                 "Forbidden: destination would make the source symlink point to itself",
             );
+            return Ok(());
+        }
+
+        // RFC 9110 §13.2.1: ignore conditional headers when the same request
+        // without them would have failed before processing request content.
+        if !self
+            .check_dav_preconditions(req.headers(), target, ctx.user(), res)
+            .await
+        {
             return Ok(());
         }
 
