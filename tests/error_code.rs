@@ -127,14 +127,19 @@ fn mkcol_already_exists(#[with(&["-A"])] server: TestServer) -> Result<(), Error
     let resp = fetch!(b"MKCOL", format!("{}dir1/", server.url())).send()?;
     assert_eq!(resp.status(), 405);
     assert_eq!(error_code(&resp), Some("already-exists"));
+    assert_eq!(
+        resp.headers().get("allow").unwrap(),
+        "GET,HEAD,PUT,OPTIONS,DELETE,PATCH,PROPFIND,COPY,MOVE,CHECKAUTH,LOGOUT"
+    );
     Ok(())
 }
 
 #[rstest]
-fn method_not_allowed(server: TestServer) -> Result<(), Error> {
+fn method_not_implemented(server: TestServer) -> Result<(), Error> {
+    // RFC 9110 §15.6.2: unrecognized methods return 501, not 405.
     let resp = fetch!(b"FOO", server.url()).send()?;
-    assert_eq!(resp.status(), 405);
-    assert_eq!(error_code(&resp), Some("method-not-allowed"));
+    assert_eq!(resp.status(), 501);
+    assert_eq!(error_code(&resp), Some("not-implemented"));
     Ok(())
 }
 

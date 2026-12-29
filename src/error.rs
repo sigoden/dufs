@@ -1,7 +1,7 @@
 use crate::http::body_full;
-use crate::server::Response;
+use crate::server::{Response, ALLOW_METHODS};
 
-use hyper::header::HeaderValue;
+use hyper::header::{HeaderValue, ALLOW};
 use hyper::StatusCode;
 
 /// Response header carrying the machine-readable error reason.
@@ -49,12 +49,13 @@ pub enum DufsErrorCode {
     ArchiveDisabled,
     // 405
     AlreadyExists,
-    MethodNotAllowed,
     // 409
     Conflict,
     // 412
     PreconditionFailed,
     DestinationExists,
+    // 501
+    NotImplemented,
 }
 
 impl DufsErrorCode {
@@ -78,10 +79,10 @@ impl DufsErrorCode {
             ArchiveDisabled => "archive-disabled",
             MissingUploadOffset => "missing-upload-offset",
             AlreadyExists => "already-exists",
-            MethodNotAllowed => "method-not-allowed",
             Conflict => "conflict",
             PreconditionFailed => "precondition-failed",
             DestinationExists => "destination-exists",
+            NotImplemented => "not-implemented",
         }
     }
 
@@ -98,9 +99,10 @@ impl DufsErrorCode {
             Forbidden | ReadonlyDescendant | UploadDisabled | DeleteDisabled | HashDisabled
             | IsADirectory | InternalError => StatusCode::FORBIDDEN,
             ArchiveDisabled => StatusCode::NOT_FOUND,
-            AlreadyExists | MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
+            AlreadyExists => StatusCode::METHOD_NOT_ALLOWED,
             Conflict => StatusCode::CONFLICT,
             PreconditionFailed | DestinationExists => StatusCode::PRECONDITION_FAILED,
+            NotImplemented => StatusCode::NOT_IMPLEMENTED,
         }
     }
 
@@ -125,7 +127,7 @@ impl DufsErrorCode {
             MissingUploadOffset => "",
             AlreadyExists => "Already exists",
             Conflict => "Conflict",
-            MethodNotAllowed | PreconditionFailed | DestinationExists => "",
+            PreconditionFailed | DestinationExists | NotImplemented => "",
         }
     }
 
@@ -137,9 +139,15 @@ impl DufsErrorCode {
 
     /// Same as [`Self::respond`], but with a dynamic human-readable body.
     pub fn respond_with(self, res: &mut Response, message: &str) {
-        *res.status_mut() = self.status();
+        let status = self.status();
+        *res.status_mut() = status;
         res.headers_mut()
             .insert(ERROR_CODE_HEADER, HeaderValue::from_static(self.as_str()));
+        // RFC 9110 §15.5.6: a 405 response must list the supported methods.
+        if status == StatusCode::METHOD_NOT_ALLOWED {
+            res.headers_mut()
+                .insert(ALLOW, HeaderValue::from_static(ALLOW_METHODS));
+        }
         if !message.is_empty() {
             *res.body_mut() = body_full(message.to_string());
         }
@@ -170,10 +178,10 @@ mod tests {
             ArchiveDisabled,
             MissingUploadOffset,
             AlreadyExists,
-            MethodNotAllowed,
             Conflict,
             PreconditionFailed,
             DestinationExists,
+            NotImplemented,
         ];
         let mut codes = std::collections::HashSet::new();
         for code in ALL {

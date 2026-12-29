@@ -85,13 +85,12 @@ pub(crate) fn set_content_disposition(
     Ok(())
 }
 
+pub(crate) const ALLOW_METHODS: &str =
+    "GET,HEAD,PUT,OPTIONS,DELETE,PATCH,PROPFIND,COPY,MOVE,CHECKAUTH,LOGOUT";
+
 pub(crate) fn set_webdav_headers(res: &mut Response) {
-    res.headers_mut().insert(
-        "Allow",
-        HeaderValue::from_static(
-            "GET,HEAD,PUT,OPTIONS,DELETE,PATCH,PROPFIND,COPY,MOVE,CHECKAUTH,LOGOUT",
-        ),
-    );
+    res.headers_mut()
+        .insert("Allow", HeaderValue::from_static(ALLOW_METHODS));
     res.headers_mut()
         .insert("DAV", HeaderValue::from_static("1, 2, 3"));
 }

@@ -673,7 +673,9 @@ impl Server {
                     }
                 }
                 _ => {
-                    DufsErrorCode::MethodNotAllowed.respond(&mut res);
+                    // RFC 9110 §15.6.2: unrecognized/unimplemented methods
+                    // belong with 501, not 405 (which requires an Allow header).
+                    DufsErrorCode::NotImplemented.respond(&mut res);
                 }
             },
         }
