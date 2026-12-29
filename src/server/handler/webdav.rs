@@ -151,7 +151,8 @@ impl Server {
             DufsErrorCode::InvalidDestination.respond(res);
             return Ok(());
         }
-        if !overwrite && fs::symlink_metadata(&dest.path).await.is_ok() {
+        let dest_existed = fs::symlink_metadata(&dest.path).await.is_ok();
+        if !overwrite && dest_existed {
             DufsErrorCode::DestinationExists.respond(res);
             return Ok(());
         }
@@ -199,7 +200,13 @@ impl Server {
             Err(err) => return Err(err.into()),
         }
 
-        status_no_content(res);
+        // RFC 4918 §9.8.5: 201 when a new destination is created, 204 when an
+        // existing destination is overwritten.
+        if dest_existed {
+            status_no_content(res);
+        } else {
+            *res.status_mut() = StatusCode::CREATED;
+        }
         Ok(())
     }
 
@@ -339,7 +346,22 @@ impl Server {
             Err(err) => return Err(err.into()),
         }
 
-        status_no_content(res);
+        // RFC 4918 §9.9.4: 201 when a new destination is created, 204 when an
+        // existing destination is overwritten. A case-only rename of the same
+        // entry is 204 on both case-sensitive and case-insensitive filesystems.
+        let case_only_rename = path.parent() == dest.path.parent()
+            && matches!(
+                (
+                    path.file_name().and_then(OsStr::to_str),
+                    dest.path.file_name().and_then(OsStr::to_str),
+                ),
+                (Some(src), Some(dst)) if src != dst && names_case_equivalent(src, dst)
+            );
+        if dest.case_rename || dest_meta.is_some() || case_only_rename {
+            status_no_content(res);
+        } else {
+            *res.status_mut() = StatusCode::CREATED;
+        }
         Ok(())
     }
 

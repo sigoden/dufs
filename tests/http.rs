@@ -640,9 +640,15 @@ fn put_file(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     let url = format!("{}file1", server.url());
     let resp = fetch!(b"PUT", &url).body(b"abc".to_vec()).send()?;
     assert_eq!(resp.status(), 201);
-    let resp = reqwest::blocking::get(url)?;
+    let resp = reqwest::blocking::get(&url)?;
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.text()?, "abc");
+
+    // RFC 9110 §9.3.4: overwriting an existing representation is 204.
+    let resp = fetch!(b"PUT", &url).body(b"xyz".to_vec()).send()?;
+    assert_eq!(resp.status(), 204);
+    let resp = reqwest::blocking::get(url)?;
+    assert_eq!(resp.text()?, "xyz");
     Ok(())
 }
 

@@ -92,7 +92,7 @@ fn auth_digest_replay_and_uri_binding(
         .body(b"changed".to_vec())
         .header("Authorization", &authorization)
         .send()?;
-    assert_eq!(resp.status(), 201);
+    assert_eq!(resp.status(), 204);
     let resp = send_with_digest_auth(fetch!(b"GET", &url), "user", "pass")?;
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.text()?, "changed");
@@ -381,7 +381,7 @@ fn auth_nest(
     let resp = send_with_digest_auth(fetch!(b"PUT", &url).body(b"abc".to_vec()), "user3", "pass3")?;
     assert_eq!(resp.status(), 201);
     let resp = send_with_digest_auth(fetch!(b"PUT", &url).body(b"abc".to_vec()), "user", "pass")?;
-    assert_eq!(resp.status(), 201);
+    assert_eq!(resp.status(), 204);
     Ok(())
 }
 
@@ -458,7 +458,7 @@ fn auth_webdav_digest_move_and_copy_allowed(
         "user",
         "pass",
     )?;
-    assert_eq!(resp.status(), 204);
+    assert_eq!(resp.status(), 201);
     assert!(server.path().join("dir1/moved.html").exists());
 
     let origin_url = format!("{}test.html", server.url());
@@ -468,7 +468,7 @@ fn auth_webdav_digest_move_and_copy_allowed(
         "user",
         "pass",
     )?;
-    assert_eq!(resp.status(), 204);
+    assert_eq!(resp.status(), 201);
     assert!(server.path().join("test-copy.html").exists());
     Ok(())
 }
@@ -1007,7 +1007,7 @@ fn auth_anonymous_no_precedence(
     assert_eq!(resp.status(), 401);
 
     let resp = send_with_digest_auth(fetch!(b"PUT", &url).body(b"abc".to_vec()), "user", "pass")?;
-    assert_eq!(resp.status(), 201);
+    assert_eq!(resp.status(), 204);
 
     Ok(())
 }
@@ -1318,7 +1318,7 @@ fn move_destination_allowed_without_restricted_descendant(
         .basic_auth("user", Some("pass"))
         .header("Destination", format!("{}team/other", server.url()))
         .send()?;
-    assert_eq!(resp.status(), 204);
+    assert_eq!(resp.status(), 201);
     assert!(server.path().join("team/other/shared/file.txt").exists());
     Ok(())
 }
@@ -1339,7 +1339,7 @@ fn recursive_ops_allowed_without_restricted_descendant(
         .basic_auth("user", Some("pass"))
         .header("Destination", format!("{}dir3-moved", server.url()))
         .send()?;
-    assert_eq!(resp.status(), 204);
+    assert_eq!(resp.status(), 201);
     assert!(!server.path().join("dir3").exists());
     assert!(server.path().join("dir3-moved").exists());
     assert!(server.path().join("dir1/test.txt").exists());
