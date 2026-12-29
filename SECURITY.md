@@ -75,11 +75,13 @@ isolate the service at the network layer.
 ### CORS delegates access to every origin
 
 `--enable-cors` is an explicit opt-in that lets every origin call the API; there is no origin
-allowlist. Responses carry `Access-Control-Allow-Origin: *`, wildcard methods and exposed headers,
-and allow `Authorization`, so any web page can list, download, upload, or delete content when the
-corresponding global permissions are enabled. *Dufs* uses HTTP Basic/Digest rather than cookies, so a
-page can act only with credentials it already knows. This is the flag's purpose, not a bypass of the
-server's permissions.
+allowlist. Responses carry `Access-Control-Allow-Origin: *` and explicit lists of allowed methods,
+allowed request headers (including `Authorization`), and exposed response headers, so any web page
+can list, download, upload, or delete content when the corresponding global permissions are enabled.
+*Dufs* does not send `Access-Control-Allow-Credentials` and does not reflect the request origin, so
+browser-managed credentials (`credentials: "include"`) are rejected. Cross-origin clients must send
+an `Authorization` header directly with credentials they already know. This is the flag's purpose,
+not a bypass of the server's permissions.
 
 **How to avoid:** Enable it only when cross-origin access is needed; use `--auth` for sensitive
 content, do not enable it on a local-only unauthenticated writable instance, and limit network

@@ -1,23 +1,41 @@
 use super::*;
 
+/// Methods accepted by the server. Listed explicitly because wildcard entries
+/// in CORS response headers are treated as literal values for credentialed
+/// requests and do not cover `Authorization`.
+const CORS_ALLOW_METHODS: &str =
+    "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,MKCOL,COPY,PROPPATCH,DELETE,MOVE,LOCK,UNLOCK";
+
+/// Request headers understood by the server, including WebDAV and conditional
+/// request headers. `Authorization` must be listed explicitly: the Fetch
+/// wildcard does not cover it.
+const CORS_ALLOW_HEADERS: &str = "Authorization,Content-Type,Range,If-Match,If-None-Match,If-Modified-Since,If-Unmodified-Since,If-Range,If,Lock-Token,Depth,Destination,Overwrite,Timeout,X-Update-Range";
+
+/// Response headers useful to cross-origin API clients, including WebDAV
+/// metadata, error details, and authentication challenges.
+const CORS_EXPOSE_HEADERS: &str = "Accept-Ranges,Allow,Content-Disposition,Content-Range,DAV,ETag,Last-Modified,Lock-Token,Location,WWW-Authenticate,X-Dufs-Destination-Entry-Is-Dir,X-Dufs-Destination-Is-Dir,X-Dufs-Error-Code,X-Dufs-Search-Truncated";
+
 pub(crate) fn add_cors(res: &mut Response) {
     // A wildcard origin cannot be combined with credentialed requests, so the
     // credentials header is deliberately omitted. dufs authenticates with
-    // Basic/Digest rather than cookies, and CORS stays as permissive as
-    // possible for every other request.
+    // Basic/Digest rather than cookies; cross-origin API clients should send
+    // an Authorization header directly instead of relying on browser-managed
+    // credentials with `credentials: "include"`. Explicit header lists avoid
+    // the wildcard restrictions that apply to credentialed requests and to
+    // the Authorization request header.
     res.headers_mut()
         .typed_insert(AccessControlAllowOrigin::ANY);
     res.headers_mut().insert(
         "Access-Control-Allow-Methods",
-        HeaderValue::from_static("*"),
+        HeaderValue::from_static(CORS_ALLOW_METHODS),
     );
     res.headers_mut().insert(
         "Access-Control-Allow-Headers",
-        HeaderValue::from_static("Authorization,*"),
+        HeaderValue::from_static(CORS_ALLOW_HEADERS),
     );
     res.headers_mut().insert(
         "Access-Control-Expose-Headers",
-        HeaderValue::from_static("*"),
+        HeaderValue::from_static(CORS_EXPOSE_HEADERS),
     );
 }
 
