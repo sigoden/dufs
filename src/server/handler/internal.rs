@@ -4,10 +4,11 @@ impl Server {
     pub(crate) async fn handle_internal(
         &self,
         req_path: &str,
-        head_only: bool,
+        method: &Method,
         headers: &HeaderMap<HeaderValue>,
         res: &mut Response,
     ) -> Result<bool> {
+        let head_only = is_head_only(method);
         if let Some(name) = req_path.strip_prefix(&self.assets_prefix) {
             match self.args.assets.as_ref() {
                 Some(assets_path) => {
@@ -16,8 +17,7 @@ impl Server {
                         return Ok(true);
                     };
                     if path.exists() {
-                        self.handle_send_file(&path, headers, head_only, res)
-                            .await?;
+                        self.handle_send_file(&path, headers, method, res).await?;
                     } else {
                         status_not_found(res);
                         return Ok(true);
@@ -88,9 +88,10 @@ impl Server {
         &self,
         relative_path: &str,
         user: Option<String>,
-        head_only: bool,
+        method: &Method,
         res: &mut Response,
     ) -> Result<()> {
+        let head_only = is_head_only(method);
         let Some(user) = user else {
             self.auth_reject(res, false)?;
             return Ok(());

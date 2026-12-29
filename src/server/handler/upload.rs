@@ -98,7 +98,7 @@ impl Server {
             user: ctx.user.clone(),
             editable,
         };
-        self.render_edit_page(&edit_data, ctx.head_only, res)
+        self.render_edit_page(&edit_data, ctx.method, res)
     }
 
     pub(crate) async fn handle_new_file(
@@ -131,6 +131,6 @@ impl Server {
             user: ctx.user.clone(),
             editable: true,
         };
-        self.render_edit_page(&edit_data, ctx.head_only, res)
+        self.render_edit_page(&edit_data, ctx.method, res)
     }
 }

@@ -1,6 +1,10 @@
 use super::*;
 use std::collections::HashMap;
 
+pub(crate) fn is_head_only(method: &Method) -> bool {
+    *method == Method::HEAD || *method == Method::OPTIONS
+}
+
 pub(crate) fn system_time_to_millis(time: &SystemTime) -> u64 {
     time.duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()

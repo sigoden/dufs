@@ -88,14 +88,18 @@ pub struct CallOutcome {
 
 /// Shared state for handlers that serve a request after authentication.
 pub(crate) struct RequestContext<'a> {
+    pub(crate) method: &'a Method,
     pub(crate) query: &'a QueryParams,
     pub(crate) headers: &'a HeaderMap<HeaderValue>,
-    pub(crate) head_only: bool,
     pub(crate) user: Option<String>,
     pub(crate) access_paths: GuardedAccess,
 }
 
 impl RequestContext<'_> {
+    pub(crate) fn head_only(&self) -> bool {
+        is_head_only(self.method)
+    }
+
     pub(crate) fn user(&self) -> Option<&str> {
         self.user.as_deref()
     }
@@ -241,7 +245,7 @@ impl Server {
 
         if (method == Method::GET || method == Method::HEAD)
             && self
-                .handle_internal(&relative_path, method == Method::HEAD, headers, &mut res)
+                .handle_internal(&relative_path, &method, headers, &mut res)
                 .await?
         {
             return Ok(res);
@@ -309,8 +313,6 @@ impl Server {
             return Ok(res);
         }
 
-        let head_only = method == Method::HEAD || method == Method::OPTIONS;
-
         if query_params.flag("tokengen") {
             // A share token must not be able to mint another token, otherwise a
             // short-lived link could be renewed forever regardless of expiry.
@@ -321,7 +323,7 @@ impl Server {
                 self.auth_reject(&mut res, false)?;
                 return Ok(res);
             }
-            self.handle_tokengen(&relative_path, user, head_only, &mut res)
+            self.handle_tokengen(&relative_path, user, &method, &mut res)
                 .await?;
             return Ok(res);
         }
@@ -329,9 +331,9 @@ impl Server {
         // Only the PROPFIND branch mutates the context, downgrading anonymous
         // index-only directory access to read-only (see PROPFIND below).
         let mut ctx = RequestContext {
+            method: &method,
             query: &query_params,
             headers,
-            head_only,
             user,
             access_paths,
         };
@@ -357,7 +359,7 @@ impl Server {
                     DufsErrorCode::Forbidden.respond(&mut res);
                     return Ok(res);
                 }
-                self.handle_send_file(&self.args.serve_path, ctx.headers, ctx.head_only, &mut res)
+                self.handle_send_file(&self.args.serve_path, ctx.headers, ctx.method, &mut res)
                     .await?;
             } else {
                 self.handle_not_found(&ctx, &mut res).await?;
@@ -414,8 +416,8 @@ impl Server {
             return Ok(res);
         }
 
-        match method {
-            Method::GET | Method::HEAD => {
+        match &method {
+            &Method::GET | &Method::HEAD => {
                 if is_dir {
                     if render_try_index {
                         if allow_archive && ctx.query.flag("zip") {
@@ -451,12 +453,12 @@ impl Server {
                             .await?;
                     } else if ctx.query.flag("hash") {
                         if self.args.allow_hash {
-                            self.handle_hash_file(path, ctx.head_only, &mut res).await?;
+                            self.handle_hash_file(path, ctx.method, &mut res).await?;
                         } else {
                             DufsErrorCode::HashDisabled.respond(&mut res);
                         }
                     } else {
-                        self.handle_send_file(path, ctx.headers, ctx.head_only, &mut res)
+                        self.handle_send_file(path, ctx.headers, ctx.method, &mut res)
                             .await?;
                     }
                 } else if entry_miss && ctx.query.flag("edit") && ctx.query.flag("new") {
@@ -473,10 +475,10 @@ impl Server {
                     self.handle_not_found(&ctx, &mut res).await?;
                 }
             }
-            Method::OPTIONS => {
+            &Method::OPTIONS => {
                 set_webdav_headers(&mut res);
             }
-            Method::PUT => {
+            &Method::PUT => {
                 if is_dir {
                     DufsErrorCode::IsADirectory.respond(&mut res);
                 } else if !allow_upload {
@@ -499,7 +501,7 @@ impl Server {
                     self.handle_upload(path, None, size, body, &mut res).await?;
                 }
             }
-            Method::PATCH => {
+            &Method::PATCH => {
                 if target_miss {
                     status_not_found(&mut res);
                 } else if !allow_upload {
@@ -539,7 +541,7 @@ impl Server {
                     }
                 }
             }
-            Method::DELETE => {
+            &Method::DELETE => {
                 if !allow_delete {
                     DufsErrorCode::DeleteDisabled.respond(&mut res);
                 } else if !entry_miss {

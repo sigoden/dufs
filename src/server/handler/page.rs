@@ -28,7 +28,7 @@ impl Server {
             false
         };
         if index_readable {
-            self.handle_send_file(&index_path, ctx.headers, ctx.head_only, res)
+            self.handle_send_file(&index_path, ctx.headers, ctx.method, res)
                 .await?;
         } else if self.args.render_try_index {
             self.handle_list_dir(path, true, ctx, res).await?;
@@ -59,7 +59,7 @@ impl Server {
                     .guard_root_contained(&index_path, RootGuardMode::Target)
                     .await
             {
-                self.handle_send_file(&index_path, ctx.headers, ctx.head_only, res)
+                self.handle_send_file(&index_path, ctx.headers, ctx.method, res)
                     .await?;
                 return Ok(());
             }
@@ -75,7 +75,7 @@ impl Server {
     ) -> Result<()> {
         if let Some(error_page) = &self.args.error_page {
             if !ctx.query.flag("noscript") {
-                self.handle_send_error_page(error_page, ctx.head_only, res)
+                self.handle_send_error_page(error_page, ctx.method, res)
                     .await?;
                 *res.status_mut() = StatusCode::NOT_FOUND;
                 return Ok(());
@@ -88,9 +88,10 @@ impl Server {
     pub(crate) async fn handle_send_error_page(
         &self,
         path: &Path,
-        head_only: bool,
+        method: &Method,
         res: &mut Response,
     ) -> Result<()> {
+        let head_only = is_head_only(method);
         let html = fs::read_to_string(path).await?;
         let output = render_html_template(&html, &self.args.uri_prefix, &self.assets_prefix);
         res.headers_mut()
@@ -113,9 +114,10 @@ impl Server {
     pub(crate) fn render_edit_page(
         &self,
         data: &EditData,
-        head_only: bool,
+        method: &Method,
         res: &mut Response,
     ) -> Result<()> {
+        let head_only = is_head_only(method);
         res.headers_mut()
             .typed_insert(ContentType::from(mime_guess::mime::TEXT_HTML_UTF_8));
         let index_data = STANDARD.encode(serde_json::to_string(data)?);
@@ -164,7 +166,7 @@ impl Server {
                 .join("");
             res.headers_mut()
                 .typed_insert(ContentType::from(mime_guess::mime::TEXT_HTML_UTF_8));
-            if ctx.head_only {
+            if ctx.head_only() {
                 // HEAD skips listing/search, so the generated output does not
                 // represent the GET body. Omit Content-Length instead of
                 // advertising a mismatched one.
@@ -220,7 +222,7 @@ impl Server {
             "x-content-type-options",
             HeaderValue::from_static("nosniff"),
         );
-        if ctx.head_only {
+        if ctx.head_only() {
             // HEAD skips listing/search, so the generated output does not
             // represent the GET body. Omit Content-Length instead of
             // advertising a mismatched one.

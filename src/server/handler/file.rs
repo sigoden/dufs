@@ -50,7 +50,7 @@ impl Server {
             .typed_insert(ContentType::from(mime_guess::mime::APPLICATION_JSON));
         res.headers_mut()
             .typed_insert(ContentLength(output.len() as u64));
-        if ctx.head_only {
+        if ctx.head_only() {
             return Ok(());
         }
         *res.body_mut() = body_full(output);
@@ -61,9 +61,10 @@ impl Server {
         &self,
         path: &Path,
         headers: &HeaderMap<HeaderValue>,
-        head_only: bool,
+        method: &Method,
         res: &mut Response,
     ) -> Result<()> {
+        let head_only = is_head_only(method);
         let mut file = fs::File::open(path).await?;
         let meta = file.metadata().await?;
         let size = meta.len();
@@ -73,7 +74,9 @@ impl Server {
         }
         insert_file_cache_headers(res.headers_mut(), &cache_headers);
 
-        let use_range = if headers.typed_get::<Range>().is_some() {
+        // RFC 9110 §14.2: range handling is only defined for GET. Ignore Range
+        // for HEAD and any other method, returning the ordinary 200 headers.
+        let use_range = if *method == Method::GET && headers.typed_get::<Range>().is_some() {
             headers
                 .typed_get::<IfRange>()
                 .map(|if_range| {
@@ -137,8 +140,8 @@ impl Server {
                 let boundary = Uuid::new_v4();
                 let footer = format!("--{boundary}--\r\n");
 
-                // Compute the exact length up front, so a HEAD request (and
-                // the Content-Length header) never has to read the file.
+                // Compute the exact length up front so Content-Length is known
+                // before streaming the body.
                 let mut content_length = footer.len();
                 for (start, end) in &ranges {
                     let range_size = end - start + 1;
@@ -217,9 +220,10 @@ impl Server {
     pub(crate) async fn handle_hash_file(
         &self,
         path: &Path,
-        head_only: bool,
+        method: &Method,
         res: &mut Response,
     ) -> Result<()> {
+        let head_only = is_head_only(method);
         let output = sha256_file(path).await?;
         res.headers_mut()
             .typed_insert(ContentType::from(mime_guess::mime::TEXT_HTML_UTF_8));
