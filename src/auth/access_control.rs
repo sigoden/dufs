@@ -531,9 +531,10 @@ pub(crate) fn is_readonly_method(method: &Method) -> bool {
         || matches!(method.as_str(), "PROPFIND" | "CHECKAUTH" | "LOGOUT")
 }
 
-/// Methods that operate on every descendant of the request path.
+/// Methods that may replace a final symlink entry or operate on every
+/// descendant of the request path.
 pub(crate) fn is_recursive_write(method: &Method) -> bool {
-    matches!(method, &Method::DELETE) || method.as_str() == "MOVE"
+    matches!(method, &Method::DELETE) || matches!(method.as_str(), "MOVE" | "COPY")
 }
 
 pub(crate) fn split_account_paths(s: &str) -> Option<(&str, &str)> {
