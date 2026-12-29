@@ -207,9 +207,12 @@ pub(crate) async fn symlink_move_would_loop(link: &Path, dest: &Path) -> bool {
         return false;
     };
     // Canonicalize the destination parent so `..` in the link text resolves
-    // from the real directory after the move.
-    let Ok(parent) = tokio::fs::canonicalize(parent).await else {
-        return true;
+    // from the real directory after the move. A missing parent means the
+    // destination entry cannot exist yet, so there is no regular file to lose.
+    let parent = match tokio::fs::canonicalize(parent).await {
+        Ok(parent) => parent,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
     };
     let dest_entry = parent.join(name);
     match tokio::fs::symlink_metadata(&dest_entry).await {
@@ -438,6 +441,7 @@ mod tests {
         make_link("dest.txt");
         assert!(!symlink_move_would_loop(&link, &root.join("missing.txt")).await);
         assert!(!symlink_move_would_loop(&link, &root.join("target-dir")).await);
+        assert!(!symlink_move_would_loop(&link, &root.join("missing/child.txt")).await);
     }
 
     #[cfg(unix)]

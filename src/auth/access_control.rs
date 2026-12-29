@@ -258,21 +258,33 @@ impl AccessControl {
         method: &Method,
         root: &Path,
     ) -> Option<GuardedAccess> {
+        self.guard_with_target_mode(access_paths, path, method, root, false)
+            .await
+    }
+    async fn guard_with_target_mode(
+        &self,
+        access_paths: &AccessPaths,
+        path: &str,
+        method: &Method,
+        root: &Path,
+        replace_final_symlink: bool,
+    ) -> Option<GuardedAccess> {
         let mut target = access_paths.guard(path, method, Some(root)).await?;
         if self.empty || matches!(method.as_str(), "CHECKAUTH" | "LOGOUT") {
             return Some(GuardedAccess::from_paths(target));
         }
         let trimmed = path.trim_matches('/');
-        // Removing a final symlink only unlinks the link entry itself; it does
-        // not touch or modify the target. The request path's permission and
-        // stricter descendant rules under it are still enforced, but the
-        // target's permission (and subtree) must not block the unlink,
+        // Removing or replacing a final symlink only acts on the link entry
+        // itself; it does not touch or modify the target. The request path's
+        // permission and stricter descendant rules under it are still enforced,
+        // but the target's permission (and subtree) must not block the unlink,
         // otherwise a read-only target would make the link undeletable. Moving
         // the link can make it available under a new name, so `MOVE` continues
         // to check the target.
-        let checks_link_entry = is_recursive_write(method);
+        let checks_link_entry = is_recursive_write(method) || replace_final_symlink;
         let is_final_symlink = checks_link_entry && is_symlink_entry(path, root).await;
-        let is_final_symlink_delete = is_final_symlink && method == Method::DELETE;
+        let is_final_symlink_entry_only =
+            is_final_symlink && (method == Method::DELETE || replace_final_symlink);
         if is_final_symlink {
             // Both unlinking and renaming a link entry, as a `MOVE` source or
             // destination, act on the real link entry, which may be reached
@@ -287,7 +299,7 @@ impl AccessControl {
         }
         match resolve_target_rel(path, root).await {
             ResolvedTarget::Inside(resolved) => {
-                if resolved != trimmed && !is_final_symlink_delete {
+                if resolved != trimmed && !is_final_symlink_entry_only {
                     let target_node = access_paths
                         .guard_symlink_target(&resolved, method, Some(root))
                         .await?;
@@ -401,11 +413,33 @@ impl AccessControl {
         method: &Method,
         root: &Path,
     ) -> Option<GuardedAccess> {
+        self.guard_for_mode(user, path, method, root, false).await
+    }
+    /// Authorize a destination that may replace a final symlink entry itself.
+    /// The canonical link path is checked, but the link target is not treated
+    /// as modified, matching DELETE's final-symlink semantics.
+    pub async fn guard_for_entry_replacement(
+        &self,
+        user: Option<&str>,
+        path: &str,
+        method: &Method,
+        root: &Path,
+    ) -> Option<GuardedAccess> {
+        self.guard_for_mode(user, path, method, root, true).await
+    }
+    async fn guard_for_mode(
+        &self,
+        user: Option<&str>,
+        path: &str,
+        method: &Method,
+        root: &Path,
+        replace_final_symlink: bool,
+    ) -> Option<GuardedAccess> {
         if self.empty {
             return Some(GuardedAccess::new(AccessPerm::ReadWrite));
         }
         let access_paths = self.access_paths_for(user)?;
-        self.guard_with_target(access_paths, path, method, root)
+        self.guard_with_target_mode(access_paths, path, method, root, replace_final_symlink)
             .await
     }
     /// Whether `user` may perform `method` on `path`, including the canonical

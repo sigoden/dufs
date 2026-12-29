@@ -604,8 +604,10 @@ impl Server {
             DufsErrorCode::IsADirectory.respond(res);
             return Ok(());
         }
+        // COPY overwrite replaces an existing destination entry itself rather
+        // than following a final destination symlink.
         if self
-            .guard_root_contained(&dest.path, RootGuardMode::Target)
+            .guard_root_contained(&dest.path, RootGuardMode::FinalSymlinkEntry)
             .await
         {
             DufsErrorCode::InvalidDestination.respond(res);
@@ -813,16 +815,6 @@ impl Server {
             return Ok(());
         }
 
-        // RFC 9110 §13.2.1: ignore conditional headers when the same request
-        // without them would have failed before processing request content.
-        if !self
-            .check_dav_preconditions(req.headers(), target, ctx.user(), res)
-            .await
-        {
-            return Ok(());
-        }
-        ensure_path_parent(&dest.path).await?;
-
         // A relative symlink's text resolves against its new parent after a
         // move; if that makes it loop back to an existing regular-file
         // destination, overwrite destroys the file. Missing or symlink
@@ -834,6 +826,16 @@ impl Server {
             );
             return Ok(());
         }
+
+        // RFC 9110 §13.2.1: ignore conditional headers when the same request
+        // without them would have failed before processing request content.
+        if !self
+            .check_dav_preconditions(req.headers(), target, ctx.user(), res)
+            .await
+        {
+            return Ok(());
+        }
+        ensure_path_parent(&dest.path).await?;
 
         // RFC 4918 §9.9.3: an existing destination is removed with Depth:
         // infinity before the move when Overwrite is T.
@@ -931,7 +933,8 @@ impl Server {
 
     /// RFC 4918 §9.8.3: a failure on an internal member of a collection COPY
     /// must be reported as 207 Multi-Status with the offending member's URL.
-    /// The partial copy at the destination is discarded.
+    /// Any partial copy already written at the destination is intentionally left
+    /// in place.
     fn respond_copy_failures(&self, dest: &Path, failures: &[CopyFailure], res: &mut Response) {
         let mut output = String::new();
         for failure in failures {
