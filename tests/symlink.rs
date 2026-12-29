@@ -133,20 +133,14 @@ fn move_directory_onto_directory_symlink_rejected(
         .header("Destination", format!("{}linkdir", server.url()))
         .header("Overwrite", "T")
         .send()?;
-    assert_eq!(resp.status(), 400);
+    assert_eq!(resp.status(), 204);
     assert_eq!(
-        resp.headers().get("x-dufs-error-code").unwrap(),
-        "invalid-destination"
-    );
-    assert_eq!(
-        std::fs::read_to_string(server.path().join("srcdir/file.txt"))?,
+        std::fs::read_to_string(server.path().join("linkdir/file.txt"))?,
         "DATA"
     );
-    assert!(std::fs::symlink_metadata(server.path().join("linkdir"))?.is_symlink());
-    assert_eq!(
-        std::fs::read_link(server.path().join("linkdir"))?,
-        std::path::PathBuf::from("realdir")
-    );
+    assert!(!server.path().join("srcdir").exists());
+    assert!(!std::fs::symlink_metadata(server.path().join("linkdir"))?.is_symlink());
+    assert!(server.path().join("realdir").is_dir());
     Ok(())
 }
 
@@ -1128,6 +1122,78 @@ fn move_onto_symlink_destination_through_alias_enforces_canonical_link_rule(
     Ok(())
 }
 
+/// Overwriting a final symlink destination with COPY through a symlink alias
+/// must honor a read-only rule on the canonical destination link entry.
+#[cfg(unix)]
+#[rstest]
+fn copy_onto_symlink_destination_through_alias_enforces_canonical_link_rule(
+    #[with(&["--auth", "alice:alice@/public:rw,/private:rw,/private/dest:ro", "-A"])]
+    server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir_all(server.path().join("public"))?;
+    std::fs::create_dir_all(server.path().join("private"))?;
+    std::fs::write(server.path().join("public/src.txt"), "SOURCE")?;
+    std::fs::write(server.path().join("private/target.txt"), "TARGET")?;
+    symlink_file("target.txt", server.path().join("private/dest"))?;
+    symlink_file("../private", server.path().join("public/alias"))?;
+
+    for dest in ["public/alias/dest", "private/dest"] {
+        let resp = fetch!(b"COPY", format!("{}public/src.txt", server.url()))
+            .basic_auth("alice", Some("alice"))
+            .header("Destination", format!("{}{}", server.url(), dest))
+            .header("Overwrite", "T")
+            .send()?;
+        assert_eq!(resp.status(), 403, "{dest}");
+    }
+    assert!(server.path().join("private/dest").is_symlink());
+    assert_eq!(
+        std::fs::read_link(server.path().join("private/dest"))?,
+        std::path::PathBuf::from("target.txt")
+    );
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("public/src.txt"))?,
+        "SOURCE"
+    );
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("private/target.txt"))?,
+        "TARGET"
+    );
+    Ok(())
+}
+
+/// A writable rule for the canonical link entry overrides a read-only parent
+/// when COPY replaces the link through a symlink alias.
+#[cfg(unix)]
+#[rstest]
+fn copy_onto_symlink_destination_through_alias_allows_canonical_override(
+    #[with(&["--auth", "alice:alice@/public:rw,/private:ro,/private/dest:rw", "-A"])]
+    server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir_all(server.path().join("public"))?;
+    std::fs::create_dir_all(server.path().join("private"))?;
+    std::fs::write(server.path().join("public/src.txt"), "SOURCE")?;
+    std::fs::write(server.path().join("public/target.txt"), "TARGET")?;
+    symlink_file("../public/target.txt", server.path().join("private/dest"))?;
+    symlink_file("../private", server.path().join("public/alias"))?;
+
+    let resp = fetch!(b"COPY", format!("{}public/src.txt", server.url()))
+        .basic_auth("alice", Some("alice"))
+        .header("Destination", format!("{}public/alias/dest", server.url()))
+        .header("Overwrite", "T")
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    assert!(!std::fs::symlink_metadata(server.path().join("private/dest"))?.is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("private/dest"))?,
+        "SOURCE"
+    );
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("public/target.txt"))?,
+        "TARGET"
+    );
+    Ok(())
+}
+
 /// A writable rule for the canonical link item overrides a read-only parent
 /// when the link is renamed through a symlink alias, provided the destination
 /// and the in-root link target are also writable.
@@ -1511,7 +1577,7 @@ fn dangling_symlink_target_dependent_methods(
     let resp = fetch!(b"PROPPATCH", &url).send()?;
     assert_eq!(resp.status(), 404);
     let resp = fetch!(b"UNLOCK", &url).send()?;
-    assert_eq!(resp.status(), 404);
+    assert_eq!(resp.status(), 501);
     let resp = fetch!(b"MKCOL", &url).send()?;
     assert_eq!(resp.status(), 405);
     assert!(std::fs::symlink_metadata(server.path().join("broken"))?.is_symlink());
@@ -1627,10 +1693,153 @@ fn copy_to_dangling_symlink_inside_root_creates_target(
         .header("Overwrite", "T")
         .send()?;
     assert_eq!(resp.status(), 204);
-    assert!(std::fs::symlink_metadata(server.path().join("link"))?.is_symlink());
+    assert!(!std::fs::symlink_metadata(server.path().join("link"))?.is_symlink());
     assert_eq!(
-        std::fs::read_to_string(server.path().join("target.txt"))?,
+        std::fs::read_to_string(server.path().join("link"))?,
         "This is test.txt"
+    );
+    assert!(!server.path().join("target.txt").exists());
+    Ok(())
+}
+
+/// COPY overwrite replaces a final destination symlink entry, so a link that
+/// points outside the served root is still replaceable without following it.
+#[cfg(unix)]
+#[rstest]
+fn copy_overwrite_external_symlink_replaces_entry(
+    #[with(&["-A"])] server: TestServer,
+    tmpdir: TempDir,
+) -> Result<(), Error> {
+    let outside = tmpdir.path().join("outside.txt");
+    std::fs::write(&outside, "OUTSIDE")?;
+    symlink_file(&outside, server.path().join("link"))?;
+
+    let resp = fetch!(b"COPY", format!("{}test.txt", server.url()))
+        .header("Destination", format!("{}link", server.url()))
+        .header("Overwrite", "F")
+        .send()?;
+    assert_eq!(resp.status(), 412);
+    assert!(server.path().join("link").is_symlink());
+
+    let resp = fetch!(b"COPY", format!("{}test.txt", server.url()))
+        .header("Destination", format!("{}link", server.url()))
+        .header("Overwrite", "T")
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    assert!(!std::fs::symlink_metadata(server.path().join("link"))?.is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("link"))?,
+        "This is test.txt"
+    );
+    assert_eq!(std::fs::read_to_string(&outside)?, "OUTSIDE");
+    Ok(())
+}
+
+/// COPY overwrite replaces the final link entry without modifying its target,
+/// so a read-only target rule must not block replacing a writable link.
+#[cfg(unix)]
+#[rstest]
+fn copy_overwrite_symlink_to_readonly_target_allowed(
+    #[with(&["--auth", "alice:alice@/public:rw,/private:ro", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir_all(server.path().join("public"))?;
+    std::fs::create_dir_all(server.path().join("private"))?;
+    std::fs::write(server.path().join("public/src.txt"), "SOURCE")?;
+    std::fs::write(server.path().join("private/target.txt"), "TARGET")?;
+    symlink_file("../private/target.txt", server.path().join("public/link"))?;
+
+    let resp = fetch!(b"COPY", format!("{}public/src.txt", server.url()))
+        .basic_auth("alice", Some("alice"))
+        .header("Destination", format!("{}public/link", server.url()))
+        .header("Overwrite", "T")
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    assert!(!std::fs::symlink_metadata(server.path().join("public/link"))?.is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("public/link"))?,
+        "SOURCE"
+    );
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("private/target.txt"))?,
+        "TARGET"
+    );
+    Ok(())
+}
+
+/// MOVE overwrite replaces the final link entry without modifying its target,
+/// so a read-only target rule must not block moving a file onto a writable link.
+#[cfg(unix)]
+#[rstest]
+fn move_over_file_onto_symlink_to_readonly_target_allowed(
+    #[with(&["--auth", "alice:alice@/public:rw,/private:ro", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    std::fs::create_dir_all(server.path().join("public"))?;
+    std::fs::create_dir_all(server.path().join("private"))?;
+    std::fs::write(server.path().join("public/src.txt"), "SOURCE")?;
+    std::fs::write(server.path().join("private/target.txt"), "TARGET")?;
+    symlink_file("../private/target.txt", server.path().join("public/link"))?;
+
+    let resp = fetch!(b"MOVE", format!("{}public/src.txt", server.url()))
+        .basic_auth("alice", Some("alice"))
+        .header("Destination", format!("{}public/link", server.url()))
+        .header("Overwrite", "T")
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    assert!(std::fs::symlink_metadata(server.path().join("public/src.txt")).is_err());
+    assert!(!std::fs::symlink_metadata(server.path().join("public/link"))?.is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("public/link"))?,
+        "SOURCE"
+    );
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("private/target.txt"))?,
+        "TARGET"
+    );
+    Ok(())
+}
+
+/// Moving a symlink to a destination whose parent does not exist must not be
+/// mistaken for a symlink loop.
+#[cfg(unix)]
+#[rstest]
+fn move_symlink_to_missing_parent_allowed(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    symlink_file("target.txt", server.path().join("link"))?;
+
+    let resp = fetch!(b"MOVE", format!("{}link", server.url()))
+        .header("Destination", format!("{}newdir/moved", server.url()))
+        .send()?;
+    assert_eq!(resp.status(), 201);
+    assert!(server.path().join("newdir/moved").is_symlink());
+    assert_eq!(
+        std::fs::read_link(server.path().join("newdir/moved"))?,
+        std::path::PathBuf::from("target.txt")
+    );
+    assert!(std::fs::symlink_metadata(server.path().join("link")).is_err());
+    Ok(())
+}
+
+/// The symlink-loop validation is a non-precondition check, so it must run
+/// before conditional headers are evaluated.
+#[cfg(unix)]
+#[rstest]
+fn move_symlink_cycle_validation_precedes_preconditions(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    std::fs::write(server.path().join("dest.txt"), "DATA")?;
+    symlink_file("dest.txt", server.path().join("link"))?;
+
+    let resp = fetch!(b"MOVE", format!("{}link", server.url()))
+        .header("Destination", format!("{}dest.txt", server.url()))
+        .header("Overwrite", "T")
+        .header("If-Match", "\"stale\"")
+        .send()?;
+    assert_eq!(resp.status(), 403);
+    assert!(server.path().join("link").is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("dest.txt"))?,
+        "DATA"
     );
     Ok(())
 }
@@ -1699,9 +1908,10 @@ fn move_dir_onto_dangling_symlink_rejected(
         .header("Destination", format!("{}broken", server.url()))
         .header("Overwrite", "T")
         .send()?;
-    assert_eq!(resp.status(), 400);
-    assert!(server.path().join("srcdir/file.txt").is_file());
-    assert!(std::fs::symlink_metadata(server.path().join("broken"))?.is_symlink());
+    assert_eq!(resp.status(), 204);
+    assert!(!server.path().join("srcdir").exists());
+    assert!(server.path().join("broken/file.txt").is_file());
+    assert!(!std::fs::symlink_metadata(server.path().join("broken"))?.is_symlink());
     Ok(())
 }
 
@@ -1908,7 +2118,7 @@ fn move_directory_under_sibling_symlink_allowed(
 ) -> Result<(), Error> {
     std::fs::create_dir(server.path().join("realdir"))?;
     std::fs::write(server.path().join("realdir/file.txt"), "data")?;
-    std::fs::create_dir(server.path().join("other"))?;
+    std::fs::create_dir_all(server.path().join("other/sub"))?;
     symlink_dir("other", server.path().join("sibling_link"))?;
 
     let resp = fetch!(b"MOVE", format!("{}realdir", server.url()))

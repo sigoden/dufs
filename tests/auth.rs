@@ -297,7 +297,7 @@ fn auth_options_allow_reflects_authenticated_permission(
     assert_eq!(resp.status(), 200);
     assert_eq!(
         resp.headers().get("allow").unwrap(),
-        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,DELETE,MOVE,LOCK,UNLOCK"
+        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,DELETE,MOVE"
     );
     Ok(())
 }
@@ -311,7 +311,7 @@ fn auth_anonymous_options_allow_reflects_permission(
     assert_eq!(resp.status(), 200);
     assert_eq!(
         resp.headers().get("allow").unwrap(),
-        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,DELETE,MOVE,LOCK,UNLOCK"
+        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,DELETE,MOVE"
     );
     Ok(())
 }
@@ -1130,6 +1130,28 @@ fn token_auth(#[with(&["-a", "user:pass@/"])] server: TestServer) -> Result<(), 
 }
 
 #[rstest]
+fn token_auth_ignores_webdav_if_header(
+    #[with(&["-a", "user:pass@/"])] server: TestServer,
+) -> Result<(), Error> {
+    let token_url = format!("{}index.html?tokengen", server.url());
+    let token = fetch!(b"GET", &token_url)
+        .basic_auth("user", Some("pass"))
+        .send()?
+        .text()?;
+    let url = format!("{}index.html?token={token}", server.url());
+
+    let resp = fetch!(b"GET", &url).header("If", "([\"stale\"])").send()?;
+    assert_eq!(resp.status(), 200);
+
+    // Tagged conditions must not probe resources outside the token's scope.
+    let resp = fetch!(b"GET", &url)
+        .header("If", "</test.html> ([\"stale\"])")
+        .send()?;
+    assert_eq!(resp.status(), 200);
+    Ok(())
+}
+
+#[rstest]
 fn token_auth_with_configured_secret(
     #[with(&["-a", "user:pass@/", "--set", "tokengen-secret=test-secret"])] server: TestServer,
 ) -> Result<(), Error> {
@@ -1407,6 +1429,7 @@ fn move_destination_allowed_without_restricted_descendant(
 ) -> Result<(), Error> {
     std::fs::create_dir_all(server.path().join("stage/shared"))?;
     std::fs::write(server.path().join("stage/shared/file.txt"), "ok")?;
+    std::fs::create_dir_all(server.path().join("team"))?;
 
     let resp = fetch!(b"MOVE", format!("{}stage", server.url()))
         .basic_auth("user", Some("pass"))

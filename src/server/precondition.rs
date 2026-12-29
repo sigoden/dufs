@@ -211,6 +211,12 @@ pub(crate) fn check_preconditions(
     }
 }
 
+/// Target state used to evaluate conditional headers for a WebDAV operation.
+pub(crate) struct PreconditionTarget<'a> {
+    pub(crate) meta: Option<&'a Metadata>,
+    pub(crate) exists: bool,
+}
+
 /// Check conditional headers against a target path. Used by the WebDAV
 /// methods, where a failed `If-None-Match` must yield `412`, not `304`.
 ///
@@ -232,6 +238,359 @@ pub(crate) fn check_preconditions_for_meta(
         NotModifiedPolicy::Reject,
         res,
     )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IfCondition {
+    StateToken { negated: bool },
+    Etag { value: String, negated: bool },
+}
+
+#[derive(Debug)]
+enum ParsedIfHeader {
+    NoTag(Vec<Vec<IfCondition>>),
+    Tagged(Vec<(String, Vec<Vec<IfCondition>>)>),
+}
+
+struct IfParser<'a> {
+    input: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> IfParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            input: input.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.input.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t')) {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_quoted(&mut self, open: u8, close: u8) -> Result<String, ()> {
+        if self.peek() != Some(open) {
+            return Err(());
+        }
+        self.pos += 1;
+        let start = self.pos;
+        while let Some(byte) = self.peek() {
+            if byte == close {
+                let value = std::str::from_utf8(&self.input[start..self.pos])
+                    .map_err(|_| ())?
+                    .to_string();
+                self.pos += 1;
+                return Ok(value);
+            }
+            self.pos += 1;
+        }
+        Err(())
+    }
+
+    /// Parse `[entity-tag]` (RFC 4918 §10.4.1). The ETag itself is a quoted
+    /// string with an optional `W/` prefix, so `]` may legally appear inside
+    /// the quoted opaque tag.
+    fn parse_etag(&mut self) -> Result<String, ()> {
+        if self.peek() != Some(b'[') {
+            return Err(());
+        }
+        self.pos += 1;
+        let weak = self
+            .input
+            .get(self.pos..)
+            .is_some_and(|r| r.starts_with(b"W/"));
+        if weak {
+            self.pos += 2;
+        }
+        if self.peek() != Some(b'"') {
+            return Err(());
+        }
+        self.pos += 1;
+        let start = self.pos;
+        while let Some(byte) = self.peek() {
+            if byte == b'"' {
+                let opaque = std::str::from_utf8(&self.input[start..self.pos])
+                    .map_err(|_| ())?
+                    .to_string();
+                self.pos += 1;
+                if self.peek() != Some(b']') {
+                    return Err(());
+                }
+                self.pos += 1;
+                return Ok(if weak {
+                    format!("W/\"{opaque}\"")
+                } else {
+                    format!("\"{opaque}\"")
+                });
+            }
+            self.pos += 1;
+        }
+        Err(())
+    }
+
+    fn parse_condition(&mut self) -> Result<IfCondition, ()> {
+        self.skip_ws();
+        let not_keyword = self
+            .input
+            .get(self.pos..)
+            .is_some_and(|rest| rest.len() >= 3 && rest[..3].eq_ignore_ascii_case(b"Not"));
+        let negated = if not_keyword
+            && !self
+                .input
+                .get(self.pos + 3)
+                .is_some_and(|byte| !matches!(byte, b' ' | b'\t' | b'<' | b'['))
+        {
+            self.pos += 3;
+            self.skip_ws();
+            true
+        } else {
+            false
+        };
+        match self.peek() {
+            Some(b'<') => {
+                let _ = self.parse_quoted(b'<', b'>')?;
+                Ok(IfCondition::StateToken { negated })
+            }
+            Some(b'[') => Ok(IfCondition::Etag {
+                value: self.parse_etag()?,
+                negated,
+            }),
+            _ => Err(()),
+        }
+    }
+
+    fn parse_list(&mut self) -> Result<Vec<IfCondition>, ()> {
+        self.skip_ws();
+        if self.peek() != Some(b'(') {
+            return Err(());
+        }
+        self.pos += 1;
+        let mut conditions = Vec::new();
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                Some(b')') => {
+                    self.pos += 1;
+                    break;
+                }
+                Some(_) => conditions.push(self.parse_condition()?),
+                None => return Err(()),
+            }
+        }
+        if conditions.is_empty() {
+            return Err(());
+        }
+        Ok(conditions)
+    }
+
+    fn parse_lists(&mut self) -> Result<Vec<Vec<IfCondition>>, ()> {
+        let mut lists = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'(') {
+                break;
+            }
+            lists.push(self.parse_list()?);
+        }
+        if lists.is_empty() {
+            return Err(());
+        }
+        Ok(lists)
+    }
+
+    fn parse(mut self) -> Result<ParsedIfHeader, ()> {
+        self.skip_ws();
+        let parsed = if self.peek() == Some(b'<') {
+            let mut tagged = Vec::new();
+            while self.peek().is_some() {
+                self.skip_ws();
+                if self.peek().is_none() {
+                    break;
+                }
+                let resource = self.parse_quoted(b'<', b'>')?;
+                let lists = self.parse_lists()?;
+                tagged.push((resource, lists));
+            }
+            if tagged.is_empty() {
+                return Err(());
+            }
+            ParsedIfHeader::Tagged(tagged)
+        } else {
+            let lists = self.parse_lists()?;
+            self.skip_ws();
+            if self.pos != self.input.len() {
+                return Err(());
+            }
+            ParsedIfHeader::NoTag(lists)
+        };
+        Ok(parsed)
+    }
+}
+
+fn dav_etag_from_meta(meta: &Metadata) -> Option<String> {
+    if meta.is_file() {
+        etag_from_metadata(meta)
+    } else {
+        None
+    }
+}
+
+fn strip_weak_etag(value: &str) -> &str {
+    value.strip_prefix("W/").unwrap_or(value)
+}
+
+fn if_etag_matches(candidate: &str, current: Option<&str>) -> bool {
+    let Some(current) = current else {
+        return false;
+    };
+    strip_weak_etag(candidate) == strip_weak_etag(current)
+}
+
+fn if_list_passes(conditions: &[IfCondition], etag: Option<&str>) -> bool {
+    conditions.iter().all(|condition| {
+        let matched = match condition {
+            // This server does not implement locking, so no state token can
+            // match any resource.
+            IfCondition::StateToken { .. } => false,
+            IfCondition::Etag { value, .. } => if_etag_matches(value, etag),
+        };
+        match condition {
+            IfCondition::StateToken { negated } | IfCondition::Etag { negated, .. } => {
+                if *negated {
+                    !matched
+                } else {
+                    matched
+                }
+            }
+        }
+    })
+}
+
+impl Server {
+    async fn if_resource_etag(
+        &self,
+        tag: &str,
+        headers: &HeaderMap<HeaderValue>,
+        user: Option<&str>,
+    ) -> Option<String> {
+        let uri: Uri = tag.parse().ok()?;
+        if let Some(authority) = uri.authority() {
+            match headers.get("host").and_then(|value| value.to_str().ok()) {
+                Some(host) if host.eq_ignore_ascii_case(authority.as_str()) => {}
+                _ => return None,
+            }
+        }
+        let relative = self.resolve_path(uri.path())?;
+        let access = self
+            .args
+            .auth
+            .guard_for(user, &relative, &Method::GET, &self.args.serve_path)
+            .await?;
+        let path = match self.resolve_fs_path(&relative).await {
+            FsPathResolution::Found(path) => path,
+            _ => return None,
+        };
+        if self
+            .guard_root_contained(&path, RootGuardMode::Target)
+            .await
+        {
+            return None;
+        }
+        let meta = fs::metadata(path).await.ok()?;
+        // Mirror the GET/PROPFIND handlers: only regular files expose ETag
+        // validators, and index-only access does not expose file content.
+        if access.perm().indexonly() {
+            return None;
+        }
+        dav_etag_from_meta(&meta)
+    }
+
+    /// Evaluate the WebDAV `If` header (RFC 4918 §10.4). Without locking, all
+    /// state tokens are treated as non-matching, while ETag conditions still
+    /// work. Returns `None` for a malformed header.
+    pub(crate) async fn evaluate_if_header(
+        &self,
+        headers: &HeaderMap<HeaderValue>,
+        meta: Option<&Metadata>,
+        user: Option<&str>,
+    ) -> Option<bool> {
+        let mut values = headers.get_all("if").iter();
+        let value = values.next()?;
+        if values.next().is_some() {
+            return None;
+        }
+        let value = value.to_str().ok()?;
+        let parsed = IfParser::new(value).parse().ok()?;
+        let request_etag = meta.and_then(dav_etag_from_meta);
+        match parsed {
+            ParsedIfHeader::NoTag(lists) => Some(
+                lists
+                    .iter()
+                    .any(|list| if_list_passes(list, request_etag.as_deref())),
+            ),
+            ParsedIfHeader::Tagged(tagged) => {
+                let mut passed = false;
+                for (tag, lists) in tagged {
+                    let etag = self.if_resource_etag(&tag, headers, user).await;
+                    if lists
+                        .iter()
+                        .any(|list| if_list_passes(list, etag.as_deref()))
+                    {
+                        passed = true;
+                        break;
+                    }
+                }
+                Some(passed)
+            }
+        }
+    }
+
+    /// Evaluate the `If` header, responding with `412` on a failed condition or
+    /// `400` on a malformed header. Returns whether the request may proceed.
+    pub(crate) async fn check_if_header(
+        &self,
+        headers: &HeaderMap<HeaderValue>,
+        meta: Option<&Metadata>,
+        user: Option<&str>,
+        res: &mut Response,
+    ) -> bool {
+        if !headers.contains_key("if") {
+            return true;
+        }
+        match self.evaluate_if_header(headers, meta, user).await {
+            Some(true) => true,
+            Some(false) => {
+                DufsErrorCode::PreconditionFailed.respond(res);
+                false
+            }
+            None => {
+                status_bad_request(res, "Invalid If header");
+                false
+            }
+        }
+    }
+
+    /// Evaluate WebDAV conditional headers, checking `If` first so a failed or
+    /// malformed `If` takes precedence over other conditional headers
+    /// (RFC 9110 §13.2.1, RFC 4918 §10.4). Called only after all
+    /// non-precondition validations have passed.
+    pub(crate) async fn check_dav_preconditions(
+        &self,
+        headers: &HeaderMap<HeaderValue>,
+        target: PreconditionTarget<'_>,
+        user: Option<&str>,
+        res: &mut Response,
+    ) -> bool {
+        self.check_if_header(headers, target.meta, user, res).await
+            && check_preconditions_for_meta(headers, target.meta, target.exists, res)
+    }
 }
 
 #[cfg(test)]

@@ -113,17 +113,27 @@ impl Server {
             return None;
         };
 
-        let guard = self
-            .args
-            .auth
-            .guard_for(user, &dest_path, req.method(), &self.args.serve_path)
-            .await;
+        let guard = if matches!(req.method().as_str(), "COPY" | "MOVE") {
+            // COPY/MOVE overwrite removes an existing destination entry,
+            // including a final symlink entry, without touching the link target.
+            self.args
+                .auth
+                .guard_for_entry_replacement(user, &dest_path, req.method(), &self.args.serve_path)
+                .await
+        } else {
+            self.args
+                .auth
+                .guard_for(user, &dest_path, req.method(), &self.args.serve_path)
+                .await
+        };
 
         let Some(access_paths) = guard else {
             DufsErrorCode::Forbidden.respond(res);
             return None;
         };
-        if req.method().as_str() == "MOVE" && Self::has_restricted_descendant(&access_paths) {
+        if matches!(req.method().as_str(), "MOVE" | "COPY")
+            && Self::has_restricted_descendant(&access_paths)
+        {
             DufsErrorCode::ReadonlyDescendant.respond(res);
             return None;
         }

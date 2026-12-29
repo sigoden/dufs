@@ -121,8 +121,12 @@ fn copy_directory(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     let resp = fetch!(b"COPY", format!("{}dir1/", server.url()))
         .header("Destination", format!("{}copied", server.url()))
         .send()?;
-    assert_eq!(resp.status(), 403);
-    assert_eq!(error_code(&resp), Some("is-a-directory"));
+    assert_eq!(resp.status(), 201);
+    assert!(server.path().join("copied").is_dir());
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("copied/test.txt"))?,
+        "This is dir1/test.txt"
+    );
     Ok(())
 }
 
@@ -133,7 +137,7 @@ fn mkcol_already_exists(#[with(&["-A"])] server: TestServer) -> Result<(), Error
     assert_eq!(error_code(&resp), Some("already-exists"));
     assert_eq!(
         resp.headers().get("allow").unwrap(),
-        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PROPPATCH,DELETE,MOVE,UNLOCK"
+        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,COPY,PROPPATCH,DELETE,MOVE"
     );
     Ok(())
 }
@@ -232,10 +236,13 @@ fn move_file_onto_directory(#[with(&["-A"])] server: TestServer) -> Result<(), E
     let resp = fetch!(b"MOVE", format!("{}test.txt", server.url()))
         .header("Destination", format!("{}dir1/", server.url()))
         .send()?;
-    assert_eq!(resp.status(), 400);
-    assert_eq!(error_code(&resp), Some("invalid-destination"));
-    assert!(server.path().join("test.txt").is_file());
-    assert!(server.path().join("dir1/index.html").is_file());
+    assert_eq!(resp.status(), 204);
+    assert!(!server.path().join("test.txt").exists());
+    assert!(server.path().join("dir1").is_file());
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("dir1"))?,
+        "This is test.txt"
+    );
     Ok(())
 }
 
@@ -245,15 +252,15 @@ fn copy_file_onto_directory(#[with(&["-A"])] server: TestServer) -> Result<(), E
         .header("Destination", format!("{}dir1/", server.url()))
         .header("Overwrite", "T")
         .send()?;
-    assert_eq!(resp.status(), 400);
-    assert_eq!(error_code(&resp), Some("invalid-destination"));
+    assert_eq!(resp.status(), 204);
     assert_eq!(
         std::fs::read_to_string(server.path().join("test.txt"))?,
         "This is test.txt"
     );
+    assert!(server.path().join("dir1").is_file());
     assert_eq!(
-        std::fs::read_to_string(server.path().join("dir1/index.html"))?,
-        "This is dir1/index.html"
+        std::fs::read_to_string(server.path().join("dir1"))?,
+        "This is test.txt"
     );
     Ok(())
 }
@@ -268,9 +275,13 @@ fn copy_file_onto_directory_symlink(#[with(&["-A"])] server: TestServer) -> Resu
         .header("Destination", format!("{}dirlink", server.url()))
         .header("Overwrite", "T")
         .send()?;
-    assert_eq!(resp.status(), 400);
-    assert_eq!(error_code(&resp), Some("invalid-destination"));
-    assert!(std::fs::symlink_metadata(server.path().join("dirlink"))?.is_symlink());
+    assert_eq!(resp.status(), 204);
+    assert!(!std::fs::symlink_metadata(server.path().join("dirlink"))?.is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("dirlink"))?,
+        "This is test.txt"
+    );
+    assert!(server.path().join("real-dir").is_dir());
     Ok(())
 }
 
@@ -342,10 +353,16 @@ fn move_directory_onto_non_empty_directory(
     let resp = fetch!(b"MOVE", format!("{}dir1", server.url()))
         .header("Destination", format!("{}dir2/", server.url()))
         .send()?;
-    assert_eq!(resp.status(), 409);
-    assert_eq!(error_code(&resp), Some("conflict"));
-    assert!(server.path().join("dir1/test.txt").is_file());
-    assert!(server.path().join("dir2/test.txt").is_file());
+    assert_eq!(resp.status(), 204);
+    assert!(!server.path().join("dir1").exists());
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("dir2/test.txt"))?,
+        "This is dir1/test.txt"
+    );
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("dir2/index.html"))?,
+        "This is dir1/index.html"
+    );
     Ok(())
 }
 

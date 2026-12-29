@@ -11,7 +11,9 @@ use crate::fs::{
     ResolvedTarget,
 };
 use crate::html::{detect_noscript, generate_noscript_html};
-use crate::http::{body_full, drain_or_close_body, IncomingStream, LengthLimitedStream};
+use crate::http::{
+    body_full, drain_or_close_body, has_connection_close, IncomingStream, LengthLimitedStream,
+};
 use crate::http_logger::sanitize_log_value;
 use crate::utils::{
     contains_ntfs_stream_syntax, decode_uri, encode_uri, get_file_name, is_valid_new_component,
@@ -29,13 +31,13 @@ use headers::{
     HeaderMap, HeaderMapExt, IfMatch, IfModifiedSince, IfNoneMatch, IfRange, IfUnmodifiedSince,
     LastModified,
 };
-use http_body_util::{combinators::BoxBody, BodyExt, StreamBody};
+use http_body_util::{combinators::BoxBody, BodyExt, Limited, StreamBody};
 use hyper::body::Frame;
 use hyper::{
-    body::Incoming,
+    body::{Body, Incoming},
     header::{
         HeaderValue, AUTHORIZATION, CONNECTION, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
-        CONTENT_TYPE, EXPECT, IF_RANGE, RANGE,
+        CONTENT_TYPE, EXPECT, IF_RANGE, RANGE, TRANSFER_ENCODING,
     },
     Method, StatusCode, Uri,
 };
@@ -84,6 +86,100 @@ pub type Response = hyper::Response<BoxBody<Bytes, anyhow::Error>>;
 pub struct CallOutcome {
     pub response: Response,
     pub linger_needed: bool,
+}
+
+const DAV_XML_BODY_LIMIT: usize = 1024 * 1024;
+
+enum DavBodyError {
+    TooLarge,
+    Read(anyhow::Error),
+}
+
+/// Detect a request body without buffering arbitrary content. A chunked body
+/// with zero chunks is not `is_end_stream()` before the first poll, so read up
+/// to one byte to distinguish an empty body from a real payload.
+async fn request_has_body(body: &mut Option<Incoming>) -> std::result::Result<bool, DavBodyError> {
+    let Some(incoming) = body.take() else {
+        return Ok(false);
+    };
+    if incoming.is_end_stream() {
+        return Ok(false);
+    }
+    match Limited::new(incoming, 1).collect().await {
+        Ok(collected) => Ok(!collected.to_bytes().is_empty()),
+        Err(err) if err.is::<http_body_util::LengthLimitError>() => Ok(true),
+        Err(err) => Err(DavBodyError::Read(anyhow::Error::msg(err))),
+    }
+}
+
+fn request_declares_body(headers: &HeaderMap<HeaderValue>) -> bool {
+    if headers.contains_key(TRANSFER_ENCODING) {
+        return true;
+    }
+    headers.get_all(CONTENT_LENGTH).iter().any(|value| {
+        value
+            .to_str()
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .is_some_and(|length| length > 0)
+    })
+}
+
+async fn reject_unexpected_dav_body(
+    headers: &HeaderMap<HeaderValue>,
+    expect_continue: bool,
+    body: &mut Option<Incoming>,
+    res: &mut Response,
+) -> bool {
+    // Polling the body while a 100-continue response is pending makes hyper
+    // send `100 Continue` before the final rejection. Use the headers to
+    // detect a declared body instead, so rejected requests get an immediate
+    // 415 without inviting the client to upload.
+    let has_body = if expect_continue && request_declares_body(headers) {
+        true
+    } else {
+        match request_has_body(body).await {
+            Ok(has_body) => has_body,
+            Err(err) => {
+                respond_dav_body_error(res, err);
+                return true;
+            }
+        }
+    };
+    if !has_body {
+        return false;
+    }
+    res.headers_mut()
+        .insert(CONNECTION, HeaderValue::from_static("close"));
+    status_unsupported_media_type(res);
+    true
+}
+
+async fn read_dav_body(body: &mut Option<Incoming>) -> std::result::Result<Bytes, DavBodyError> {
+    let Some(incoming) = body.take() else {
+        return Ok(Bytes::new());
+    };
+    match Limited::new(incoming, DAV_XML_BODY_LIMIT).collect().await {
+        Ok(collected) => Ok(collected.to_bytes()),
+        Err(err) if err.is::<http_body_util::LengthLimitError>() => Err(DavBodyError::TooLarge),
+        Err(err) => Err(DavBodyError::Read(anyhow::Error::msg(err))),
+    }
+}
+
+fn respond_dav_body_error(res: &mut Response, err: DavBodyError) {
+    match err {
+        DavBodyError::TooLarge => {
+            res.headers_mut()
+                .insert(CONNECTION, HeaderValue::from_static("close"));
+            status_payload_too_large(res);
+        }
+        DavBodyError::Read(err) => {
+            log::debug!("failed to read WebDAV request body: {err}");
+            res.headers_mut()
+                .insert(CONNECTION, HeaderValue::from_static("close"));
+            DufsErrorCode::InternalError.respond(res);
+        }
+    }
 }
 
 /// Shared state for handlers that serve a request after authentication.
@@ -196,7 +292,7 @@ impl Server {
             }
             res
         } else {
-            match self.handle(head_req, &mut body).await {
+            match self.handle(head_req, &mut body, expect_continue).await {
                 Ok(res) => {
                     http_log_data.insert("status".to_string(), res.status().as_u16().to_string());
                     if !skip_access_log {
@@ -233,6 +329,12 @@ impl Server {
                 &mut res,
             )
             .await;
+        } else if req_version == hyper::Version::HTTP_11 && has_connection_close(&res) {
+            // A handler already took the body (for example to reject an
+            // oversized or unexpected WebDAV XML body) and asked to close the
+            // connection. Linger before dropping the socket so unread request
+            // bytes cannot trigger a TCP reset that discards the response.
+            linger_needed = true;
         }
 
         if enable_cors {
@@ -244,7 +346,12 @@ impl Server {
         })
     }
 
-    pub async fn handle(&self, req: HeadRequest, body: &mut Option<Incoming>) -> Result<Response> {
+    pub async fn handle(
+        &self,
+        req: HeadRequest,
+        body: &mut Option<Incoming>,
+        expect_continue: bool,
+    ) -> Result<Response> {
         let mut res = Response::default();
 
         let req_path = req.uri().path();
@@ -394,6 +501,9 @@ impl Server {
 
         let entry_meta = fs::symlink_metadata(path).await.ok();
         let entry_exists = entry_meta.is_some();
+        let entry_is_symlink = entry_meta
+            .as_ref()
+            .is_some_and(|meta| meta.file_type().is_symlink());
         let meta = match entry_meta {
             Some(meta) if meta.file_type().is_symlink() => fs::metadata(path).await.ok(),
             meta => meta,
@@ -404,6 +514,7 @@ impl Server {
             Some(meta) => (meta.is_dir(), meta.is_file(), meta.len()),
             None => (false, false, 0),
         };
+        let is_symlink_dir = entry_is_symlink && is_dir;
 
         let allow_upload = self.args.allow_upload;
         let allow_delete = self.args.allow_delete;
@@ -419,6 +530,7 @@ impl Server {
             AllowTarget {
                 is_dir,
                 is_file,
+                is_symlink_dir,
                 entry_miss,
                 target_miss,
             },
@@ -439,7 +551,10 @@ impl Server {
             self.handle_not_found(&ctx, &mut res).await?;
             return Ok(res);
         }
-
+        // WebDAV `If` is evaluated inside each method branch after its
+        // non-precondition checks. GET/HEAD/OPTIONS keep their existing
+        // conditional handling; share-token authentication only applies to
+        // GET/HEAD, so tagged resource lookups never run for token requests.
         match &method {
             &Method::GET | &Method::HEAD => {
                 if is_dir {
@@ -513,12 +628,18 @@ impl Server {
                     DufsErrorCode::PartialPutNotSupported.respond(&mut res);
                 } else if !allow_delete && size > 0 {
                     DufsErrorCode::DeleteDisabled.respond(&mut res);
-                } else if check_preconditions_for_meta(
-                    headers,
-                    meta.as_ref(),
-                    meta.is_some(),
-                    &mut res,
-                ) {
+                } else if self
+                    .check_dav_preconditions(
+                        headers,
+                        PreconditionTarget {
+                            meta: meta.as_ref(),
+                            exists: meta.is_some(),
+                        },
+                        ctx.user(),
+                        &mut res,
+                    )
+                    .await
+                {
                     let body = body
                         .take()
                         .ok_or_else(|| anyhow!("request body already consumed"))?;
@@ -545,12 +666,18 @@ impl Server {
                                 DufsErrorCode::DeleteDisabled.respond(&mut res);
                                 return Ok(res);
                             }
-                            if !check_preconditions_for_meta(
-                                headers,
-                                meta.as_ref(),
-                                meta.is_some(),
-                                &mut res,
-                            ) {
+                            if !self
+                                .check_dav_preconditions(
+                                    headers,
+                                    PreconditionTarget {
+                                        meta: meta.as_ref(),
+                                        exists: meta.is_some(),
+                                    },
+                                    ctx.user(),
+                                    &mut res,
+                                )
+                                .await
+                            {
                                 return Ok(res);
                             }
                             let body = body
@@ -575,13 +702,21 @@ impl Server {
                     // is not traversed.
                     if is_dir && Self::has_restricted_descendant(&ctx.access_paths) {
                         DufsErrorCode::ReadonlyDescendant.respond(&mut res);
-                    } else if check_preconditions_for_meta(
-                        headers,
-                        meta.as_ref(),
-                        entry_exists,
-                        &mut res,
-                    ) {
-                        self.handle_delete(path, is_dir, &mut res).await?
+                    } else if !reject_unexpected_dav_body(headers, expect_continue, body, &mut res)
+                        .await
+                        && self
+                            .check_dav_preconditions(
+                                headers,
+                                PreconditionTarget {
+                                    meta: meta.as_ref(),
+                                    exists: entry_exists,
+                                },
+                                ctx.user(),
+                                &mut res,
+                            )
+                            .await
+                    {
+                        self.handle_delete(path, &mut res).await?
                     }
                 } else {
                     status_not_found(&mut res);
@@ -594,29 +729,93 @@ impl Server {
                             // see https://github.com/sigoden/dufs/issues/229
                             ctx.access_paths = GuardedAccess::new(AccessPerm::ReadOnly);
                         }
-                        if !check_preconditions_for_meta(
-                            headers,
-                            meta.as_ref(),
-                            meta.is_some(),
-                            &mut res,
-                        ) {
+                        let Some(depth) = handler::DavDepth::parse_propfind(headers) else {
+                            DufsErrorCode::InvalidDepth.respond(&mut res);
+                            return Ok(res);
+                        };
+                        if handler::reject_propfind_infinite_depth(depth, &mut res) {
                             return Ok(res);
                         }
-                        self.handle_propfind_dir(path, &ctx, &mut res).await?;
+                        let body = match read_dav_body(body).await {
+                            Ok(body) => body,
+                            Err(err) => {
+                                respond_dav_body_error(&mut res, err);
+                                return Ok(res);
+                            }
+                        };
+                        let request = match handler::parse_propfind_body(&body) {
+                            Ok(request) => request,
+                            Err(handler::PropfindBodyError::TooManyProperties) => {
+                                status_bad_request(
+                                    &mut res,
+                                    "Too many properties in PROPFIND request (max 32)",
+                                );
+                                return Ok(res);
+                            }
+                            Err(handler::PropfindBodyError::Invalid) => {
+                                status_bad_request(&mut res, "Invalid PROPFIND XML body");
+                                return Ok(res);
+                            }
+                        };
+                        if !self
+                            .check_dav_preconditions(
+                                headers,
+                                PreconditionTarget {
+                                    meta: meta.as_ref(),
+                                    exists: meta.is_some(),
+                                },
+                                ctx.user(),
+                                &mut res,
+                            )
+                            .await
+                        {
+                            return Ok(res);
+                        }
+                        self.handle_propfind_dir(path, depth, &request, &ctx, &mut res)
+                            .await?;
                     } else if is_file {
                         if ctx.access_paths.perm().indexonly() {
                             DufsErrorCode::Forbidden.respond(&mut res);
                             return Ok(res);
                         }
-                        if !check_preconditions_for_meta(
-                            headers,
-                            meta.as_ref(),
-                            meta.is_some(),
-                            &mut res,
-                        ) {
+                        // RFC 4918 §10.2: Depth is ignored for resources without
+                        // internal members (regular files).
+                        let body = match read_dav_body(body).await {
+                            Ok(body) => body,
+                            Err(err) => {
+                                respond_dav_body_error(&mut res, err);
+                                return Ok(res);
+                            }
+                        };
+                        let request = match handler::parse_propfind_body(&body) {
+                            Ok(request) => request,
+                            Err(handler::PropfindBodyError::TooManyProperties) => {
+                                status_bad_request(
+                                    &mut res,
+                                    "Too many properties in PROPFIND request (max 32)",
+                                );
+                                return Ok(res);
+                            }
+                            Err(handler::PropfindBodyError::Invalid) => {
+                                status_bad_request(&mut res, "Invalid PROPFIND XML body");
+                                return Ok(res);
+                            }
+                        };
+                        if !self
+                            .check_dav_preconditions(
+                                headers,
+                                PreconditionTarget {
+                                    meta: meta.as_ref(),
+                                    exists: meta.is_some(),
+                                },
+                                ctx.user(),
+                                &mut res,
+                            )
+                            .await
+                        {
                             return Ok(res);
                         }
-                        self.handle_propfind_file(path, &mut res).await?;
+                        self.handle_propfind_file(path, &request, &mut res).await?;
                     } else {
                         status_not_found(&mut res);
                     }
@@ -625,13 +824,40 @@ impl Server {
                     if !allow_upload {
                         DufsErrorCode::UploadDisabled.respond(&mut res);
                     } else if !target_miss {
-                        if check_preconditions_for_meta(
-                            headers,
-                            meta.as_ref(),
-                            meta.is_some(),
-                            &mut res,
-                        ) {
-                            self.handle_proppatch(req_path, &mut res).await?;
+                        let body = match read_dav_body(body).await {
+                            Ok(body) => body,
+                            Err(err) => {
+                                respond_dav_body_error(&mut res, err);
+                                return Ok(res);
+                            }
+                        };
+                        let props = match handler::parse_proppatch_body(&body) {
+                            Ok(props) => props,
+                            Err(handler::ProppatchBodyError::TooManyProperties) => {
+                                status_bad_request(
+                                    &mut res,
+                                    "Too many properties in PROPPATCH request (max 32)",
+                                );
+                                return Ok(res);
+                            }
+                            Err(handler::ProppatchBodyError::Invalid) => {
+                                status_bad_request(&mut res, "Invalid PROPPATCH XML body");
+                                return Ok(res);
+                            }
+                        };
+                        if self
+                            .check_dav_preconditions(
+                                headers,
+                                PreconditionTarget {
+                                    meta: meta.as_ref(),
+                                    exists: meta.is_some(),
+                                },
+                                ctx.user(),
+                                &mut res,
+                            )
+                            .await
+                        {
+                            self.handle_proppatch(req_path, props, &mut res).await?;
                         }
                     } else {
                         status_not_found(&mut res);
@@ -643,12 +869,20 @@ impl Server {
                     } else if !entry_miss {
                         DufsErrorCode::AlreadyExists
                             .respond_method_not_allowed(&mut res, &allow_without(&allow, "MKCOL"));
-                    } else if check_preconditions_for_meta(
-                        headers,
-                        meta.as_ref(),
-                        meta.is_some(),
-                        &mut res,
-                    ) {
+                    } else if !reject_unexpected_dav_body(headers, expect_continue, body, &mut res)
+                        .await
+                        && self
+                            .check_dav_preconditions(
+                                headers,
+                                PreconditionTarget {
+                                    meta: meta.as_ref(),
+                                    exists: meta.is_some(),
+                                },
+                                ctx.user(),
+                                &mut res,
+                            )
+                            .await
+                    {
                         self.handle_mkcol(path, &allow, &mut res).await?;
                     }
                 }
@@ -657,13 +891,20 @@ impl Server {
                         DufsErrorCode::UploadDisabled.respond(&mut res);
                     } else if entry_miss {
                         status_not_found(&mut res);
-                    } else if check_preconditions_for_meta(
-                        headers,
-                        meta.as_ref(),
-                        meta.is_some(),
-                        &mut res,
-                    ) {
-                        self.handle_copy(path, &req, &ctx, &mut res).await?
+                    } else if !reject_unexpected_dav_body(headers, expect_continue, body, &mut res)
+                        .await
+                    {
+                        self.handle_copy(
+                            path,
+                            &req,
+                            &ctx,
+                            PreconditionTarget {
+                                meta: meta.as_ref(),
+                                exists: meta.is_some(),
+                            },
+                            &mut res,
+                        )
+                        .await?
                     }
                 }
                 "MOVE" => {
@@ -675,28 +916,20 @@ impl Server {
                         status_not_found(&mut res);
                     } else if is_dir && Self::has_restricted_descendant(&ctx.access_paths) {
                         DufsErrorCode::ReadonlyDescendant.respond(&mut res);
-                    } else if check_preconditions_for_meta(
-                        headers,
-                        meta.as_ref(),
-                        entry_exists,
-                        &mut res,
-                    ) {
-                        self.handle_move(path, &req, &ctx, &mut res).await?
-                    }
-                }
-                "LOCK" => {
-                    // Fake lock
-                    if is_file {
-                        let has_auth = authorization.is_some();
-                        self.handle_lock(req_path, has_auth, &mut res).await?;
-                    } else {
-                        status_not_found(&mut res);
-                    }
-                }
-                "UNLOCK" => {
-                    // Fake unlock
-                    if target_miss {
-                        status_not_found(&mut res);
+                    } else if !reject_unexpected_dav_body(headers, expect_continue, body, &mut res)
+                        .await
+                    {
+                        self.handle_move(
+                            path,
+                            &req,
+                            &ctx,
+                            PreconditionTarget {
+                                meta: meta.as_ref(),
+                                exists: entry_exists,
+                            },
+                            &mut res,
+                        )
+                        .await?
                     }
                 }
                 _ => {
