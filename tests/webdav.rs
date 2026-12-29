@@ -1185,6 +1185,46 @@ fn propfind_named_properties_and_missing_propstat(server: TestServer) -> Result<
 }
 
 #[rstest]
+fn propfind_property_count_limit(server: TestServer) -> Result<(), Error> {
+    let prop_body = |count: usize| {
+        let mut body = String::from(r#"<D:propfind xmlns:D="DAV:"><D:prop>"#);
+        for i in 0..count {
+            body.push_str(&format!("<D:p{i}/>"));
+        }
+        body.push_str("</D:prop></D:propfind>");
+        body
+    };
+
+    let resp = fetch!(b"PROPFIND", format!("{}test.html", server.url()))
+        .header("Depth", "0")
+        .body(prop_body(32))
+        .send()?;
+    assert_eq!(resp.status(), 207);
+
+    let resp = fetch!(b"PROPFIND", format!("{}test.html", server.url()))
+        .header("Depth", "0")
+        .body(prop_body(33))
+        .send()?;
+    assert_eq!(resp.status(), 400);
+    assert_eq!(
+        resp.text()?,
+        "Too many properties in PROPFIND request (max 32)"
+    );
+
+    let mut include_body = String::from(r#"<D:propfind xmlns:D="DAV:"><D:allprop/><D:include>"#);
+    for i in 0..33 {
+        include_body.push_str(&format!("<D:p{i}/>"));
+    }
+    include_body.push_str("</D:include></D:propfind>");
+    let resp = fetch!(b"PROPFIND", format!("{}test.html", server.url()))
+        .header("Depth", "0")
+        .body(include_body)
+        .send()?;
+    assert_eq!(resp.status(), 400);
+    Ok(())
+}
+
+#[rstest]
 fn propfind_propname_and_empty_body(server: TestServer) -> Result<(), Error> {
     let body = r#"<D:propfind xmlns:D="DAV:"><D:propname/></D:propfind>"#;
     let resp = fetch!(b"PROPFIND", format!("{}test.html", server.url()))
@@ -1704,6 +1744,44 @@ fn if_header_tagged_etag_cannot_probe_outside_root_symlinks(
     Ok(())
 }
 
+#[cfg(unix)]
+#[rstest]
+fn if_header_tagged_directory_has_no_etag(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = std::fs::metadata(server.path().join("dir1"))?;
+    let timestamp = meta
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let dir_etag = format!(
+        r#""{timestamp}-{}-{:x}-{:x}""#,
+        meta.len(),
+        meta.dev(),
+        meta.ino()
+    );
+    let url = format!("{}test.txt", server.url());
+
+    let resp = fetch!(b"PUT", &url)
+        .header("If", format!("</dir1> ([{dir_etag}])"))
+        .body("bad")
+        .send()?;
+    assert_eq!(resp.status(), 412);
+
+    let resp = fetch!(b"PUT", &url)
+        .header("If", format!("</dir1> (Not [{dir_etag}])"))
+        .body("allowed")
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("test.txt"))?,
+        "allowed"
+    );
+    Ok(())
+}
+
 #[rstest]
 fn propfind_and_proppatch_reject_property_values(
     #[with(&["-A"])] server: TestServer,
@@ -1769,11 +1847,19 @@ fn copy_collection_child_failure_returns_multistatus(
         "{body}"
     );
     assert!(body.contains("HTTP/1.1 403 Forbidden"), "{body}");
-    assert!(!server.path().join("dest-fail").exists());
+    // Failed COPY does not clean up a partially-created destination.
+    assert!(server.path().join("dest-fail").is_dir());
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("dest-fail/ok.txt"))?,
+        "ok"
+    );
+    assert!(!server.path().join("dest-fail/nested/secret.txt").exists());
 
     // Overwrite T removes the existing destination before copying and reports
-    // the logical destination URL without creating temporary siblings.
+    // the logical destination URL without creating cleanup side effects or
+    // temporary siblings.
     let dest = server.path().join("dest-fail");
+    std::fs::remove_dir_all(&dest)?;
     std::fs::create_dir(&dest)?;
     std::fs::write(dest.join("old.txt"), "old")?;
     std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000))?;
@@ -1788,7 +1874,9 @@ fn copy_collection_child_failure_returns_multistatus(
         "{body}"
     );
     assert!(!body.contains(".dufs-tmp-"), "{body}");
-    assert!(!dest.exists());
+    assert!(dest.is_dir());
+    assert!(!dest.join("old.txt").exists());
+    assert_eq!(std::fs::read_to_string(dest.join("ok.txt"))?, "ok");
     assert!(!std::fs::read_dir(server.path())?.any(|entry| entry
         .unwrap()
         .file_name()

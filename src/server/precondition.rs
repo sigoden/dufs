@@ -496,9 +496,9 @@ impl Server {
             return None;
         }
         let meta = fs::metadata(path).await.ok()?;
-        // Mirror the GET handler: index-only access does not expose file content
-        // validators, even when it allows traversing to the file's name.
-        if meta.is_file() && access.perm().indexonly() {
+        // Mirror the GET/PROPFIND handlers: only regular files expose ETag
+        // validators, and index-only access does not expose file content.
+        if !meta.is_file() || access.perm().indexonly() {
             return None;
         }
         etag_from_metadata(&meta)

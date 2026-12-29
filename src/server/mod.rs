@@ -745,7 +745,14 @@ impl Server {
                         };
                         let request = match handler::parse_propfind_body(&body) {
                             Ok(request) => request,
-                            Err(()) => {
+                            Err(handler::PropfindBodyError::TooManyProperties) => {
+                                status_bad_request(
+                                    &mut res,
+                                    "Too many properties in PROPFIND request (max 32)",
+                                );
+                                return Ok(res);
+                            }
+                            Err(handler::PropfindBodyError::Invalid) => {
                                 status_bad_request(&mut res, "Invalid PROPFIND XML body");
                                 return Ok(res);
                             }
@@ -782,7 +789,14 @@ impl Server {
                         };
                         let request = match handler::parse_propfind_body(&body) {
                             Ok(request) => request,
-                            Err(()) => {
+                            Err(handler::PropfindBodyError::TooManyProperties) => {
+                                status_bad_request(
+                                    &mut res,
+                                    "Too many properties in PROPFIND request (max 32)",
+                                );
+                                return Ok(res);
+                            }
+                            Err(handler::PropfindBodyError::Invalid) => {
                                 status_bad_request(&mut res, "Invalid PROPFIND XML body");
                                 return Ok(res);
                             }

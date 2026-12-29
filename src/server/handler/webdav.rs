@@ -91,8 +91,16 @@ fn is_dav_element(name: &xml::name::OwnedName, local: &str) -> bool {
     name.namespace.as_deref() == Some("DAV:") && name.local_name == local
 }
 
+const MAX_PROPFIND_PROPERTIES: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PropfindBodyError {
+    Invalid,
+    TooManyProperties,
+}
+
 /// Parse a PROPFIND XML body. An empty body means `allprop` (RFC 4918 §9.1).
-pub(crate) fn parse_propfind_body(body: &[u8]) -> Result<PropfindRequest, ()> {
+pub(crate) fn parse_propfind_body(body: &[u8]) -> Result<PropfindRequest, PropfindBodyError> {
     if body.iter().all(|byte| byte.is_ascii_whitespace()) {
         return Ok(PropfindRequest::allprop());
     }
@@ -105,7 +113,7 @@ pub(crate) fn parse_propfind_body(body: &[u8]) -> Result<PropfindRequest, ()> {
     let mut collecting: Option<usize> = None;
     let mut saw_include = false;
     for event in parser {
-        match event.map_err(|_| ())? {
+        match event.map_err(|_| PropfindBodyError::Invalid)? {
             XmlEvent::StartElement { name, .. } => {
                 depth += 1;
                 if skip_depth.is_some() {
@@ -113,29 +121,29 @@ pub(crate) fn parse_propfind_body(body: &[u8]) -> Result<PropfindRequest, ()> {
                 }
                 if depth == 1 {
                     if saw_root || !is_dav_element(&name, "propfind") {
-                        return Err(());
+                        return Err(PropfindBodyError::Invalid);
                     }
                     saw_root = true;
                 } else if depth == 2 {
                     if is_dav_element(&name, "prop") {
                         if kind.is_some() {
-                            return Err(());
+                            return Err(PropfindBodyError::Invalid);
                         }
                         kind = Some(PropfindKind::Prop);
                         collecting = Some(depth);
                     } else if is_dav_element(&name, "propname") {
                         if kind.is_some() {
-                            return Err(());
+                            return Err(PropfindBodyError::Invalid);
                         }
                         kind = Some(PropfindKind::PropName);
                     } else if is_dav_element(&name, "allprop") {
                         if kind.is_some() {
-                            return Err(());
+                            return Err(PropfindBodyError::Invalid);
                         }
                         kind = Some(PropfindKind::AllProp);
                     } else if is_dav_element(&name, "include") {
                         if kind != Some(PropfindKind::AllProp) || saw_include {
-                            return Err(());
+                            return Err(PropfindBodyError::Invalid);
                         }
                         saw_include = true;
                         collecting = Some(depth);
@@ -148,7 +156,12 @@ pub(crate) fn parse_propfind_body(body: &[u8]) -> Result<PropfindRequest, ()> {
                     match collecting {
                         // RFC 4918 §14.20: `prop` must not contain property
                         // values; `include` children are property names only.
-                        Some(start) if depth == start + 1 => props.push(owned_dav_name(&name)),
+                        Some(start) if depth == start + 1 => {
+                            if props.len() >= MAX_PROPFIND_PROPERTIES {
+                                return Err(PropfindBodyError::TooManyProperties);
+                            }
+                            props.push(owned_dav_name(&name));
+                        }
                         // RFC 4918 §17: extension elements are allowed inside
                         // EMPTY elements such as `allprop` and `propname`.
                         None if matches!(
@@ -157,11 +170,11 @@ pub(crate) fn parse_propfind_body(body: &[u8]) -> Result<PropfindRequest, ()> {
                         ) =>
                         {
                             if name.namespace.as_deref() == Some("DAV:") {
-                                return Err(());
+                                return Err(PropfindBodyError::Invalid);
                             }
                             skip_depth = Some(depth);
                         }
-                        _ => return Err(()),
+                        _ => return Err(PropfindBodyError::Invalid),
                     }
                 }
             }
@@ -176,16 +189,16 @@ pub(crate) fn parse_propfind_body(body: &[u8]) -> Result<PropfindRequest, ()> {
             XmlEvent::Characters(text) | XmlEvent::CData(text)
                 if skip_depth.is_none() && !text.trim().is_empty() =>
             {
-                return Err(());
+                return Err(PropfindBodyError::Invalid);
             }
             _ => {}
         }
     }
     if !saw_root {
-        return Err(());
+        return Err(PropfindBodyError::Invalid);
     }
     let Some(kind) = kind else {
-        return Err(());
+        return Err(PropfindBodyError::Invalid);
     };
     Ok(PropfindRequest { kind, props })
 }
@@ -674,11 +687,9 @@ impl Server {
         )
         .await
         {
-            cleanup_partial(&dest.path).await;
             return respond_copy_error(err, res);
         }
         if !failures.is_empty() {
-            cleanup_partial(&dest.path).await;
             self.respond_copy_failures(&dest.path, &failures, res);
             return Ok(());
         }
@@ -1000,25 +1011,13 @@ fn respond_copy_error(err: io::Error, res: &mut Response) -> Result<()> {
     Ok(())
 }
 
-async fn cleanup_partial(path: &Path) {
-    if let Err(err) = remove_fs_entry(path).await {
-        if err.kind() != io::ErrorKind::NotFound {
-            log::error!("failed to remove partial copy {}: {err}", path.display());
-        }
-    }
-}
-
 async fn copy_directory_tree(
     src: &Path,
     dest: &Path,
     failures: &mut Vec<CopyFailure>,
 ) -> io::Result<()> {
     fs::create_dir(dest).await?;
-    if let Err(err) = copy_directory_contents(src, dest, failures).await {
-        cleanup_partial(dest).await;
-        return Err(err);
-    }
-    Ok(())
+    copy_directory_contents(src, dest, failures).await
 }
 
 async fn copy_directory_contents(
