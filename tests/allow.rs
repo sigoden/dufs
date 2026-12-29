@@ -158,11 +158,11 @@ fn allow_upload_delete_can_override(#[with(&["-A"])] server: TestServer) -> Resu
 fn allow_search(#[with(&["--allow-search"])] server: TestServer) -> Result<(), Error> {
     let resp = reqwest::blocking::get(format!("{}?q={}", server.url(), "test.html"))?;
     assert_eq!(resp.status(), 200);
-    let paths = utils::retrieve_index_paths(&resp.text()?);
-    assert!(!paths.is_empty());
-    for p in paths {
-        assert!(p.contains("test.html"));
-    }
+    let mut paths = utils::retrieve_index_paths(&resp.text()?);
+    paths.sort();
+    let expected = utils::expected_search_paths(server.path(), "test.html")?;
+    assert!(!expected.is_empty());
+    assert_eq!(paths, expected);
     Ok(())
 }
 
@@ -175,5 +175,9 @@ fn allow_archive(#[with(&["--allow-archive"])] server: TestServer) -> Result<(),
         "application/zip"
     );
     assert!(resp.headers().contains_key("content-disposition"));
+    assert_eq!(
+        utils::read_zip_entries(&resp.bytes()?)?,
+        utils::collect_dir_entries(server.path())?
+    );
     Ok(())
 }

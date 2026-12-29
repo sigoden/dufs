@@ -61,6 +61,9 @@ fn render_try_index3(
         resp.headers().get("content-type").unwrap(),
         "application/zip"
     );
+    let entries = utils::read_zip_entries(&resp.bytes()?)?;
+    let expected = utils::collect_dir_entries(&server.path().join(DIR_NO_INDEX))?;
+    assert_eq!(entries, expected);
     Ok(())
 }
 
@@ -70,8 +73,19 @@ fn render_try_index3(
 fn render_try_index4(#[case] server: TestServer, #[case] searched: bool) -> Result<(), Error> {
     let resp = reqwest::blocking::get(format!("{}{}?q={}", server.url(), DIR_NO_INDEX, BIN_FILE))?;
     assert_eq!(resp.status(), 200);
-    let paths = utils::retrieve_index_paths(&resp.text()?);
-    assert_eq!(paths.iter().all(|v| v.contains(BIN_FILE)), searched);
+    let mut paths = utils::retrieve_index_paths(&resp.text()?);
+    paths.sort();
+    if searched {
+        assert_eq!(paths, vec![BIN_FILE.to_string()]);
+    } else {
+        let mut expected: Vec<String> = FILES
+            .iter()
+            .filter(|v| **v != "index.html")
+            .map(|v| v.to_string())
+            .collect();
+        expected.sort();
+        assert_eq!(paths, expected);
+    }
     Ok(())
 }
 
@@ -127,7 +141,7 @@ fn render_index_scope(#[case] render_args: &[&str], #[case] root_status: u16) ->
     let text = resp.text()?;
     assert!(!text.contains("This is index.html"));
     if root_status == 200 {
-        assert!(utils::retrieve_index_paths(&text).contains("dir1/"));
+        assert!(utils::retrieve_index_paths(&text).contains(&"dir1/".to_string()));
     }
 
     // The index inside the allowed directory is still rendered.
@@ -157,7 +171,7 @@ fn render_index_scope_anonymous(
     let text = resp.text()?;
     assert!(!text.contains("This is index.html"));
     if root_status == 200 {
-        assert!(utils::retrieve_index_paths(&text).contains("dir1/"));
+        assert!(utils::retrieve_index_paths(&text).contains(&"dir1/".to_string()));
     }
 
     let resp = reqwest::blocking::get(format!("{}dir1/", server.url()))?;
