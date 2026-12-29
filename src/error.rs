@@ -54,6 +54,8 @@ pub enum DufsErrorCode {
     // 412
     PreconditionFailed,
     DestinationExists,
+    // 417
+    ExpectationFailed,
     // 500
     InternalError,
     // 501
@@ -84,6 +86,7 @@ impl DufsErrorCode {
             Conflict => "conflict",
             PreconditionFailed => "precondition-failed",
             DestinationExists => "destination-exists",
+            ExpectationFailed => "expectation-failed",
             NotImplemented => "not-implemented",
         }
     }
@@ -104,6 +107,7 @@ impl DufsErrorCode {
             AlreadyExists => StatusCode::METHOD_NOT_ALLOWED,
             Conflict => StatusCode::CONFLICT,
             PreconditionFailed | DestinationExists => StatusCode::PRECONDITION_FAILED,
+            ExpectationFailed => StatusCode::EXPECTATION_FAILED,
             InternalError => StatusCode::INTERNAL_SERVER_ERROR,
             NotImplemented => StatusCode::NOT_IMPLEMENTED,
         }
@@ -129,6 +133,7 @@ impl DufsErrorCode {
             ArchiveDisabled => "Not Found",
             MissingUploadOffset => "",
             AlreadyExists => "Already exists",
+            ExpectationFailed => "Expectation Failed",
             Conflict => "Conflict",
             PreconditionFailed | DestinationExists | NotImplemented => "",
         }
@@ -176,7 +181,7 @@ mod tests {
     #[test]
     fn codes_are_unique() {
         use DufsErrorCode::*;
-        const ALL: [DufsErrorCode; 20] = [
+        const ALL: [DufsErrorCode; 21] = [
             InvalidPath,
             InvalidUploadOffset,
             InvalidDepth,
@@ -196,6 +201,7 @@ mod tests {
             Conflict,
             PreconditionFailed,
             DestinationExists,
+            ExpectationFailed,
             NotImplemented,
         ];
         let mut codes = std::collections::HashSet::new();

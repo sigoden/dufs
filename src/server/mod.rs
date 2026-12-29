@@ -176,11 +176,7 @@ impl Server {
     ) -> Result<CallOutcome, hyper::Error> {
         let skip_access_log = req.uri().path().starts_with(&self.assets_prefix);
         let req_version = req.version();
-        let expect_continue = req
-            .headers()
-            .get(EXPECT)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("100-continue"));
+        let (expect_continue, unsupported_expectation) = parse_expect(req.headers());
         let enable_cors = self.args.enable_cors;
         let mut http_log_data = self.args.http_logger.data(&req, addr);
 
@@ -189,37 +185,54 @@ impl Server {
         let mut body = Some(body);
         let mut linger_needed = false;
 
-        let mut res = match self.handle(head_req, &mut body).await {
-            Ok(res) => {
-                http_log_data.insert("status".to_string(), res.status().as_u16().to_string());
-                if !skip_access_log {
-                    self.args.http_logger.log(&http_log_data, None);
-                }
-                res
+        let mut res = if unsupported_expectation {
+            // RFC 9110 §10.1.1: Expect is a comma-separated, case-insensitive
+            // list; reject any expectation we do not support.
+            let mut res = Response::default();
+            DufsErrorCode::ExpectationFailed.respond(&mut res);
+            http_log_data.insert("status".to_string(), res.status().as_u16().to_string());
+            if !skip_access_log {
+                self.args.http_logger.log(&http_log_data, None);
             }
-            Err(err) => {
-                let mut res = Response::default();
-                let status = StatusCode::INTERNAL_SERVER_ERROR;
-                *res.status_mut() = status;
-                // The request body may have been taken and partially consumed
-                // before the error (e.g. a failed upload), so make sure the
-                // client does not reuse a connection that is about to close.
-                if body.is_none() && req_version == hyper::Version::HTTP_11 {
-                    res.headers_mut()
-                        .insert(CONNECTION, HeaderValue::from_static("close"));
-                    linger_needed = true;
+            res
+        } else {
+            match self.handle(head_req, &mut body).await {
+                Ok(res) => {
+                    http_log_data.insert("status".to_string(), res.status().as_u16().to_string());
+                    if !skip_access_log {
+                        self.args.http_logger.log(&http_log_data, None);
+                    }
+                    res
                 }
-                http_log_data.insert("status".to_string(), status.as_u16().to_string());
-                self.args
-                    .http_logger
-                    .log(&http_log_data, Some(err.to_string()));
-                res
+                Err(err) => {
+                    let mut res = Response::default();
+                    let status = StatusCode::INTERNAL_SERVER_ERROR;
+                    *res.status_mut() = status;
+                    // The request body may have been taken and partially consumed
+                    // before the error (e.g. a failed upload), so make sure the
+                    // client does not reuse a connection that is about to close.
+                    if body.is_none() && req_version == hyper::Version::HTTP_11 {
+                        res.headers_mut()
+                            .insert(CONNECTION, HeaderValue::from_static("close"));
+                        linger_needed = true;
+                    }
+                    http_log_data.insert("status".to_string(), status.as_u16().to_string());
+                    self.args
+                        .http_logger
+                        .log(&http_log_data, Some(err.to_string()));
+                    res
+                }
             }
         };
 
         if let Some(remaining) = body {
-            linger_needed =
-                drain_or_close_body(remaining, req_version, expect_continue, &mut res).await;
+            linger_needed = drain_or_close_body(
+                remaining,
+                req_version,
+                expect_continue || unsupported_expectation,
+                &mut res,
+            )
+            .await;
         }
 
         if enable_cors {
@@ -680,5 +693,77 @@ impl Server {
             },
         }
         Ok(res)
+    }
+}
+
+/// Parse the `Expect` header field per RFC 9110 §10.1.1.
+///
+/// Returns `(expect_continue, unsupported)` where `expect_continue` says
+/// `100-continue` was requested and `unsupported` says at least one other
+/// expectation was requested (or the field value was not valid text).
+fn parse_expect(headers: &HeaderMap<HeaderValue>) -> (bool, bool) {
+    let mut expect_continue = false;
+    let mut unsupported = false;
+    for value in headers.get_all(EXPECT) {
+        let Ok(value) = value.to_str() else {
+            unsupported = true;
+            continue;
+        };
+        for expectation in value.split(',') {
+            let expectation = expectation.trim_ascii();
+            if expectation.is_empty() {
+                continue;
+            }
+            if expectation.eq_ignore_ascii_case("100-continue") {
+                expect_continue = true;
+            } else {
+                unsupported = true;
+            }
+        }
+    }
+    (expect_continue, unsupported)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_expect_handles_case_list_and_unknown_members() {
+        let headers = HeaderMap::new();
+        assert_eq!(parse_expect(&headers), (false, false));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(EXPECT, HeaderValue::from_static("100-continue"));
+        assert_eq!(parse_expect(&headers), (true, false));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(EXPECT, HeaderValue::from_static("100-CONTINUE"));
+        assert_eq!(parse_expect(&headers), (true, false));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(EXPECT, HeaderValue::from_static("100-continue, "));
+        assert_eq!(parse_expect(&headers), (true, false));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(EXPECT, HeaderValue::from_static("bogus"));
+        assert_eq!(parse_expect(&headers), (false, true));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(EXPECT, HeaderValue::from_static("100-continue, bogus"));
+        assert_eq!(parse_expect(&headers), (true, true));
+
+        let mut headers = HeaderMap::new();
+        headers.append(EXPECT, HeaderValue::from_static("100-continue"));
+        headers.append(EXPECT, HeaderValue::from_static("other"));
+        assert_eq!(parse_expect(&headers), (true, true));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(EXPECT, HeaderValue::from_static("100-continue;foo=bar"));
+        assert_eq!(parse_expect(&headers), (false, true));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(EXPECT, HeaderValue::from_bytes(&[0xff]).unwrap());
+        assert_eq!(parse_expect(&headers), (false, true));
     }
 }

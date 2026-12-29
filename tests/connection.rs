@@ -163,6 +163,54 @@ fn rejected_expect_continue_omits_100_continue(
 }
 
 #[rstest]
+fn unsupported_expect_returns_417(server: TestServer) -> Result<(), Error> {
+    for expect in ["bogus", "100-CONTINUE, bogus", "100-continue;foo=bar"] {
+        let (mut stream, mut reader) = connect_raw(&server)?;
+        let head = format!(
+            "PUT /file.bin HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nExpect: {expect}\r\nContent-Length: 1024\r\n\r\n",
+            server.port()
+        );
+        stream.write_all(head.as_bytes())?;
+        stream.flush()?;
+
+        let (status, headers) = utils::read_http_response_head(&mut reader)?;
+        assert_eq!(status, 417, "expect: {expect}");
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k == "x-dufs-error-code" && v == "expectation-failed"),
+            "expect: {expect}, headers: {headers:?}"
+        );
+        assert_connection_close(&headers);
+    }
+    Ok(())
+}
+
+#[rstest]
+fn case_insensitive_100_continue_is_accepted(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let (mut stream, mut reader) = connect_raw(&server)?;
+    let head = format!(
+        "PUT /case.bin HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nExpect: 100-CONTINUE\r\nContent-Length: 3\r\n\r\nabc",
+        server.port()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.flush()?;
+
+    let mut status = 100;
+    while status < 200 {
+        (status, _) = utils::read_http_response_head(&mut reader)?;
+    }
+    assert_eq!(status, 201);
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("case.bin"))?,
+        "abc"
+    );
+    Ok(())
+}
+
+#[rstest]
 fn idle_connection_closes_after_header_read_timeout(
     #[with(&["--set", "header-read-timeout=100ms"])] server: TestServer,
 ) -> Result<(), Error> {
