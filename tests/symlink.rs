@@ -1720,8 +1720,8 @@ fn mkcol_with_unusable_ancestor_conflict(
     assert_eq!(resp.status(), 409);
 
     let resp = fetch!(b"MKCOL", format!("{}new/child", server.url())).send()?;
-    assert_eq!(resp.status(), 409);
-    assert!(!server.path().join("new").exists());
+    assert_eq!(resp.status(), 201);
+    assert!(server.path().join("new/child").is_dir());
     Ok(())
 }
 

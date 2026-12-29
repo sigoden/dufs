@@ -520,11 +520,11 @@ impl Server {
                 .respond_method_not_allowed(res, &allow_without(allow, "MKCOL"));
             return Ok(());
         }
-        if has_unusable_ancestor(path).await || !parent_dir_exists(path).await {
+        if has_unusable_ancestor(path).await {
             DufsErrorCode::Conflict.respond(res);
             return Ok(());
         }
-        match fs::create_dir(path).await {
+        match fs::create_dir_all(path).await {
             Ok(()) => {
                 *res.status_mut() = StatusCode::CREATED;
             }
@@ -616,10 +616,6 @@ impl Server {
             DufsErrorCode::DestinationExists.respond(res);
             return Ok(());
         }
-        if !parent_dir_exists(&dest.path).await {
-            DufsErrorCode::Conflict.respond(res);
-            return Ok(());
-        }
         if dest_existed && overwrite && !self.args.allow_delete {
             DufsErrorCode::DeleteDisabled.respond(res);
             return Ok(());
@@ -669,6 +665,7 @@ impl Server {
         {
             return Ok(());
         }
+        ensure_path_parent(&dest.path).await?;
 
         let mut failures = Vec::new();
         // RFC 4918 §9.8.5: an existing destination is removed before the copy
@@ -798,15 +795,21 @@ impl Server {
                 .respond_with(res, "Conflict: destination is inside the source directory");
             return Ok(());
         }
-        if !parent_dir_exists(&dest.path).await {
-            DufsErrorCode::Conflict.respond(res);
-            return Ok(());
-        }
         if dest_meta.is_some() && dest_parent_in_dir(path, &dest.path).await {
             DufsErrorCode::Conflict
                 .respond_with(res, "Conflict: source is inside the destination directory");
             return Ok(());
         }
+
+        // RFC 9110 §13.2.1: ignore conditional headers when the same request
+        // without them would have failed before processing request content.
+        if !self
+            .check_dav_preconditions(req.headers(), target, ctx.user(), res)
+            .await
+        {
+            return Ok(());
+        }
+        ensure_path_parent(&dest.path).await?;
 
         // A relative symlink's text resolves against its new parent after a
         // move; if that makes it loop back to an existing regular-file
@@ -817,15 +820,6 @@ impl Server {
                 res,
                 "Forbidden: destination would make the source symlink point to itself",
             );
-            return Ok(());
-        }
-
-        // RFC 9110 §13.2.1: ignore conditional headers when the same request
-        // without them would have failed before processing request content.
-        if !self
-            .check_dav_preconditions(req.headers(), target, ctx.user(), res)
-            .await
-        {
             return Ok(());
         }
 

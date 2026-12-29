@@ -1333,25 +1333,39 @@ fn preconditions_follow_normal_request_validation(
 }
 
 #[rstest]
-fn webdav_does_not_create_missing_parents(
-    #[with(&["-A"])] server: TestServer,
-) -> Result<(), Error> {
+fn webdav_creates_missing_parents(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     let resp = fetch!(b"MKCOL", format!("{}missing/child", server.url())).send()?;
-    assert_eq!(resp.status(), 409);
-    assert!(!server.path().join("missing").exists());
+    assert_eq!(resp.status(), 201);
+    assert!(server.path().join("missing/child").is_dir());
+
+    let resp = fetch!(b"MKCOL", format!("{}deep/level/child", server.url())).send()?;
+    assert_eq!(resp.status(), 201);
+    assert!(server.path().join("deep/level/child").is_dir());
 
     let resp = fetch!(b"COPY", format!("{}test.txt", server.url()))
-        .header("Destination", format!("{}missing/copied.txt", server.url()))
+        .header(
+            "Destination",
+            format!("{}copy-missing/deep/copied.txt", server.url()),
+        )
         .send()?;
-    assert_eq!(resp.status(), 409);
-    assert!(!server.path().join("missing").exists());
+    assert_eq!(resp.status(), 201);
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("copy-missing/deep/copied.txt"))?,
+        "This is test.txt"
+    );
 
     let resp = fetch!(b"MOVE", format!("{}test.txt", server.url()))
-        .header("Destination", format!("{}missing/moved.txt", server.url()))
+        .header(
+            "Destination",
+            format!("{}move-missing/deep/moved.txt", server.url()),
+        )
         .send()?;
-    assert_eq!(resp.status(), 409);
-    assert!(!server.path().join("missing").exists());
-    assert!(server.path().join("test.txt").exists());
+    assert_eq!(resp.status(), 201);
+    assert!(!server.path().join("test.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("move-missing/deep/moved.txt"))?,
+        "This is test.txt"
+    );
     Ok(())
 }
 
