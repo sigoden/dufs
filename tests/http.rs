@@ -733,6 +733,35 @@ fn put_file_create_deep_dir(#[with(&["--allow-upload"])] server: TestServer) -> 
 }
 
 #[rstest]
+fn put_file_concurrent_create_dir(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    // Keep parent scans busy so concurrent requests overlap while creating
+    // the same new directory (#882).
+    for index in 0..2000 {
+        std::fs::create_dir(server.path().join(format!("pad-{index:04}")))?;
+    }
+    let client = reqwest::blocking::Client::new();
+    let base_url = server.url();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..8)
+            .map(|index| {
+                let client = client.clone();
+                let base_url = base_url.clone();
+                scope.spawn(move || {
+                    let url = format!("{}newdir/file{index}", base_url);
+                    let resp = client.put(url).body("abc").send()?;
+                    Ok::<_, reqwest::Error>(resp.status())
+                })
+            })
+            .collect();
+        for handle in handles {
+            assert_eq!(handle.join().unwrap()?, 201);
+        }
+        Ok::<_, Error>(())
+    })?;
+    Ok(())
+}
+
+#[rstest]
 fn put_file_conflict_dir(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     let url = format!("{}dir1", server.url());
     let resp = fetch!(b"PUT", &url).body(b"abc".to_vec()).send()?;

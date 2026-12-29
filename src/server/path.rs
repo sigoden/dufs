@@ -50,6 +50,14 @@ fn find_exact_entry(dir: &Path, target: &str) -> Option<std::ffi::OsString> {
     )
 }
 
+async fn find_exact_entry_async(dir: &Path, target: &str) -> Option<std::ffi::OsString> {
+    let lookup_path = dir.to_path_buf();
+    let lookup_name = target.to_string();
+    tokio::task::spawn_blocking(move || find_exact_entry(&lookup_path, &lookup_name))
+        .await
+        .unwrap_or(None)
+}
+
 impl Server {
     /// Whether a recursive write on the guarded path would also affect a path
     /// with a stricter rule.
@@ -255,9 +263,11 @@ impl Server {
     /// expands 8.3 names, interprets `:` streams and normalizes Unicode. Those
     /// aliases must never decide which authorization rule applies. Matching
     /// the real directory entry name first means an alias spelling is rejected
-    /// instead of silently resolved. Missing tail components are kept for
-    /// creation (upload/MKCOL/MOVE/COPY), after validating that creating such a
-    /// name cannot be rewritten into another entry by the platform.
+    /// instead of silently resolved; a path that appears after the first scan
+    /// is rechecked so concurrent creation is not mistaken for an alias.
+    /// Missing tail components are kept for creation (upload/MKCOL/MOVE/COPY),
+    /// after validating that creating such a name cannot be rewritten into
+    /// another entry by the platform.
     pub(crate) async fn resolve_fs_path(&self, relative: &str) -> FsPathResolution {
         let mut path = self.args.serve_path.clone();
         if relative.is_empty() {
@@ -267,12 +277,7 @@ impl Server {
             if part.is_empty() {
                 continue;
             }
-            let lookup_path = path.clone();
-            let lookup_name = part.to_string();
-            let exact_name =
-                tokio::task::spawn_blocking(move || find_exact_entry(&lookup_path, &lookup_name))
-                    .await
-                    .unwrap_or(None);
+            let exact_name = find_exact_entry_async(&path, part).await;
             if let Some(name) = exact_name {
                 path.push(name);
                 continue;
@@ -282,6 +287,13 @@ impl Server {
             }
             let candidate = path.join(part);
             if fs::symlink_metadata(&candidate).await.is_ok() {
+                // A concurrent request may have created this entry after the
+                // first scan. Confirm by scanning the parent once more before
+                // treating the name as a filesystem alias.
+                if let Some(name) = find_exact_entry_async(&path, part).await {
+                    path.push(name);
+                    continue;
+                }
                 return FsPathResolution::Alias;
             }
             path.push(part);
