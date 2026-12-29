@@ -833,7 +833,14 @@ impl Server {
                         };
                         let props = match handler::parse_proppatch_body(&body) {
                             Ok(props) => props,
-                            Err(()) => {
+                            Err(handler::ProppatchBodyError::TooManyProperties) => {
+                                status_bad_request(
+                                    &mut res,
+                                    "Too many properties in PROPPATCH request (max 32)",
+                                );
+                                return Ok(res);
+                            }
+                            Err(handler::ProppatchBodyError::Invalid) => {
                                 status_bad_request(&mut res, "Invalid PROPPATCH XML body");
                                 return Ok(res);
                             }

@@ -434,6 +434,14 @@ impl<'a> IfParser<'a> {
     }
 }
 
+fn dav_etag_from_meta(meta: &Metadata) -> Option<String> {
+    if meta.is_file() {
+        etag_from_metadata(meta)
+    } else {
+        None
+    }
+}
+
 fn strip_weak_etag(value: &str) -> &str {
     value.strip_prefix("W/").unwrap_or(value)
 }
@@ -498,10 +506,10 @@ impl Server {
         let meta = fs::metadata(path).await.ok()?;
         // Mirror the GET/PROPFIND handlers: only regular files expose ETag
         // validators, and index-only access does not expose file content.
-        if !meta.is_file() || access.perm().indexonly() {
+        if access.perm().indexonly() {
             return None;
         }
-        etag_from_metadata(&meta)
+        dav_etag_from_meta(&meta)
     }
 
     /// Evaluate the WebDAV `If` header (RFC 4918 §10.4). Without locking, all
@@ -520,7 +528,7 @@ impl Server {
         }
         let value = value.to_str().ok()?;
         let parsed = IfParser::new(value).parse().ok()?;
-        let request_etag = meta.and_then(etag_from_metadata);
+        let request_etag = meta.and_then(dav_etag_from_meta);
         match parsed {
             ParsedIfHeader::NoTag(lists) => Some(
                 lists

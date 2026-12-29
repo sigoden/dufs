@@ -1225,6 +1225,59 @@ fn propfind_property_count_limit(server: TestServer) -> Result<(), Error> {
 }
 
 #[rstest]
+fn proppatch_property_count_limit(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    let proppatch_body = |set_count: usize, remove_count: usize| {
+        let mut body = String::from(r#"<D:propertyupdate xmlns:D="DAV:">"#);
+        if set_count > 0 {
+            body.push_str("<D:set><D:prop>");
+            for i in 0..set_count {
+                body.push_str(&format!("<D:p{i}>value</D:p{i}>"));
+            }
+            body.push_str("</D:prop></D:set>");
+        }
+        if remove_count > 0 {
+            body.push_str("<D:remove><D:prop>");
+            for i in 0..remove_count {
+                body.push_str(&format!("<D:p{i}/>"));
+            }
+            body.push_str("</D:prop></D:remove>");
+        }
+        body.push_str("</D:propertyupdate>");
+        body
+    };
+    let url = format!("{}test.html", server.url());
+
+    let resp = fetch!(b"PROPPATCH", &url)
+        .body(proppatch_body(32, 0))
+        .send()?;
+    assert_eq!(resp.status(), 207);
+
+    let resp = fetch!(b"PROPPATCH", &url)
+        .body(proppatch_body(33, 0))
+        .send()?;
+    assert_eq!(resp.status(), 400);
+    assert_eq!(
+        resp.text()?,
+        "Too many properties in PROPPATCH request (max 32)"
+    );
+
+    let resp = fetch!(b"PROPPATCH", &url)
+        .body(proppatch_body(0, 33))
+        .send()?;
+    assert_eq!(resp.status(), 400);
+
+    let resp = fetch!(b"PROPPATCH", &url)
+        .body(proppatch_body(16, 17))
+        .send()?;
+    assert_eq!(resp.status(), 400);
+    assert_eq!(
+        resp.text()?,
+        "Too many properties in PROPPATCH request (max 32)"
+    );
+    Ok(())
+}
+
+#[rstest]
 fn propfind_propname_and_empty_body(server: TestServer) -> Result<(), Error> {
     let body = r#"<D:propfind xmlns:D="DAV:"><D:propname/></D:propfind>"#;
     let resp = fetch!(b"PROPFIND", format!("{}test.html", server.url()))
@@ -1746,9 +1799,7 @@ fn if_header_tagged_etag_cannot_probe_outside_root_symlinks(
 
 #[cfg(unix)]
 #[rstest]
-fn if_header_tagged_directory_has_no_etag(
-    #[with(&["-A"])] server: TestServer,
-) -> Result<(), Error> {
+fn if_header_directory_has_no_etag(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     use std::os::unix::fs::MetadataExt;
 
     let meta = std::fs::metadata(server.path().join("dir1"))?;
@@ -1778,6 +1829,22 @@ fn if_header_tagged_directory_has_no_etag(
     assert_eq!(
         std::fs::read_to_string(server.path().join("test.txt"))?,
         "allowed"
+    );
+
+    let resp = fetch!(b"PUT", &url)
+        .header("If", format!("([{dir_etag}])"))
+        .body("bad-untagged")
+        .send()?;
+    assert_eq!(resp.status(), 412);
+
+    let resp = fetch!(b"PUT", &url)
+        .header("If", format!("(Not [{dir_etag}])"))
+        .body("allowed-untagged")
+        .send()?;
+    assert_eq!(resp.status(), 204);
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("test.txt"))?,
+        "allowed-untagged"
     );
     Ok(())
 }

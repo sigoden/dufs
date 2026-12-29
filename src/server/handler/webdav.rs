@@ -91,10 +91,16 @@ fn is_dav_element(name: &xml::name::OwnedName, local: &str) -> bool {
     name.namespace.as_deref() == Some("DAV:") && name.local_name == local
 }
 
-const MAX_PROPFIND_PROPERTIES: usize = 32;
+const MAX_DAV_PROPERTIES: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PropfindBodyError {
+    Invalid,
+    TooManyProperties,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProppatchBodyError {
     Invalid,
     TooManyProperties,
 }
@@ -157,7 +163,7 @@ pub(crate) fn parse_propfind_body(body: &[u8]) -> Result<PropfindRequest, Propfi
                         // RFC 4918 §14.20: `prop` must not contain property
                         // values; `include` children are property names only.
                         Some(start) if depth == start + 1 => {
-                            if props.len() >= MAX_PROPFIND_PROPERTIES {
+                            if props.len() >= MAX_DAV_PROPERTIES {
                                 return Err(PropfindBodyError::TooManyProperties);
                             }
                             props.push(owned_dav_name(&name));
@@ -206,9 +212,9 @@ pub(crate) fn parse_propfind_body(body: &[u8]) -> Result<PropfindRequest, Propfi
 /// Parse a PROPPATCH XML body and collect every property named in a
 /// `set`/`remove` instruction. This server rejects changes to all properties,
 /// but it must still parse the request and report each requested property.
-pub(crate) fn parse_proppatch_body(body: &[u8]) -> Result<Vec<DavName>, ()> {
+pub(crate) fn parse_proppatch_body(body: &[u8]) -> Result<Vec<DavName>, ProppatchBodyError> {
     if body.iter().all(|byte| byte.is_ascii_whitespace()) {
-        return Err(());
+        return Err(ProppatchBodyError::Invalid);
     }
     let parser = EventReader::new(body);
     let mut depth = 0usize;
@@ -221,7 +227,7 @@ pub(crate) fn parse_proppatch_body(body: &[u8]) -> Result<Vec<DavName>, ()> {
     let mut prop_depth: Option<usize> = None;
     let mut props = Vec::new();
     for event in parser {
-        match event.map_err(|_| ())? {
+        match event.map_err(|_| ProppatchBodyError::Invalid)? {
             XmlEvent::StartElement { name, .. } => {
                 depth += 1;
                 if skip_depth.is_some() {
@@ -229,7 +235,7 @@ pub(crate) fn parse_proppatch_body(body: &[u8]) -> Result<Vec<DavName>, ()> {
                 }
                 if depth == 1 {
                     if saw_root || !is_dav_element(&name, "propertyupdate") {
-                        return Err(());
+                        return Err(ProppatchBodyError::Invalid);
                     }
                     saw_root = true;
                 } else if depth == 2 {
@@ -246,24 +252,27 @@ pub(crate) fn parse_proppatch_body(body: &[u8]) -> Result<Vec<DavName>, ()> {
                     instruction_has_prop = false;
                 } else if depth == 3 {
                     if instruction_depth != Some(2) {
-                        return Err(());
+                        return Err(ProppatchBodyError::Invalid);
                     }
                     if !is_dav_element(&name, "prop") {
                         skip_depth = Some(depth);
                         continue;
                     }
                     if instruction_has_prop {
-                        return Err(());
+                        return Err(ProppatchBodyError::Invalid);
                     }
                     instruction_has_prop = true;
                     prop_depth = Some(depth);
                 } else if prop_depth.is_none() {
-                    return Err(());
+                    return Err(ProppatchBodyError::Invalid);
                 } else if depth == 4 {
+                    if props.len() >= MAX_DAV_PROPERTIES {
+                        return Err(ProppatchBodyError::TooManyProperties);
+                    }
                     props.push(owned_dav_name(&name));
                 } else if instruction_is_remove {
                     // RFC 4918 §14.23: `remove` property elements must be empty.
-                    return Err(());
+                    return Err(ProppatchBodyError::Invalid);
                 }
             }
             XmlEvent::EndElement { .. } => {
@@ -275,7 +284,7 @@ pub(crate) fn parse_proppatch_body(body: &[u8]) -> Result<Vec<DavName>, ()> {
                     }
                     if instruction_depth == Some(depth) {
                         if !instruction_has_prop {
-                            return Err(());
+                            return Err(ProppatchBodyError::Invalid);
                         }
                         instruction_depth = None;
                         instruction_is_remove = false;
@@ -292,14 +301,14 @@ pub(crate) fn parse_proppatch_body(body: &[u8]) -> Result<Vec<DavName>, ()> {
                 let in_set_property_value = !instruction_is_remove
                     && prop_depth.is_some_and(|prop_depth| depth > prop_depth);
                 if !in_set_property_value {
-                    return Err(());
+                    return Err(ProppatchBodyError::Invalid);
                 }
             }
             _ => {}
         }
     }
     if !saw_root || !saw_instruction || props.is_empty() {
-        return Err(());
+        return Err(ProppatchBodyError::Invalid);
     }
     Ok(props)
 }
