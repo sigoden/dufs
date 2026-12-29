@@ -114,3 +114,47 @@ fn not_modified_preserves_cache_headers(
     assert!(resp.bytes()?.is_empty());
     Ok(())
 }
+
+#[rstest]
+fn validators_are_file_specific_and_change_on_write(server: TestServer) -> Result<(), Error> {
+    let url_a = format!("{}test.txt", server.url());
+    let url_b = format!("{}index.html", server.url());
+
+    let head_a = fetch!(b"HEAD", &url_a).send()?;
+    assert_eq!(head_a.status(), StatusCode::OK);
+    let etag_a = head_a.headers()[ETAG].to_str()?.to_owned();
+    let head_b = fetch!(b"HEAD", &url_b).send()?;
+    assert_eq!(head_b.status(), StatusCode::OK);
+    let etag_b = head_b.headers()[ETAG].to_str()?.to_owned();
+    assert_ne!(etag_a, etag_b, "distinct files must have distinct ETags");
+
+    // A validator from another file must not turn a full response into 304.
+    let resp = fetch!(b"GET", &url_b)
+        .header(IF_NONE_MATCH, &etag_a)
+        .send()?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.text()?, "This is index.html");
+
+    let old_etag = etag_a.clone();
+    std::fs::write(server.path().join("test.txt"), "updated content")?;
+    let head_a = fetch!(b"HEAD", &url_a).send()?;
+    assert_eq!(head_a.status(), StatusCode::OK);
+    let new_etag = head_a.headers()[ETAG].to_str()?.to_owned();
+    assert_ne!(
+        new_etag, old_etag,
+        "ETag must change after writing the file"
+    );
+
+    let resp = fetch!(b"GET", &url_a)
+        .header(IF_NONE_MATCH, &old_etag)
+        .send()?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.text()?, "updated content");
+
+    let resp = fetch!(b"GET", &url_a)
+        .header(IF_NONE_MATCH, &new_etag)
+        .send()?;
+    assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+    assert!(resp.bytes()?.is_empty());
+    Ok(())
+}

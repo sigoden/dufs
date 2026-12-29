@@ -743,14 +743,11 @@ fn zip_follows_symlink_target_rules(
         .basic_auth("alice", Some("alice"))
         .send()?;
     assert_eq!(resp.status(), 200);
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(resp.bytes()?))?;
-    let mut names = vec![];
-    for index in 0..archive.len() {
-        names.push(archive.by_index(index)?.name()?.to_string());
-    }
-    assert!(names.iter().any(|name| name == "legit.txt"));
-    assert!(names.iter().any(|name| name == "secret-link"));
-    assert!(!names.iter().any(|name| name.starts_with("loop-")));
+    let entries = utils::read_zip_entries(&resp.bytes()?)?;
+    let mut names: Vec<&str> = entries.keys().map(String::as_str).collect();
+    names.sort();
+    assert_eq!(names, ["legit.txt", "secret-link"]);
+    assert_eq!(entries["legit.txt"], b"LEGIT");
     Ok(())
 }
 

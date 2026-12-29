@@ -100,6 +100,17 @@ pub static DIR_ASSETS: &str = "dir-assets/";
 #[allow(dead_code)]
 pub static DIRECTORIES: &[&str] = &["dir1/", "dir2/", "dir3/", DIR_NO_INDEX, DIR_GIT, DIR_ASSETS];
 
+/// Every entry the default fixture exposes at the repository root.
+#[allow(dead_code)]
+pub fn root_entries() -> Vec<&'static str> {
+    FILES
+        .iter()
+        .copied()
+        .chain(DIRECTORIES.iter().copied())
+        .chain(["content-types/", "dir4/"])
+        .collect()
+}
+
 /// Test fixture which creates a temporary directory with a few files and directories inside.
 /// The directories also contain files.
 #[fixture]

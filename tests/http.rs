@@ -53,6 +53,9 @@ fn get_dir_zip(#[case] server: TestServer) -> Result<(), Error> {
         "application/zip"
     );
     assert!(resp.headers().contains_key("content-disposition"));
+    let entries = utils::read_zip_entries(&resp.bytes()?)?;
+    let expected = utils::collect_dir_entries(server.path())?;
+    assert_eq!(entries, expected);
     Ok(())
 }
 
@@ -65,43 +68,189 @@ fn get_dir_json(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
         "application/json"
     );
     let json: Value = serde_json::from_str(&resp.text().unwrap()).unwrap();
-    assert!(json["paths"].as_array().is_some());
+    assert_eq!(json["kind"], "Index");
+    assert_eq!(json["href"], "/");
+    assert_eq!(json["uri_prefix"], "/");
+    assert_eq!(json["dir_exists"], true);
+    assert_eq!(json["sort"], "name");
+    assert_eq!(json["order"], "asc");
+    assert_eq!(json["allow_upload"], true);
+    assert_eq!(json["allow_delete"], true);
+    assert_eq!(json["allow_search"], true);
+    assert_eq!(json["allow_archive"], true);
+
+    let items = json["paths"].as_array().unwrap();
+    let mut actual: Vec<(String, String)> = items
+        .iter()
+        .map(|item| {
+            (
+                item["name"].as_str().unwrap().to_owned(),
+                item["path_type"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    actual.sort();
+
+    let mut expected: Vec<(String, String)> = utils::collect_dir_entries(server.path())?
+        .into_keys()
+        .filter(|path| !path.trim_end_matches('/').contains('/'))
+        .map(|path| {
+            if let Some(dir) = path.strip_suffix('/') {
+                (dir.to_owned(), "Dir".to_owned())
+            } else {
+                (path, "File".to_owned())
+            }
+        })
+        .collect();
+    expected.sort();
+    assert!(!expected.is_empty());
+    assert_eq!(actual, expected);
+
+    for item in items {
+        let name = item["name"].as_str().unwrap();
+        assert!(item["mtime"].as_u64().unwrap() > 0, "{name}");
+        if item["path_type"] == "File" {
+            let metadata = std::fs::metadata(server.path().join(name))?;
+            assert_eq!(item["size"], metadata.len(), "{name}");
+            assert!(
+                item["etag"].as_str().is_some_and(|value| !value.is_empty()),
+                "{name}"
+            );
+        } else {
+            assert!(item["etag"].is_null(), "{name}");
+            assert!(item["size"].is_number(), "{name}");
+        }
+    }
     Ok(())
 }
 
 #[rstest]
 fn get_dir_simple(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let resp = reqwest::blocking::get(format!("{}?simple", server.url()))?;
+    let dir = server.path().join("simple");
+    std::fs::create_dir_all(dir.join("sub dir"))?;
+    for (name, content) in [
+        ("B.txt", "bee"),
+        ("a.txt", "aye"),
+        (".env", "env"),
+        ("100%.txt", "percent"),
+        ("c&d.txt", "ampersand"),
+        ("中文.txt", "unicode"),
+    ] {
+        std::fs::write(dir.join(name), content)?;
+    }
+
+    let resp = reqwest::blocking::get(format!("{}simple/?simple", server.url()))?;
     assert_eq!(resp.status(), 200);
     assert_eq!(
         resp.headers().get("content-type").unwrap(),
         "text/html; charset=utf-8"
     );
     let text = resp.text().unwrap();
-    assert!(text.split('\n').any(|v| v == "index.html"));
+    let mut actual: Vec<String> = text.lines().map(str::to_owned).collect();
+    let mut expected: Vec<String> = vec![
+        "sub dir/".to_owned(),
+        "B.txt".to_owned(),
+        "a.txt".to_owned(),
+        ".env".to_owned(),
+        "100%.txt".to_owned(),
+        "c&amp;d.txt".to_owned(),
+        "中文.txt".to_owned(),
+    ];
+    actual.sort();
+    expected.sort();
+    assert_eq!(actual, expected);
     Ok(())
 }
 
 #[rstest]
 fn get_dir_noscript(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let resp = reqwest::blocking::get(format!("{}?noscript", server.url()))?;
+    let dir = server.path().join("noscript");
+    std::fs::create_dir_all(dir.join("sub dir"))?;
+    for (name, content) in [
+        (".env", "env"),
+        ("100%.txt", "percent"),
+        ("a&b.txt", "amp"),
+        ("中文.txt", "unicode"),
+        ("sub dir/child.txt", "child"),
+    ] {
+        let path = dir.join(name);
+        std::fs::write(path, content)?;
+    }
+
+    let resp = reqwest::blocking::get(format!("{}noscript/?noscript", server.url()))?;
     assert_eq!(resp.status(), 200);
     assert_eq!(
         resp.headers().get("content-type").unwrap(),
         "text/html; charset=utf-8"
     );
     let text = resp.text().unwrap();
-    assert!(text.contains(r#"<td><a href="index.html">index.html</a></td>"#));
+    let rows: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("    <tr><td><a href=\""))
+        .collect();
+    assert_eq!(
+        rows.iter()
+            .filter(|line| **line
+                == r#"    <tr><td><a href="../?noscript">../</a></td><td></td><td></td></tr>"#)
+            .count(),
+        1
+    );
+    let mut actual = Vec::new();
+    for line in rows {
+        if line.contains(r#"href="../?noscript""#) {
+            continue;
+        }
+        let rest = line.strip_prefix("    <tr><td><a href=\"").unwrap();
+        let (href, rest) = rest.split_once("\">").unwrap();
+        let (name, rest) = rest.split_once("</a></td><td>").unwrap();
+        let (mtime, rest) = rest.split_once("</td><td>").unwrap();
+        let (size, _) = rest.split_once("</td></tr>").unwrap();
+        assert_eq!(mtime.len(), 24, "unexpected mtime `{mtime}`");
+        assert!(mtime.ends_with('Z'), "unexpected mtime `{mtime}`");
+        actual.push((href.to_owned(), name.to_owned(), size.to_owned()));
+    }
+    actual.sort();
+    let mut expected = vec![
+        (".env".to_owned(), ".env".to_owned(), "3.00 B".to_owned()),
+        (
+            "100%25.txt".to_owned(),
+            "100%.txt".to_owned(),
+            "7.00 B".to_owned(),
+        ),
+        (
+            "a%26b.txt".to_owned(),
+            "a&amp;b.txt".to_owned(),
+            "3.00 B".to_owned(),
+        ),
+        (
+            "%E4%B8%AD%E6%96%87.txt".to_owned(),
+            "中文.txt".to_owned(),
+            "7.00 B".to_owned(),
+        ),
+        (
+            "sub%20dir/?noscript".to_owned(),
+            "sub dir/".to_owned(),
+            "1 item".to_owned(),
+        ),
+    ];
+    expected.sort();
+    assert_eq!(actual, expected);
     Ok(())
 }
 
 #[rstest]
 fn head_dir_zip(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    let get = reqwest::blocking::get(format!("{}?zip", server.url()))?;
+    assert_eq!(get.status(), 200);
     let resp = fetch!(b"HEAD", format!("{}?zip", server.url())).send()?;
     assert_eq!(resp.status(), 200);
     assert_eq!(
         resp.headers().get("content-type").unwrap(),
-        "application/zip"
+        get.headers().get("content-type").unwrap()
+    );
+    assert_eq!(
+        resp.headers().get("content-disposition").unwrap(),
+        get.headers().get("content-disposition").unwrap()
     );
     assert!(resp.headers().contains_key("content-disposition"));
     assert_eq!(resp.text()?, "");
@@ -161,32 +310,6 @@ fn get_dir_zip_keeps_directories(
 fn get_dir_zip_preserves_names(
     #[with(&["-A", "--allow-archive"])] server: TestServer,
 ) -> Result<(), Error> {
-    use std::collections::HashMap;
-    use std::io::Read;
-
-    fn collect_entries(
-        path: &std::path::Path,
-        root: &std::path::Path,
-        entries: &mut HashMap<String, String>,
-    ) -> Result<(), Error> {
-        for entry in std::fs::read_dir(path)? {
-            let path = entry?.path();
-            let relative = path
-                .strip_prefix(root)?
-                .to_str()
-                .unwrap()
-                .replace(std::path::MAIN_SEPARATOR, "/");
-            if path.is_dir() {
-                entries.insert(format!("{relative}/"), String::new());
-                collect_entries(&path, root, entries)?;
-            } else {
-                let content = std::fs::read_to_string(&path)?;
-                entries.insert(relative, content);
-            }
-        }
-        Ok(())
-    }
-
     let dir = server.path().join("names");
     std::fs::create_dir_all(dir.join(".config"))?;
     // Keep names that collide on case-insensitive or normalization-insensitive
@@ -214,22 +337,8 @@ fn get_dir_zip_preserves_names(
 
     let resp = reqwest::blocking::get(format!("{}names/?zip", server.url()))?;
     assert_eq!(resp.status(), 200);
-    let bytes = resp.bytes()?;
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
-    let mut entries = HashMap::new();
-    for index in 0..archive.len() {
-        let mut entry = archive.by_index(index)?;
-        let name = entry.name()?.to_string();
-        let mut content = String::new();
-        entry.read_to_string(&mut content)?;
-        assert!(
-            entries.insert(name.clone(), content).is_none(),
-            "duplicate `{name}`"
-        );
-    }
-
-    let mut expected = HashMap::new();
-    collect_entries(&dir, &dir, &mut expected)?;
+    let entries = utils::read_zip_entries(&resp.bytes()?)?;
+    let expected = utils::collect_dir_entries(&dir)?;
     assert_eq!(entries, expected);
     Ok(())
 }
@@ -238,11 +347,11 @@ fn get_dir_zip_preserves_names(
 fn get_dir_search(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     let resp = reqwest::blocking::get(format!("{}?q={}", server.url(), "test.html"))?;
     assert_eq!(resp.status(), 200);
-    let paths = utils::retrieve_index_paths(&resp.text()?);
-    assert!(!paths.is_empty());
-    for p in paths {
-        assert!(p.contains("test.html"));
-    }
+    let mut paths = utils::retrieve_index_paths(&resp.text()?);
+    paths.sort();
+    let expected = utils::expected_search_paths(server.path(), "test.html")?;
+    assert!(!expected.is_empty());
+    assert_eq!(paths, expected);
     Ok(())
 }
 
@@ -250,11 +359,11 @@ fn get_dir_search(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
 fn get_dir_search2(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     let resp = reqwest::blocking::get(format!("{}?q={BIN_FILE}", server.url()))?;
     assert_eq!(resp.status(), 200);
-    let paths = utils::retrieve_index_paths(&resp.text()?);
-    assert!(!paths.is_empty());
-    for p in paths {
-        assert!(p.contains(BIN_FILE));
-    }
+    let mut paths = utils::retrieve_index_paths(&resp.text()?);
+    paths.sort();
+    let expected = utils::expected_search_paths(server.path(), BIN_FILE)?;
+    assert!(!expected.is_empty());
+    assert_eq!(paths, expected);
     Ok(())
 }
 
@@ -263,7 +372,16 @@ fn get_dir_search3(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     let resp = reqwest::blocking::get(format!("{}?q={}&simple", server.url(), "test.html"))?;
     assert_eq!(resp.status(), 200);
     let text = resp.text().unwrap();
-    assert!(text.split('\n').any(|v| v == "test.html"));
+    let mut lines: Vec<String> = text
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    lines.sort();
+    assert_eq!(
+        lines,
+        utils::expected_search_paths(server.path(), "test.html")?
+    );
     Ok(())
 }
 
@@ -334,9 +452,9 @@ fn get_file(server: TestServer) -> Result<(), Error> {
         "text/html; charset=UTF-8"
     );
     assert_eq!(resp.headers().get("accept-ranges").unwrap(), "bytes");
-    assert!(resp.headers().contains_key("etag"));
-    assert!(resp.headers().contains_key("last-modified"));
-    assert!(resp.headers().contains_key("content-length"));
+    assert_eq!(resp.headers().get("content-length").unwrap(), "18");
+    assert!(!resp.headers().get("etag").unwrap().is_empty());
+    assert!(!resp.headers().get("last-modified").unwrap().is_empty());
     assert_eq!(resp.text()?, "This is index.html");
     Ok(())
 }
@@ -350,11 +468,18 @@ fn get_file_json(server: TestServer) -> Result<(), Error> {
         "application/json"
     );
     let json: Value = serde_json::from_str(&resp.text()?).unwrap();
+    let metadata = std::fs::metadata(server.path().join("index.html"))?;
+    let mtime = metadata
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis() as u64;
+    let file = reqwest::blocking::get(format!("{}index.html", server.url()))?;
+    let etag = file.headers().get("etag").unwrap().to_str()?;
     assert_eq!(json["name"], "index.html");
     assert_eq!(json["path_type"], "File");
-    assert!(json["size"].as_u64().is_some());
-    assert!(json["mtime"].as_u64().is_some());
-    assert!(json["etag"].as_str().is_some());
+    assert_eq!(json["size"], metadata.len());
+    assert_eq!(json["mtime"], mtime);
+    assert_eq!(json["etag"], etag);
     Ok(())
 }
 
@@ -368,9 +493,9 @@ fn head_file(server: TestServer) -> Result<(), Error> {
     );
     assert_eq!(resp.headers().get("accept-ranges").unwrap(), "bytes");
     assert!(resp.headers().contains_key("content-disposition"));
-    assert!(resp.headers().contains_key("etag"));
-    assert!(resp.headers().contains_key("last-modified"));
-    assert!(resp.headers().contains_key("content-length"));
+    assert!(!resp.headers().get("etag").unwrap().is_empty());
+    assert!(!resp.headers().get("last-modified").unwrap().is_empty());
+    assert_eq!(resp.headers().get("content-length").unwrap(), "18");
     assert_eq!(resp.text()?, "");
     Ok(())
 }
@@ -517,6 +642,7 @@ fn put_file(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     assert_eq!(resp.status(), 201);
     let resp = reqwest::blocking::get(url)?;
     assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text()?, "abc");
     Ok(())
 }
 
@@ -527,6 +653,7 @@ fn put_file_create_dir(#[with(&["-A"])] server: TestServer) -> Result<(), Error>
     assert_eq!(resp.status(), 201);
     let resp = reqwest::blocking::get(url)?;
     assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text()?, "abc");
     Ok(())
 }
 
@@ -537,6 +664,7 @@ fn put_file_create_deep_dir(#[with(&["--allow-upload"])] server: TestServer) -> 
     assert_eq!(resp.status(), 201);
     let resp = reqwest::blocking::get(url)?;
     assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text()?, "abc");
     Ok(())
 }
 

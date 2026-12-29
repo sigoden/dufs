@@ -4,7 +4,6 @@ mod utils;
 
 use digest_auth_util::{digest_authorization, send_with_digest_auth};
 use fixtures::{server, Error, TestServer};
-use indexmap::IndexSet;
 use rstest::rstest;
 
 #[rstest]
@@ -493,7 +492,7 @@ fn auth_partial_index(
     let resp = send_with_digest_auth(fetch!(b"GET", server.url()), "user", "pass")?;
     assert_eq!(resp.status(), 200);
     let paths = utils::retrieve_index_paths(&resp.text()?);
-    assert_eq!(paths, IndexSet::from(["dir1/".into(), "dir2/".into()]));
+    assert_eq!(paths, vec!["dir1/", "dir2/"]);
     let resp = send_with_digest_auth(
         fetch!(b"GET", format!("{}?q={}", server.url(), "test.html")),
         "user",
@@ -501,10 +500,7 @@ fn auth_partial_index(
     )?;
     assert_eq!(resp.status(), 200);
     let paths = utils::retrieve_index_paths(&resp.text()?);
-    assert_eq!(
-        paths,
-        IndexSet::from(["dir1/test.html".into(), "dir2/test.html".into()])
-    );
+    assert_eq!(paths, vec!["dir1/test.html", "dir2/test.html"]);
     Ok(())
 }
 

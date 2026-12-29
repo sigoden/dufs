@@ -1,21 +1,23 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use indexmap::IndexSet;
 use serde_json::Value;
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::Path;
 
 #[macro_export]
 macro_rules! assert_resp_paths {
     ($resp:ident) => {
-        assert_resp_paths!($resp, self::fixtures::FILES)
+        assert_resp_paths!($resp, self::fixtures::root_entries())
     };
-    ($resp:ident, $files:expr) => {
+    ($resp:ident, $files:expr) => {{
         assert_eq!($resp.status(), 200);
         let body = $resp.text()?;
-        let paths = self::utils::retrieve_index_paths(&body);
-        assert!(!paths.is_empty());
-        for file in $files {
-            assert!(paths.contains(&file.to_string()));
-        }
-    };
+        let mut paths = self::utils::retrieve_index_paths(&body);
+        let mut expected: Vec<String> = $files.iter().map(|v| v.to_string()).collect();
+        paths.sort();
+        expected.sort();
+        assert_eq!(paths, expected);
+    }};
 }
 
 #[macro_export]
@@ -26,9 +28,9 @@ macro_rules! fetch {
 }
 
 #[allow(dead_code)]
-pub fn retrieve_index_paths(content: &str) -> IndexSet<String> {
+pub fn retrieve_index_paths(content: &str) -> Vec<String> {
     let value = retrieve_json(content).unwrap();
-    let paths = value
+    value
         .get("paths")
         .unwrap()
         .as_array()
@@ -43,8 +45,79 @@ pub fn retrieve_index_paths(content: &str) -> IndexSet<String> {
                 Some(name.to_owned())
             }
         })
+        .collect()
+}
+
+/// Collect a directory tree as `{ "relative/path": bytes }`, using `/` separators
+/// and trailing `/` for directory entries.
+#[allow(dead_code)]
+pub fn collect_dir_entries(root: &Path) -> std::io::Result<HashMap<String, Vec<u8>>> {
+    fn walk(
+        path: &Path,
+        root: &Path,
+        entries: &mut HashMap<String, Vec<u8>>,
+    ) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(path)? {
+            let path = entry?.path();
+            let relative = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            if path.is_dir() {
+                entries.insert(format!("{relative}/"), Vec::new());
+                walk(&path, root, entries)?;
+            } else {
+                entries.insert(relative, std::fs::read(&path)?);
+            }
+        }
+        Ok(())
+    }
+
+    let mut entries = HashMap::new();
+    walk(root, root, &mut entries)?;
+    Ok(entries)
+}
+
+/// Names a root-level search for `query` must return, derived from the
+/// filesystem rather than from the server implementation.
+#[allow(dead_code)]
+pub fn expected_search_paths(root: &Path, query: &str) -> std::io::Result<Vec<String>> {
+    let query = query.to_lowercase();
+    let mut paths: Vec<String> = collect_dir_entries(root)?
+        .into_keys()
+        .filter(|path| !path.ends_with('/'))
+        .filter(|path| {
+            path.rsplit('/')
+                .next()
+                .unwrap()
+                .to_lowercase()
+                .contains(&query)
+        })
         .collect();
-    paths
+    paths.sort();
+    Ok(paths)
+}
+
+/// Parse all ZIP entries and reject duplicate entry names.
+#[allow(dead_code)]
+pub fn read_zip_entries(
+    bytes: &[u8],
+) -> Result<HashMap<String, Vec<u8>>, Box<dyn std::error::Error>> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
+    let mut entries = HashMap::new();
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)?;
+        let name = entry.name()?.to_string();
+        let mut content = Vec::new();
+        entry.read_to_end(&mut content)?;
+        assert!(
+            entries.insert(name.clone(), content).is_none(),
+            "duplicate ZIP entry `{name}`"
+        );
+    }
+    Ok(entries)
 }
 
 #[allow(dead_code)]
