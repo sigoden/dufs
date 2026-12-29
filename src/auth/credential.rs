@@ -1,10 +1,85 @@
+use std::borrow::Cow;
+
 use super::*;
 
 pub(crate) const REALM: &str = "DUFS";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthScheme {
+    Basic,
+    Digest,
+}
+
+fn is_ows(c: u8) -> bool {
+    c == b' ' || c == b'\t'
+}
+
+fn is_tchar(c: u8) -> bool {
+    matches!(
+        c,
+        b'!' | b'#'
+            | b'$'
+            | b'%'
+            | b'&'
+            | b'\''
+            | b'*'
+            | b'+'
+            | b'-'
+            | b'.'
+            | b'^'
+            | b'_'
+            | b'`'
+            | b'|'
+            | b'~'
+            | b'0'..=b'9'
+            | b'A'..=b'Z'
+            | b'a'..=b'z'
+    )
+}
+
+fn is_qdtext(c: u8) -> bool {
+    matches!(c, b'\t' | b' ' | 0x21 | 0x23..=0x5B | 0x5D..=0x7E | 0x80..=0xFF)
+}
+
+fn is_quoted_pair_char(c: u8) -> bool {
+    c == b'\t' || c == b' ' || (0x21..=0x7E).contains(&c) || c >= 0x80
+}
+
+/// Parse the auth-scheme and the credentials that follow it.
+///
+/// RFC 9110 §11.1 defines `auth-scheme` as a case-insensitive token and
+/// §11.4 allows `1*SP` between the scheme and the credentials.
+fn parse_auth_scheme(authorization: &HeaderValue) -> Option<(AuthScheme, &[u8])> {
+    let bytes = authorization.as_bytes();
+    let mut i = 0;
+    while bytes.get(i).is_some_and(|&c| is_ows(c)) {
+        i += 1;
+    }
+    let start = i;
+    while bytes.get(i).is_some_and(|&c| is_tchar(c)) {
+        i += 1;
+    }
+    let scheme = &bytes[start..i];
+    let scheme = if scheme.eq_ignore_ascii_case(b"basic") {
+        AuthScheme::Basic
+    } else if scheme.eq_ignore_ascii_case(b"digest") {
+        AuthScheme::Digest
+    } else {
+        return None;
+    };
+    let sp_start = i;
+    while bytes.get(i) == Some(&b' ') {
+        i += 1;
+    }
+    if i == sp_start {
+        return None;
+    }
+    Some((scheme, &bytes[i..]))
+}
+
 pub fn www_authenticate(res: &mut Response, args: &Args, stale: bool) -> Result<()> {
     if args.auth.use_hashed_password {
-        let basic = HeaderValue::from_str(&format!("Basic realm=\"{REALM}\""))?;
+        let basic = HeaderValue::from_str(&format!("Basic realm=\"{REALM}\", charset=\"UTF-8\""))?;
         res.headers_mut().insert(WWW_AUTHENTICATE, basic);
     } else {
         let nonce = create_nonce(&args.auth.nonce_secret)?;
@@ -12,7 +87,7 @@ pub fn www_authenticate(res: &mut Response, args: &Args, stale: bool) -> Result<
         let digest = HeaderValue::from_str(&format!(
             "Digest realm=\"{REALM}\", nonce=\"{nonce}\", qop=\"auth\"{stale}"
         ))?;
-        let basic = HeaderValue::from_str(&format!("Basic realm=\"{REALM}\""))?;
+        let basic = HeaderValue::from_str(&format!("Basic realm=\"{REALM}\", charset=\"UTF-8\""))?;
         res.headers_mut().append(WWW_AUTHENTICATE, digest);
         res.headers_mut().append(WWW_AUTHENTICATE, basic);
     }
@@ -20,16 +95,17 @@ pub fn www_authenticate(res: &mut Response, args: &Args, stale: bool) -> Result<
 }
 
 pub fn get_auth_user(authorization: &HeaderValue) -> Option<String> {
-    if let Some(value) = authorization.as_bytes().strip_prefix(b"Basic ".as_slice()) {
-        let value: Vec<u8> = STANDARD.decode(value).ok()?;
-        let user = std::str::from_utf8(&value).ok()?.split(':').next()?;
-        Some(user.to_string())
-    } else if let Some(value) = authorization.as_bytes().strip_prefix(b"Digest ".as_slice()) {
-        let digest_map = to_headermap(value).ok()?;
-        let username = digest_map.get(b"username".as_ref())?;
-        std::str::from_utf8(username).ok().map(str::to_owned)
-    } else {
-        None
+    match parse_auth_scheme(authorization)? {
+        (AuthScheme::Basic, value) => {
+            let value: Vec<u8> = STANDARD.decode(value.trim_ascii_end()).ok()?;
+            let (user, _) = std::str::from_utf8(&value).ok()?.split_once(':')?;
+            Some(user.to_string())
+        }
+        (AuthScheme::Digest, value) => {
+            let digest_map = to_headermap(value).ok()?;
+            let username = digest_map.get(b"username".as_ref())?;
+            std::str::from_utf8(username).ok().map(str::to_owned)
+        }
     }
 }
 
@@ -73,51 +149,53 @@ pub(crate) fn check_auth_with_timeout(
     nonce_secret: &NonceSecret,
     digest_auth_timeout: Duration,
 ) -> AuthResult {
-    if let Some(value) = authorization.as_bytes().strip_prefix(b"Basic ".as_slice()) {
-        let Some(value) = STANDARD.decode(value).ok() else {
-            return AuthResult::Invalid;
-        };
-        let Some((user, pass)) = std::str::from_utf8(&value)
-            .ok()
-            .and_then(|v| v.split_once(':'))
-        else {
-            return AuthResult::Invalid;
-        };
+    match parse_auth_scheme(authorization) {
+        Some((AuthScheme::Basic, value)) => {
+            let Some(value) = STANDARD.decode(value.trim_ascii_end()).ok() else {
+                return AuthResult::Invalid;
+            };
+            let Some((user, pass)) = std::str::from_utf8(&value)
+                .ok()
+                .and_then(|v| v.split_once(':'))
+            else {
+                return AuthResult::Invalid;
+            };
 
-        if user != auth_user {
-            return AuthResult::Invalid;
-        }
+            if user != auth_user {
+                return AuthResult::Invalid;
+            }
 
-        if auth_pass.starts_with("$6$") {
-            if sha_crypt::ShaCrypt::SHA512
-                .verify_password(pass.as_bytes(), auth_pass)
-                .is_ok()
-            {
+            if auth_pass.starts_with("$6$") {
+                if sha_crypt::ShaCrypt::SHA512
+                    .verify_password(pass.as_bytes(), auth_pass)
+                    .is_ok()
+                {
+                    return AuthResult::Valid;
+                }
+            } else if pass == auth_pass {
                 return AuthResult::Valid;
             }
-        } else if pass == auth_pass {
-            return AuthResult::Valid;
-        }
 
-        AuthResult::Invalid
-    } else if let Some(value) = authorization.as_bytes().strip_prefix(b"Digest ".as_slice()) {
-        // A stored password hash is not a password. In particular it must not
-        // be usable as the HA1 secret for Digest authentication.
-        if auth_pass.starts_with("$6$") {
-            return AuthResult::Invalid;
+            AuthResult::Invalid
         }
-        check_digest_auth(
-            value,
-            method,
-            request_target,
-            auth_user,
-            auth_pass,
-            nonce_secret,
-            digest_auth_timeout,
-        )
-        .unwrap_or(AuthResult::Invalid)
-    } else {
-        AuthResult::Invalid
+        Some((AuthScheme::Digest, value)) => {
+            // A stored password hash is not a password. In particular it must not
+            // be usable as the HA1 secret for Digest authentication.
+            if auth_pass.starts_with("$6$") {
+                return AuthResult::Invalid;
+            }
+            check_digest_auth(
+                value,
+                method,
+                request_target,
+                auth_user,
+                auth_pass,
+                nonce_secret,
+                digest_auth_timeout,
+            )
+            .unwrap_or(AuthResult::Invalid)
+        }
+        None => AuthResult::Invalid,
     }
 }
 
@@ -153,7 +231,7 @@ pub(crate) fn check_digest_auth(
     // `Ok(false)` means the nonce is authentic but expired. The response is
     // still verified below so an expired nonce can be answered with
     // `stale=true` instead of forcing the client to prompt the user again.
-    let Ok(nonce_valid) = validate_nonce(nonce, nonce_secret, digest_auth_timeout) else {
+    let Ok(nonce_valid) = validate_nonce(nonce.as_ref(), nonce_secret, digest_auth_timeout) else {
         return Some(AuthResult::Invalid);
     };
 
@@ -164,11 +242,11 @@ pub(crate) fn check_digest_auth(
     let mut ha = Context::new();
     ha.consume(method);
     ha.consume(b":");
-    ha.consume(uri);
+    ha.consume(uri.as_ref());
     let ha = format!("{:x}", ha.finalize());
 
-    let qop = *digest_map.get(b"qop".as_ref())?;
-    if qop != b"auth" {
+    let qop = digest_map.get(b"qop".as_ref())?;
+    if qop.as_ref() != b"auth" {
         return Some(AuthResult::Invalid);
     }
     // `nc` and `cnonce` are mandatory for qop=auth (RFC 7616 §3.4.1) and are
@@ -182,18 +260,18 @@ pub(crate) fn check_digest_auth(
     let mut c = Context::new();
     c.consume(&auth_pass);
     c.consume(b":");
-    c.consume(nonce);
+    c.consume(nonce.as_ref());
     c.consume(b":");
-    c.consume(nc);
+    c.consume(nc.as_ref());
     c.consume(b":");
-    c.consume(cnonce);
+    c.consume(cnonce.as_ref());
     c.consume(b":");
-    c.consume(qop);
+    c.consume(qop.as_ref());
     c.consume(b":");
     c.consume(&*ha);
     let correct_response = format!("{:x}", c.finalize());
 
-    if correct_response.as_bytes() != *user_response {
+    if correct_response.as_bytes() != user_response.as_ref() {
         return Some(AuthResult::Invalid);
     }
 
@@ -206,46 +284,115 @@ pub(crate) fn check_digest_auth(
     Some(AuthResult::Valid)
 }
 
-pub(crate) fn to_headermap(header: &[u8]) -> Result<HashMap<&[u8], &[u8]>, ()> {
-    let mut sep = Vec::new();
-    let mut assign = Vec::new();
-    let mut i: usize = 0;
-    let mut esc = false;
-    for c in header {
-        match (c, esc) {
-            (b'=', false) => assign.push(i),
-            (b',', false) => sep.push(i),
-            (b'"', false) => esc = true,
-            (b'"', true) => esc = false,
-            _ => {}
-        }
-        i += 1;
-    }
-    sep.push(i);
-
-    i = 0;
+pub(crate) fn to_headermap(header: &[u8]) -> Result<HashMap<Vec<u8>, Cow<'_, [u8]>>, ()> {
     let mut ret = HashMap::new();
-    for (&k, &a) in sep.iter().zip(assign.iter()) {
-        while header.get(i) == Some(&b' ') {
+    let mut i = 0;
+    loop {
+        while header.get(i).is_some_and(|&c| is_ows(c)) {
             i += 1;
         }
-        if a <= i || k <= 1 + a || k > header.len() {
-            //keys and values must contain one char
+        if i >= header.len() {
+            break;
+        }
+        if header[i] == b',' {
+            // Empty list elements between parameters are ignored (RFC 9110 §5.6.1.2).
+            i += 1;
+            continue;
+        }
+
+        let key_start = i;
+        while header.get(i).is_some_and(|&c| is_tchar(c)) {
+            i += 1;
+        }
+        if i == key_start {
             return Err(());
         }
-        let key = &header[i..a];
-        let val = if header[1 + a] == b'"' && header[k - 1] == b'"' {
-            //escaped
-            if 2 + a > k - 1 {
-                return Err(());
+        let key: Vec<u8> = header[key_start..i]
+            .iter()
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+
+        while header.get(i).is_some_and(|&c| is_ows(c)) {
+            i += 1;
+        }
+        if header.get(i) != Some(&b'=') {
+            return Err(());
+        }
+        i += 1;
+        while header.get(i).is_some_and(|&c| is_ows(c)) {
+            i += 1;
+        }
+
+        let value: Cow<'_, [u8]> = match header.get(i) {
+            Some(b'"') => {
+                i += 1;
+                let mut content_start = i;
+                let mut decoded: Option<Vec<u8>> = None;
+                loop {
+                    let c = *header.get(i).ok_or(())?;
+                    match c {
+                        b'"' => {
+                            let val = match decoded {
+                                Some(mut v) => {
+                                    v.extend_from_slice(&header[content_start..i]);
+                                    Cow::Owned(v)
+                                }
+                                None => Cow::Borrowed(&header[content_start..i]),
+                            };
+                            i += 1;
+                            break val;
+                        }
+                        b'\\' => {
+                            let escaped = *header.get(i + 1).ok_or(())?;
+                            if !is_quoted_pair_char(escaped) {
+                                return Err(());
+                            }
+                            let v = match decoded.as_mut() {
+                                Some(v) => {
+                                    v.extend_from_slice(&header[content_start..i]);
+                                    v
+                                }
+                                None => decoded.insert(header[content_start..i].to_vec()),
+                            };
+                            v.push(escaped);
+                            i += 2;
+                            content_start = i;
+                        }
+                        c if is_qdtext(c) => {
+                            i += 1;
+                        }
+                        _ => return Err(()),
+                    }
+                }
             }
-            &header[2 + a..k - 1]
-        } else {
-            //not escaped
-            &header[1 + a..k]
+            Some(c) if is_tchar(*c) => {
+                let value_start = i;
+                while header.get(i).is_some_and(|&c| is_tchar(c)) {
+                    i += 1;
+                }
+                Cow::Borrowed(&header[value_start..i])
+            }
+            _ => return Err(()),
         };
-        i = 1 + k;
-        ret.insert(key, val);
+
+        while header.get(i).is_some_and(|&c| is_ows(c)) {
+            i += 1;
+        }
+        match header.get(i) {
+            None => {}
+            Some(b',') => i += 1,
+            _ => return Err(()),
+        }
+        if ret.insert(key, value).is_some() {
+            // Parameter names must be unique (RFC 9110 §11.2).
+            return Err(());
+        }
+        if header.get(i).is_none() {
+            break;
+        }
+    }
+    if ret.is_empty() {
+        return Err(());
     }
     Ok(ret)
 }
@@ -326,9 +473,56 @@ mod tests {
     #[test]
     fn test_to_headermap() {
         let map = to_headermap(br#"username="user", realm="DUFS", nonce="abc""#).unwrap();
-        assert_eq!(map.get(b"username".as_ref()), Some(&b"user".as_ref()));
-        assert_eq!(map.get(b"realm".as_ref()), Some(&b"DUFS".as_ref()));
-        assert_eq!(map.get(b"nonce".as_ref()), Some(&b"abc".as_ref()));
+        assert_eq!(
+            map.get(b"username".as_ref()).map(|v| v.as_ref()),
+            Some(b"user".as_ref())
+        );
+        assert_eq!(
+            map.get(b"realm".as_ref()).map(|v| v.as_ref()),
+            Some(b"DUFS".as_ref())
+        );
+        assert_eq!(
+            map.get(b"nonce".as_ref()).map(|v| v.as_ref()),
+            Some(b"abc".as_ref())
+        );
+    }
+
+    #[test]
+    fn test_to_headermap_abnf() {
+        let map = to_headermap(
+            br#"Username = "a\"b\\c, d", realm = DUFS, empty = "", qop=auth, , nc = 00000001"#,
+        )
+        .unwrap();
+        assert_eq!(
+            map.get(b"username".as_ref()).map(|v| v.as_ref()),
+            Some(br#"a"b\c, d"#.as_ref())
+        );
+        assert_eq!(
+            map.get(b"realm".as_ref()).map(|v| v.as_ref()),
+            Some(b"DUFS".as_ref())
+        );
+        assert_eq!(
+            map.get(b"empty".as_ref()).map(|v| v.as_ref()),
+            Some(b"".as_ref())
+        );
+        assert_eq!(
+            map.get(b"qop".as_ref()).map(|v| v.as_ref()),
+            Some(b"auth".as_ref())
+        );
+        assert_eq!(
+            map.get(b"nc".as_ref()).map(|v| v.as_ref()),
+            Some(b"00000001".as_ref())
+        );
+
+        assert!(to_headermap(br#"username="a", USERNAME="b""#).is_err());
+        assert!(to_headermap(br#"username="a\""#).is_err());
+        assert!(to_headermap(b"username=\"a\\").is_err());
+        assert!(to_headermap(b"user name=\"a\"").is_err());
+        assert!(to_headermap(b"username=a=b").is_err());
+        assert!(to_headermap(b"username=a b").is_err());
+        assert!(to_headermap(b"username=\"a\" b").is_err());
+        assert!(to_headermap(b"username=\"a\x01b\"").is_err());
+        assert!(to_headermap(b"username=\"a\\\x01\"").is_err());
     }
 
     #[test]
@@ -350,6 +544,111 @@ mod tests {
             // must not panic; the caller treats Err as invalid credentials
             let _ = to_headermap(header);
         }
+    }
+
+    #[test]
+    fn test_auth_scheme_case_insensitive_and_whitespace() {
+        for auth in [
+            &b"basic dXNlcjpwYXNz"[..],
+            b"BASIC  dXNlcjpwYXNz",
+            b"bAsIc   dXNlcjpwYXNz",
+        ] {
+            let auth = HeaderValue::from_bytes(auth).unwrap();
+            assert_eq!(get_auth_user(&auth).as_deref(), Some("user"));
+            assert_eq!(
+                check_auth(&auth, "GET", "/file.txt", "user", "pass"),
+                AuthResult::Valid
+            );
+        }
+        for auth in [&b"Basic"[..], b"BasicdXNlcjpwYXNz", b"Basic\tdXNlcjpwYXNz"] {
+            let auth = HeaderValue::from_bytes(auth).unwrap();
+            assert_eq!(get_auth_user(&auth), None);
+            assert_eq!(
+                check_auth(&auth, "GET", "/file.txt", "user", "pass"),
+                AuthResult::Invalid
+            );
+        }
+
+        let nonce = nonce_with_offset(60);
+        let digest = digest_authorization("user", "pass", &nonce, "/file.txt", "00000001");
+        let raw = digest.to_str().unwrap();
+        let rest = raw.strip_prefix("Digest ").unwrap();
+        for authorization in [
+            format!("digest {rest}"),
+            format!("DIGEST   {rest}"),
+            format!("dIgEsT  {rest}"),
+        ] {
+            let auth = HeaderValue::from_str(&authorization).unwrap();
+            assert_eq!(get_auth_user(&auth).as_deref(), Some("user"));
+            assert_eq!(
+                check_auth(&auth, "GET", "/file.txt", "user", "pass"),
+                AuthResult::Valid
+            );
+        }
+        let auth = HeaderValue::from_str(&format!("Digest\t{rest}")).unwrap();
+        assert_eq!(get_auth_user(&auth), None);
+        assert_eq!(
+            check_auth(&auth, "GET", "/file.txt", "user", "pass"),
+            AuthResult::Invalid
+        );
+    }
+
+    #[test]
+    fn test_digest_auth_param_whitespace_and_escapes() {
+        let user = "a\"b\\c";
+        let pass = "pass";
+        let nonce = nonce_with_offset(70);
+        let mut ha1 = Context::new();
+        ha1.consume(format!("{user}:{REALM}:{pass}").as_bytes());
+        let ha1 = format!("{:x}", ha1.finalize());
+        let mut ha2 = Context::new();
+        ha2.consume(b"GET:/file.txt");
+        let ha2 = format!("{:x}", ha2.finalize());
+        let cnonce = "0123456789abcdef";
+        let mut resp = Context::new();
+        resp.consume(ha1.as_bytes());
+        resp.consume(b":");
+        resp.consume(nonce.as_bytes());
+        resp.consume(b":00000001:");
+        resp.consume(cnonce.as_bytes());
+        resp.consume(b":auth:");
+        resp.consume(ha2.as_bytes());
+        let response = format!("{:x}", resp.finalize());
+        let auth = HeaderValue::from_str(&format!(
+            "Digest Username = \"a\\\"b\\\\c\", realm = \"DUFS\", nonce = \"{nonce}\", uri = \"/file.txt\", response = \"{response}\", qop = auth, nc = 00000001, cnonce = \"{cnonce}\""
+        ))
+        .unwrap();
+        assert_eq!(get_auth_user(&auth).as_deref(), Some(user));
+        assert_eq!(
+            check_auth(&auth, "GET", "/file.txt", user, pass),
+            AuthResult::Valid
+        );
+    }
+
+    #[test]
+    fn test_www_authenticate_basic_charset() {
+        let args = Args::default();
+        let mut res = Response::default();
+        www_authenticate(&mut res, &args, false).unwrap();
+        let challenges: Vec<&str> = res
+            .headers()
+            .get_all(WWW_AUTHENTICATE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert!(challenges.contains(&"Basic realm=\"DUFS\", charset=\"UTF-8\""));
+
+        let mut args = Args::default();
+        args.auth.use_hashed_password = true;
+        let mut res = Response::default();
+        www_authenticate(&mut res, &args, false).unwrap();
+        let challenges: Vec<&str> = res
+            .headers()
+            .get_all(WWW_AUTHENTICATE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(challenges, vec!["Basic realm=\"DUFS\", charset=\"UTF-8\""]);
     }
 
     #[test]
