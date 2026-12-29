@@ -87,12 +87,52 @@ pub(crate) fn set_content_disposition(
     Ok(())
 }
 
+/// Full list of methods dufs implements, used when the target's permissions
+/// are not known (e.g., 401 responses) and as a fallback for 405 responses.
 pub(crate) const ALLOW_METHODS: &str =
-    "GET,HEAD,PUT,OPTIONS,DELETE,PATCH,PROPFIND,COPY,MOVE,CHECKAUTH,LOGOUT";
+    "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,MKCOL,COPY,PROPPATCH,DELETE,MOVE";
 
-pub(crate) fn set_webdav_headers(res: &mut Response) {
-    res.headers_mut()
-        .insert("Allow", HeaderValue::from_static(ALLOW_METHODS));
+/// Compute the `Allow` header value for a specific resource.
+///
+/// Reflects server-wide upload/delete flags, the request's access permission,
+/// and whether the target is a file (index-only files are not readable).
+pub(crate) fn allow_methods(
+    perm: AccessPerm,
+    allow_upload: bool,
+    allow_delete: bool,
+    is_file: bool,
+) -> HeaderValue {
+    let mut methods: Vec<&str> = Vec::new();
+    if !is_file || !perm.indexonly() {
+        methods.extend(["GET", "HEAD", "PROPFIND"]);
+    }
+    methods.extend(["OPTIONS", "CHECKAUTH", "LOGOUT"]);
+    if perm.readwrite() && allow_upload {
+        methods.extend(["PUT", "PATCH", "MKCOL", "COPY", "PROPPATCH"]);
+    }
+    if perm.readwrite() && allow_delete {
+        methods.extend(["DELETE", "MOVE"]);
+    }
+    HeaderValue::from_str(&methods.join(",")).unwrap()
+}
+
+/// Remove one method from a computed `Allow` value (e.g., MKCOL on a 405 for
+/// an already existing resource).
+pub(crate) fn allow_without(allow: &HeaderValue, excluded: &str) -> HeaderValue {
+    let value = allow.to_str().unwrap_or(ALLOW_METHODS);
+    let filtered = value
+        .split(',')
+        .filter(|method| *method != excluded)
+        .collect::<Vec<_>>()
+        .join(",");
+    HeaderValue::from_str(&filtered).unwrap()
+}
+
+pub(crate) fn set_webdav_headers(res: &mut Response, allow: Option<HeaderValue>) {
+    res.headers_mut().insert(
+        "Allow",
+        allow.unwrap_or_else(|| HeaderValue::from_static(ALLOW_METHODS)),
+    );
     res.headers_mut()
         .insert("DAV", HeaderValue::from_static("1, 2, 3"));
 }
@@ -148,7 +188,7 @@ pub(crate) async fn get_content_type(file: &mut fs::File, path: &Path) -> Result
 
 impl Server {
     pub(crate) fn auth_reject(&self, res: &mut Response, stale: bool) -> Result<()> {
-        set_webdav_headers(res);
+        set_webdav_headers(res, None);
 
         www_authenticate(res, &self.args, stale)?;
         *res.status_mut() = StatusCode::UNAUTHORIZED;
@@ -165,6 +205,33 @@ mod tests {
     async fn content_type_of(path: &Path) -> String {
         let mut file = fs::File::open(path).await.unwrap();
         get_content_type(&mut file, path).await.unwrap()
+    }
+
+    #[test]
+    fn allow_methods_reflects_permissions_and_server_flags() {
+        let read = allow_methods(AccessPerm::ReadOnly, true, true, false);
+        assert_eq!(read, "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT");
+
+        let upload_only = allow_methods(AccessPerm::ReadWrite, true, false, false);
+        assert_eq!(
+            upload_only,
+            "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,MKCOL,COPY,PROPPATCH"
+        );
+
+        let full = allow_methods(AccessPerm::ReadWrite, true, true, false);
+        assert_eq!(full, ALLOW_METHODS);
+
+        let index_only_file = allow_methods(AccessPerm::IndexOnly, true, true, true);
+        assert_eq!(index_only_file, "OPTIONS,CHECKAUTH,LOGOUT");
+
+        let index_only_dir = allow_methods(AccessPerm::IndexOnly, true, true, false);
+        assert_eq!(index_only_dir, "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT");
+
+        let allowed = allow_without(&full, "MKCOL");
+        assert_eq!(
+            allowed,
+            "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,DELETE,MOVE"
+        );
     }
 
     #[tokio::test]

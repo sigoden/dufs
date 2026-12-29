@@ -133,7 +133,7 @@ fn mkcol_already_exists(#[with(&["-A"])] server: TestServer) -> Result<(), Error
     assert_eq!(error_code(&resp), Some("already-exists"));
     assert_eq!(
         resp.headers().get("allow").unwrap(),
-        "GET,HEAD,PUT,OPTIONS,DELETE,PATCH,PROPFIND,COPY,MOVE,CHECKAUTH,LOGOUT"
+        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,DELETE,MOVE"
     );
     Ok(())
 }

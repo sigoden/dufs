@@ -84,9 +84,16 @@ impl Server {
         Ok(())
     }
 
-    pub(crate) async fn handle_mkcol(&self, path: &Path, res: &mut Response) -> Result<()> {
+    pub(crate) async fn handle_mkcol(
+        &self,
+        path: &Path,
+        allow: &HeaderValue,
+        res: &mut Response,
+    ) -> Result<()> {
         if fs::symlink_metadata(path).await.is_ok() {
             DufsErrorCode::AlreadyExists.respond(res);
+            res.headers_mut()
+                .insert(ALLOW, allow_without(allow, "MKCOL"));
             return Ok(());
         }
         if has_unusable_ancestor(path).await {
@@ -100,6 +107,8 @@ impl Server {
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 if fs::symlink_metadata(path).await.is_ok() {
                     DufsErrorCode::AlreadyExists.respond(res);
+                    res.headers_mut()
+                        .insert(ALLOW, allow_without(allow, "MKCOL"));
                 } else {
                     DufsErrorCode::Conflict.respond(res);
                 }

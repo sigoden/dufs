@@ -34,8 +34,8 @@ use hyper::body::Frame;
 use hyper::{
     body::Incoming,
     header::{
-        HeaderValue, AUTHORIZATION, CONNECTION, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
-        CONTENT_TYPE, EXPECT, IF_RANGE, RANGE,
+        HeaderValue, ALLOW, AUTHORIZATION, CONNECTION, CONTENT_DISPOSITION, CONTENT_LENGTH,
+        CONTENT_RANGE, CONTENT_TYPE, EXPECT, IF_RANGE, RANGE,
     },
     Method, StatusCode, Uri,
 };
@@ -412,6 +412,7 @@ impl Server {
         let render_index = self.args.render_index;
         let render_spa = self.args.render_spa;
         let render_try_index = self.args.render_try_index;
+        let allow = allow_methods(ctx.access_paths.perm(), allow_upload, allow_delete, is_file);
 
         let guard_root = match method.as_str() {
             "MOVE" | "DELETE" | "MKCOL" => {
@@ -489,7 +490,7 @@ impl Server {
                 }
             }
             &Method::OPTIONS => {
-                set_webdav_headers(&mut res);
+                set_webdav_headers(&mut res, Some(allow.clone()));
             }
             &Method::PUT => {
                 if is_dir {
@@ -629,13 +630,15 @@ impl Server {
                         DufsErrorCode::UploadDisabled.respond(&mut res);
                     } else if !entry_miss {
                         DufsErrorCode::AlreadyExists.respond(&mut res);
+                        res.headers_mut()
+                            .insert(ALLOW, allow_without(&allow, "MKCOL"));
                     } else if check_preconditions_for_meta(
                         headers,
                         meta.as_ref(),
                         meta.is_some(),
                         &mut res,
                     ) {
-                        self.handle_mkcol(path, &mut res).await?;
+                        self.handle_mkcol(path, &allow, &mut res).await?;
                     }
                 }
                 "COPY" => {
