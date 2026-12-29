@@ -1134,8 +1134,10 @@ fn propfind_if_none_match(server: TestServer) -> Result<(), Error> {
 
 #[rstest]
 fn proppatch_if_match(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    let body = r#"<D:propertyupdate xmlns:D="DAV:" xmlns:X="urn:test"><D:set><D:prop><X:title>New</X:title></D:prop></D:set></D:propertyupdate>"#;
     let resp = fetch!(b"PROPPATCH", format!("{}test.html", server.url()))
         .header(IF_MATCH, "\"stale\"")
+        .body(body)
         .send()?;
     assert_eq!(resp.status(), 412);
     Ok(())
@@ -1333,6 +1335,58 @@ fn preconditions_follow_normal_request_validation(
 }
 
 #[rstest]
+fn propfind_proppatch_validate_before_preconditions(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let resp = fetch!(b"PROPFIND", format!("{}dir1", server.url()))
+        .header("Depth", "2")
+        .header(IF_MATCH, "\"stale\"")
+        .send()?;
+    assert_eq!(resp.status(), 400);
+    assert_eq!(dav_error_code(&resp), Some("invalid-depth"));
+
+    let resp = fetch!(b"PROPFIND", format!("{}dir1", server.url()))
+        .header("Depth", "infinity")
+        .header(IF_MATCH, "\"stale\"")
+        .send()?;
+    assert_eq!(resp.status(), 403);
+    let body = resp.text()?;
+    assert!(body.contains("<D:propfind-finite-depth/>"));
+
+    for (name, depth) in [("dir1", "0"), ("test.html", "0")] {
+        let resp = fetch!(b"PROPFIND", format!("{}{name}", server.url()))
+            .header("Depth", depth)
+            .header(IF_MATCH, "\"stale\"")
+            .body("<D:propfind")
+            .send()?;
+        assert_eq!(resp.status(), 400);
+    }
+
+    for body in ["", "<D:propertyupdate"] {
+        let resp = fetch!(b"PROPPATCH", format!("{}test.txt", server.url()))
+            .header(IF_MATCH, "\"stale\"")
+            .body(body)
+            .send()?;
+        assert_eq!(resp.status(), 400, "body: {body}");
+    }
+
+    // Valid requests still evaluate conditional headers and return 412.
+    let resp = fetch!(b"PROPFIND", format!("{}dir1", server.url()))
+        .header("Depth", "0")
+        .header(IF_MATCH, "\"stale\"")
+        .send()?;
+    assert_eq!(resp.status(), 412);
+
+    let body = r#"<D:propertyupdate xmlns:D="DAV:" xmlns:X="urn:test"><D:set><D:prop><X:title>New</X:title></D:prop></D:set></D:propertyupdate>"#;
+    let resp = fetch!(b"PROPPATCH", format!("{}test.txt", server.url()))
+        .header(IF_MATCH, "\"stale\"")
+        .body(body)
+        .send()?;
+    assert_eq!(resp.status(), 412);
+    Ok(())
+}
+
+#[rstest]
 fn webdav_creates_missing_parents(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     let resp = fetch!(b"MKCOL", format!("{}missing/child", server.url())).send()?;
     assert_eq!(resp.status(), 201);
@@ -1399,12 +1453,17 @@ fn copy_collection_recursively_and_depth0(
     assert!(server.path().join("shell").is_dir());
     assert!(!server.path().join("shell/a.txt").exists());
 
+    std::fs::write(server.path().join("copy-coll/old.txt"), "old")?;
     let resp = fetch!(b"COPY", format!("{}src-coll", server.url()))
         .header("Destination", format!("{}copy-coll", server.url()))
         .header("Overwrite", "T")
         .send()?;
     assert_eq!(resp.status(), 204);
     assert!(!server.path().join("copy-coll/old.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("copy-coll/a.txt"))?,
+        "a"
+    );
     Ok(())
 }
 

@@ -163,6 +163,24 @@ fn rejected_expect_continue_omits_100_continue(
 }
 
 #[rstest]
+fn rejected_propfind_infinite_depth_omits_100_continue(server: TestServer) -> Result<(), Error> {
+    let (mut stream, mut reader) = connect_raw(&server)?;
+
+    let head = format!(
+        "PROPFIND /dir1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nDepth: infinity\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n",
+        server.port(),
+        1024 * 1024 + 1
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.flush()?;
+
+    let (status, headers) = utils::read_http_response_head(&mut reader)?;
+    assert_eq!(status, 403);
+    assert_connection_close(&headers);
+    Ok(())
+}
+
+#[rstest]
 fn unsupported_expect_returns_417(server: TestServer) -> Result<(), Error> {
     for expect in ["bogus", "100-CONTINUE, bogus", "100-continue;foo=bar"] {
         let (mut stream, mut reader) = connect_raw(&server)?;
@@ -342,6 +360,39 @@ fn empty_chunked_body_is_allowed_for_delete(
     let (status, _) = utils::read_http_response_head(&mut reader)?;
     assert_eq!(status, 204);
     assert!(!server.path().join("test.txt").exists());
+    Ok(())
+}
+
+#[rstest]
+fn rejected_dav_body_omits_100_continue(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    let port = server.port();
+    let requests = [
+        format!(
+            "DELETE /test.txt HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nExpect: 100-continue\r\nContent-Length: 1024\r\n\r\n"
+        ),
+        format!(
+            "MKCOL /body-dir HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nExpect: 100-continue\r\nContent-Length: 1024\r\n\r\n"
+        ),
+        format!(
+            "COPY /test.txt HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nDestination: http://127.0.0.1:{port}/copied.txt\r\nExpect: 100-continue\r\nContent-Length: 1024\r\n\r\n"
+        ),
+        format!(
+            "MOVE /test.txt HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nDestination: http://127.0.0.1:{port}/moved.txt\r\nExpect: 100-continue\r\nContent-Length: 1024\r\n\r\n"
+        ),
+    ];
+    for request in requests {
+        let (mut stream, mut reader) = connect_raw(&server)?;
+        stream.write_all(request.as_bytes())?;
+        stream.flush()?;
+
+        let (status, headers) = utils::read_http_response_head(&mut reader)?;
+        assert_eq!(status, 415, "request: {request}");
+        assert_connection_close(&headers);
+    }
+    assert!(server.path().join("test.txt").exists());
+    assert!(!server.path().join("body-dir").exists());
+    assert!(!server.path().join("copied.txt").exists());
+    assert!(!server.path().join("moved.txt").exists());
     Ok(())
 }
 

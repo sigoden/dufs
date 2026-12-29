@@ -7,4 +7,6 @@ mod page;
 mod upload;
 mod webdav;
 
-pub(crate) use webdav::DavDepth;
+pub(crate) use webdav::{
+    parse_propfind_body, parse_proppatch_body, reject_propfind_infinite_depth, DavDepth,
+};

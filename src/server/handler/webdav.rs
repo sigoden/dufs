@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use xml::reader::{EventReader, XmlEvent};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct DavName {
+pub(crate) struct DavName {
     namespace: Option<String>,
     local: String,
 }
@@ -66,7 +66,7 @@ enum PropfindKind {
     Prop,
 }
 
-struct PropfindRequest {
+pub(crate) struct PropfindRequest {
     kind: PropfindKind,
     props: Vec<DavName>,
 }
@@ -92,7 +92,7 @@ fn is_dav_element(name: &xml::name::OwnedName, local: &str) -> bool {
 }
 
 /// Parse a PROPFIND XML body. An empty body means `allprop` (RFC 4918 §9.1).
-fn parse_propfind_body(body: &[u8]) -> Result<PropfindRequest, ()> {
+pub(crate) fn parse_propfind_body(body: &[u8]) -> Result<PropfindRequest, ()> {
     if body.iter().all(|byte| byte.is_ascii_whitespace()) {
         return Ok(PropfindRequest::allprop());
     }
@@ -193,7 +193,7 @@ fn parse_propfind_body(body: &[u8]) -> Result<PropfindRequest, ()> {
 /// Parse a PROPPATCH XML body and collect every property named in a
 /// `set`/`remove` instruction. This server rejects changes to all properties,
 /// but it must still parse the request and report each requested property.
-fn parse_proppatch_body(body: &[u8]) -> Result<Vec<DavName>, ()> {
+pub(crate) fn parse_proppatch_body(body: &[u8]) -> Result<Vec<DavName>, ()> {
     if body.iter().all(|byte| byte.is_ascii_whitespace()) {
         return Err(());
     }
@@ -426,6 +426,24 @@ fn to_dav_response(item: &PathItem, prefix: &str, request: &PropfindRequest) -> 
     )
 }
 
+/// RFC 4918 §9.1: PROPFIND with `Depth: infinity` is rejected because this
+/// server only supports finite-depth PROPFIND on collections.
+pub(crate) fn reject_propfind_infinite_depth(depth: DavDepth, res: &mut Response) -> bool {
+    if depth != DavDepth::Infinity {
+        return false;
+    }
+    *res.status_mut() = StatusCode::FORBIDDEN;
+    res.headers_mut().insert(
+        "content-type",
+        HeaderValue::from_static("application/xml; charset=utf-8"),
+    );
+    *res.body_mut() = body_full(
+        r#"<?xml version="1.0" encoding="utf-8" ?>
+<D:error xmlns:D="DAV:"><D:propfind-finite-depth/></D:error>"#,
+    );
+    true
+}
+
 impl Server {
     pub(crate) async fn handle_delete(&self, path: &Path, res: &mut Response) -> Result<()> {
         remove_fs_entry(path).await?;
@@ -438,29 +456,10 @@ impl Server {
         &self,
         path: &Path,
         depth: DavDepth,
-        body: &[u8],
+        request: &PropfindRequest,
         ctx: &RequestContext<'_>,
         res: &mut Response,
     ) -> Result<()> {
-        if depth == DavDepth::Infinity {
-            *res.status_mut() = StatusCode::FORBIDDEN;
-            res.headers_mut().insert(
-                "content-type",
-                HeaderValue::from_static("application/xml; charset=utf-8"),
-            );
-            *res.body_mut() = body_full(
-                r#"<?xml version="1.0" encoding="utf-8" ?>
-<D:error xmlns:D="DAV:"><D:propfind-finite-depth/></D:error>"#,
-            );
-            return Ok(());
-        }
-        let request = match parse_propfind_body(body) {
-            Ok(request) => request,
-            Err(()) => {
-                status_bad_request(res, "Invalid PROPFIND XML body");
-                return Ok(());
-            }
-        };
         let mut paths = match self.to_pathitem(path, &self.args.serve_path).await? {
             Some(v) => vec![v],
             None => vec![],
@@ -479,7 +478,7 @@ impl Server {
         }
         let output = paths
             .iter()
-            .map(|v| to_dav_response(v, self.args.uri_prefix.as_str(), &request))
+            .map(|v| to_dav_response(v, self.args.uri_prefix.as_str(), request))
             .collect::<String>();
         res_multistatus(res, &output);
         Ok(())
@@ -488,20 +487,13 @@ impl Server {
     pub(crate) async fn handle_propfind_file(
         &self,
         path: &Path,
-        body: &[u8],
+        request: &PropfindRequest,
         res: &mut Response,
     ) -> Result<()> {
-        let request = match parse_propfind_body(body) {
-            Ok(request) => request,
-            Err(()) => {
-                status_bad_request(res, "Invalid PROPFIND XML body");
-                return Ok(());
-            }
-        };
         if let Some(pathitem) = self.to_pathitem(path, &self.args.serve_path).await? {
             res_multistatus(
                 res,
-                &to_dav_response(&pathitem, self.args.uri_prefix.as_str(), &request),
+                &to_dav_response(&pathitem, self.args.uri_prefix.as_str(), request),
             );
         } else {
             status_not_found(res);
@@ -893,16 +885,9 @@ impl Server {
     pub(crate) async fn handle_proppatch(
         &self,
         req_path: &str,
-        body: &[u8],
+        props: Vec<DavName>,
         res: &mut Response,
     ) -> Result<()> {
-        let props = match parse_proppatch_body(body) {
-            Ok(props) => props,
-            Err(()) => {
-                status_bad_request(res, "Invalid PROPPATCH XML body");
-                return Ok(());
-            }
-        };
         let mut seen = HashSet::new();
         let mut output_props = String::new();
         for prop in props {

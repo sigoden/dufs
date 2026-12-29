@@ -37,7 +37,7 @@ use hyper::{
     body::{Body, Incoming},
     header::{
         HeaderValue, AUTHORIZATION, CONNECTION, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
-        CONTENT_TYPE, EXPECT, IF_RANGE, RANGE,
+        CONTENT_TYPE, EXPECT, IF_RANGE, RANGE, TRANSFER_ENCODING,
     },
     Method, StatusCode, Uri,
 };
@@ -112,20 +112,47 @@ async fn request_has_body(body: &mut Option<Incoming>) -> std::result::Result<bo
     }
 }
 
-async fn reject_unexpected_dav_body(body: &mut Option<Incoming>, res: &mut Response) -> bool {
-    match request_has_body(body).await {
-        Ok(false) => false,
-        Ok(true) => {
-            res.headers_mut()
-                .insert(CONNECTION, HeaderValue::from_static("close"));
-            status_unsupported_media_type(res);
-            true
-        }
-        Err(err) => {
-            respond_dav_body_error(res, err);
-            true
-        }
+fn request_declares_body(headers: &HeaderMap<HeaderValue>) -> bool {
+    if headers.contains_key(TRANSFER_ENCODING) {
+        return true;
     }
+    headers.get_all(CONTENT_LENGTH).iter().any(|value| {
+        value
+            .to_str()
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .is_some_and(|length| length > 0)
+    })
+}
+
+async fn reject_unexpected_dav_body(
+    headers: &HeaderMap<HeaderValue>,
+    expect_continue: bool,
+    body: &mut Option<Incoming>,
+    res: &mut Response,
+) -> bool {
+    // Polling the body while a 100-continue response is pending makes hyper
+    // send `100 Continue` before the final rejection. Use the headers to
+    // detect a declared body instead, so rejected requests get an immediate
+    // 415 without inviting the client to upload.
+    let has_body = if expect_continue && request_declares_body(headers) {
+        true
+    } else {
+        match request_has_body(body).await {
+            Ok(has_body) => has_body,
+            Err(err) => {
+                respond_dav_body_error(res, err);
+                return true;
+            }
+        }
+    };
+    if !has_body {
+        return false;
+    }
+    res.headers_mut()
+        .insert(CONNECTION, HeaderValue::from_static("close"));
+    status_unsupported_media_type(res);
+    true
 }
 
 async fn read_dav_body(body: &mut Option<Incoming>) -> std::result::Result<Bytes, DavBodyError> {
@@ -265,7 +292,7 @@ impl Server {
             }
             res
         } else {
-            match self.handle(head_req, &mut body).await {
+            match self.handle(head_req, &mut body, expect_continue).await {
                 Ok(res) => {
                     http_log_data.insert("status".to_string(), res.status().as_u16().to_string());
                     if !skip_access_log {
@@ -319,7 +346,12 @@ impl Server {
         })
     }
 
-    pub async fn handle(&self, req: HeadRequest, body: &mut Option<Incoming>) -> Result<Response> {
+    pub async fn handle(
+        &self,
+        req: HeadRequest,
+        body: &mut Option<Incoming>,
+        expect_continue: bool,
+    ) -> Result<Response> {
         let mut res = Response::default();
 
         let req_path = req.uri().path();
@@ -670,7 +702,8 @@ impl Server {
                     // is not traversed.
                     if is_dir && Self::has_restricted_descendant(&ctx.access_paths) {
                         DufsErrorCode::ReadonlyDescendant.respond(&mut res);
-                    } else if !reject_unexpected_dav_body(body, &mut res).await
+                    } else if !reject_unexpected_dav_body(headers, expect_continue, body, &mut res)
+                        .await
                         && self
                             .check_dav_preconditions(
                                 headers,
@@ -696,24 +729,13 @@ impl Server {
                             // see https://github.com/sigoden/dufs/issues/229
                             ctx.access_paths = GuardedAccess::new(AccessPerm::ReadOnly);
                         }
-                        if !self
-                            .check_dav_preconditions(
-                                headers,
-                                PreconditionTarget {
-                                    meta: meta.as_ref(),
-                                    exists: meta.is_some(),
-                                },
-                                ctx.user(),
-                                &mut res,
-                            )
-                            .await
-                        {
-                            return Ok(res);
-                        }
                         let Some(depth) = handler::DavDepth::parse_propfind(headers) else {
                             DufsErrorCode::InvalidDepth.respond(&mut res);
                             return Ok(res);
                         };
+                        if handler::reject_propfind_infinite_depth(depth, &mut res) {
+                            return Ok(res);
+                        }
                         let body = match read_dav_body(body).await {
                             Ok(body) => body,
                             Err(err) => {
@@ -721,13 +743,13 @@ impl Server {
                                 return Ok(res);
                             }
                         };
-                        self.handle_propfind_dir(path, depth, &body, &ctx, &mut res)
-                            .await?;
-                    } else if is_file {
-                        if ctx.access_paths.perm().indexonly() {
-                            DufsErrorCode::Forbidden.respond(&mut res);
-                            return Ok(res);
-                        }
+                        let request = match handler::parse_propfind_body(&body) {
+                            Ok(request) => request,
+                            Err(()) => {
+                                status_bad_request(&mut res, "Invalid PROPFIND XML body");
+                                return Ok(res);
+                            }
+                        };
                         if !self
                             .check_dav_preconditions(
                                 headers,
@@ -740,6 +762,13 @@ impl Server {
                             )
                             .await
                         {
+                            return Ok(res);
+                        }
+                        self.handle_propfind_dir(path, depth, &request, &ctx, &mut res)
+                            .await?;
+                    } else if is_file {
+                        if ctx.access_paths.perm().indexonly() {
+                            DufsErrorCode::Forbidden.respond(&mut res);
                             return Ok(res);
                         }
                         // RFC 4918 §10.2: Depth is ignored for resources without
@@ -751,7 +780,28 @@ impl Server {
                                 return Ok(res);
                             }
                         };
-                        self.handle_propfind_file(path, &body, &mut res).await?;
+                        let request = match handler::parse_propfind_body(&body) {
+                            Ok(request) => request,
+                            Err(()) => {
+                                status_bad_request(&mut res, "Invalid PROPFIND XML body");
+                                return Ok(res);
+                            }
+                        };
+                        if !self
+                            .check_dav_preconditions(
+                                headers,
+                                PreconditionTarget {
+                                    meta: meta.as_ref(),
+                                    exists: meta.is_some(),
+                                },
+                                ctx.user(),
+                                &mut res,
+                            )
+                            .await
+                        {
+                            return Ok(res);
+                        }
+                        self.handle_propfind_file(path, &request, &mut res).await?;
                     } else {
                         status_not_found(&mut res);
                     }
@@ -760,6 +810,20 @@ impl Server {
                     if !allow_upload {
                         DufsErrorCode::UploadDisabled.respond(&mut res);
                     } else if !target_miss {
+                        let body = match read_dav_body(body).await {
+                            Ok(body) => body,
+                            Err(err) => {
+                                respond_dav_body_error(&mut res, err);
+                                return Ok(res);
+                            }
+                        };
+                        let props = match handler::parse_proppatch_body(&body) {
+                            Ok(props) => props,
+                            Err(()) => {
+                                status_bad_request(&mut res, "Invalid PROPPATCH XML body");
+                                return Ok(res);
+                            }
+                        };
                         if self
                             .check_dav_preconditions(
                                 headers,
@@ -772,14 +836,7 @@ impl Server {
                             )
                             .await
                         {
-                            let body = match read_dav_body(body).await {
-                                Ok(body) => body,
-                                Err(err) => {
-                                    respond_dav_body_error(&mut res, err);
-                                    return Ok(res);
-                                }
-                            };
-                            self.handle_proppatch(req_path, &body, &mut res).await?;
+                            self.handle_proppatch(req_path, props, &mut res).await?;
                         }
                     } else {
                         status_not_found(&mut res);
@@ -791,7 +848,8 @@ impl Server {
                     } else if !entry_miss {
                         DufsErrorCode::AlreadyExists
                             .respond_method_not_allowed(&mut res, &allow_without(&allow, "MKCOL"));
-                    } else if !reject_unexpected_dav_body(body, &mut res).await
+                    } else if !reject_unexpected_dav_body(headers, expect_continue, body, &mut res)
+                        .await
                         && self
                             .check_dav_preconditions(
                                 headers,
@@ -812,7 +870,9 @@ impl Server {
                         DufsErrorCode::UploadDisabled.respond(&mut res);
                     } else if entry_miss {
                         status_not_found(&mut res);
-                    } else if !reject_unexpected_dav_body(body, &mut res).await {
+                    } else if !reject_unexpected_dav_body(headers, expect_continue, body, &mut res)
+                        .await
+                    {
                         self.handle_copy(
                             path,
                             &req,
@@ -835,7 +895,9 @@ impl Server {
                         status_not_found(&mut res);
                     } else if is_dir && Self::has_restricted_descendant(&ctx.access_paths) {
                         DufsErrorCode::ReadonlyDescendant.respond(&mut res);
-                    } else if !reject_unexpected_dav_body(body, &mut res).await {
+                    } else if !reject_unexpected_dav_body(headers, expect_continue, body, &mut res)
+                        .await
+                    {
                         self.handle_move(
                             path,
                             &req,
