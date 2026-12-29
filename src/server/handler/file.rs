@@ -81,17 +81,7 @@ impl Server {
         } else {
             None
         };
-        let use_range = range_value.is_some()
-            && headers
-                .typed_get::<IfRange>()
-                .map(|if_range| {
-                    !if_range.is_modified(
-                        cache_headers.etag.as_ref(),
-                        cache_headers.last_modified.as_ref(),
-                    )
-                })
-                // No If-Range means the requested range can be served.
-                .unwrap_or(true);
+        let use_range = range_value.is_some() && if_range_matches(headers, &cache_headers);
 
         // RFC 9110 §14.2: a server MAY ignore Range when the selected
         // representation has no content. A zero-length representation has no

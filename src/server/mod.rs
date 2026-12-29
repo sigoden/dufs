@@ -35,7 +35,7 @@ use hyper::{
     body::Incoming,
     header::{
         HeaderValue, AUTHORIZATION, CONNECTION, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
-        CONTENT_TYPE, EXPECT, RANGE,
+        CONTENT_TYPE, EXPECT, IF_RANGE, RANGE,
     },
     Method, StatusCode, Uri,
 };

@@ -42,6 +42,49 @@ fn get_file_range_if_range(server: TestServer) -> Result<(), Error> {
 }
 
 #[rstest]
+fn get_file_range_if_range_date_must_match_exactly(server: TestServer) -> Result<(), Error> {
+    // RFC 9110 §13.1.5: HTTP-date If-Range is true only on exact match with
+    // Last-Modified (and only for strong validators), unlike If-Modified-Since.
+    let url = format!("{}index.html", server.url());
+    let head = fetch!(b"HEAD", &url).send()?;
+    let etag = head.headers().get("etag").unwrap().to_str()?;
+    let last_modified = head.headers().get("last-modified").unwrap().to_str()?;
+
+    let resp = fetch!(b"GET", &url)
+        .header("range", "bytes=0-6")
+        .header("if-range", last_modified)
+        .send()?;
+    assert_eq!(resp.status(), 206);
+    assert_eq!(resp.headers().get("content-range").unwrap(), "bytes 0-6/18");
+    assert_eq!(resp.text()?, "This is");
+
+    // A future date must not be treated like If-Modified-Since.
+    for date in [
+        "Wed, 21 Oct 2099 07:28:00 GMT",
+        "Wed, 21 Oct 2015 07:28:00 GMT",
+    ] {
+        let resp = fetch!(b"GET", &url)
+            .header("range", "bytes=0-6")
+            .header("if-range", date)
+            .send()?;
+        assert_eq!(resp.status(), 200, "date: {date}");
+        assert!(resp.headers().get("content-range").is_none());
+        assert_eq!(resp.headers().get("content-length").unwrap(), "18");
+        assert_eq!(resp.text()?, "This is index.html");
+    }
+
+    // Weak entity tags cannot be used as If-Range validators.
+    let weak_etag = format!("W/{etag}");
+    let resp = fetch!(b"GET", &url)
+        .header("range", "bytes=0-6")
+        .header("if-range", weak_etag)
+        .send()?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text()?, "This is index.html");
+    Ok(())
+}
+
+#[rstest]
 fn get_file_range_beyond(server: TestServer) -> Result<(), Error> {
     // last-pos beyond EOF is clamped to size - 1 (RFC 9110 §14.1.2)
     let resp = fetch!(b"GET", format!("{}index.html", server.url()))
