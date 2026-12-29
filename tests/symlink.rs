@@ -1472,7 +1472,12 @@ fn move_dangling_symlink_case_only_rename(
         .header("Destination", format!("{}BROKEN", server.url()))
         .header("Overwrite", "T")
         .send()?;
-    assert_eq!(resp.status(), 204);
+    let expected = if utils::fs_folds_case(server.path()) {
+        204
+    } else {
+        201
+    };
+    assert_eq!(resp.status(), expected);
     let names: Vec<String> = std::fs::read_dir(server.path())?
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();

@@ -1,5 +1,5 @@
 use crate::http::body_full;
-use crate::server::{Response, ALLOW_METHODS};
+use crate::server::Response;
 
 use headers::{ContentType, HeaderMapExt};
 use hyper::header::{HeaderValue, ALLOW};
@@ -151,16 +151,22 @@ impl DufsErrorCode {
         *res.status_mut() = status;
         res.headers_mut()
             .insert(ERROR_CODE_HEADER, HeaderValue::from_static(self.as_str()));
-        // RFC 9110 §15.5.6: a 405 response must list the supported methods.
-        if status == StatusCode::METHOD_NOT_ALLOWED {
-            res.headers_mut()
-                .insert(ALLOW, HeaderValue::from_static(ALLOW_METHODS));
-        }
         if !message.is_empty() {
             res.headers_mut()
                 .typed_insert(ContentType::from(mime_guess::mime::TEXT_PLAIN_UTF_8));
             *res.body_mut() = body_full(message.to_string());
         }
+    }
+
+    /// Respond with a 405 and the `Allow` value computed for the target.
+    ///
+    /// RFC 9110 §15.5.6 requires a 405 response to list the supported methods;
+    /// callers must provide the resource-specific list rather than a static
+    /// server-wide one.
+    pub fn respond_method_not_allowed(self, res: &mut Response, allow: &HeaderValue) {
+        debug_assert_eq!(self.status(), StatusCode::METHOD_NOT_ALLOWED);
+        self.respond(res);
+        res.headers_mut().insert(ALLOW, allow.clone());
     }
 }
 

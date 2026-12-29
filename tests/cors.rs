@@ -21,7 +21,7 @@ fn cors(#[with(&["--enable-cors"])] server: TestServer) -> Result<(), Error> {
     );
     assert_eq!(
         resp.headers().get("access-control-allow-headers").unwrap(),
-        "Authorization,Content-Type,Range,If-Match,If-None-Match,If-Modified-Since,If-Unmodified-Since,If-Range,If,Lock-Token,Depth,Destination,Overwrite,Timeout,X-Update-Range"
+        "Authorization,Content-Type,Content-Range,Range,If-Match,If-None-Match,If-Modified-Since,If-Unmodified-Since,If-Range,If,Lock-Token,Depth,Destination,Overwrite,Timeout,X-Update-Range"
     );
     assert_eq!(
         resp.headers().get("access-control-expose-headers").unwrap(),
@@ -65,7 +65,7 @@ fn cors_preflight(#[with(&["--enable-cors"])] server: TestServer) -> Result<(), 
         .split(',')
         .map(|header| header.to_ascii_lowercase())
         .collect();
-    for expected in ["authorization", "depth", "destination"] {
+    for expected in ["authorization", "content-range", "depth", "destination"] {
         assert!(headers.iter().any(|header| header == expected));
     }
     let exposed = resp

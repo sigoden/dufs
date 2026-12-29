@@ -279,6 +279,54 @@ fn auth_skip_on_options_method(
     let url = format!("{}index.html", server.url());
     let resp = fetch!(b"OPTIONS", &url).send()?;
     assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("allow").unwrap(),
+        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT"
+    );
+    Ok(())
+}
+
+#[rstest]
+fn auth_options_allow_reflects_authenticated_permission(
+    #[with(&["--auth", "user:pass@/:rw", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let url = format!("{}index.html", server.url());
+    let resp = fetch!(b"OPTIONS", &url)
+        .basic_auth("user", Some("pass"))
+        .send()?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("allow").unwrap(),
+        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,DELETE,MOVE,LOCK,UNLOCK"
+    );
+    Ok(())
+}
+
+#[rstest]
+fn auth_anonymous_options_allow_reflects_permission(
+    #[with(&["--auth", "@/:rw", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let url = format!("{}index.html", server.url());
+    let resp = fetch!(b"OPTIONS", &url).send()?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("allow").unwrap(),
+        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,DELETE,MOVE,LOCK,UNLOCK"
+    );
+    Ok(())
+}
+
+#[rstest]
+fn auth_anonymous_options_unmatched_path_still_allowed(
+    #[with(&["--auth", "@/dir1:rw", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let url = format!("{}index.html", server.url());
+    let resp = fetch!(b"OPTIONS", &url).send()?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("allow").unwrap(),
+        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT"
+    );
     Ok(())
 }
 

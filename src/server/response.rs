@@ -1,15 +1,9 @@
 use super::*;
 
-/// Methods accepted by the server. Listed explicitly because wildcard entries
-/// in CORS response headers are treated as literal values for credentialed
-/// requests and do not cover `Authorization`.
-const CORS_ALLOW_METHODS: &str =
-    "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,MKCOL,COPY,PROPPATCH,DELETE,MOVE,LOCK,UNLOCK";
-
 /// Request headers understood by the server, including WebDAV and conditional
 /// request headers. `Authorization` must be listed explicitly: the Fetch
 /// wildcard does not cover it.
-const CORS_ALLOW_HEADERS: &str = "Authorization,Content-Type,Range,If-Match,If-None-Match,If-Modified-Since,If-Unmodified-Since,If-Range,If,Lock-Token,Depth,Destination,Overwrite,Timeout,X-Update-Range";
+const CORS_ALLOW_HEADERS: &str = "Authorization,Content-Type,Content-Range,Range,If-Match,If-None-Match,If-Modified-Since,If-Unmodified-Since,If-Range,If,Lock-Token,Depth,Destination,Overwrite,Timeout,X-Update-Range";
 
 /// Response headers useful to cross-origin API clients, including WebDAV
 /// metadata, error details, and authentication challenges.
@@ -27,7 +21,7 @@ pub(crate) fn add_cors(res: &mut Response) {
         .typed_insert(AccessControlAllowOrigin::ANY);
     res.headers_mut().insert(
         "Access-Control-Allow-Methods",
-        HeaderValue::from_static(CORS_ALLOW_METHODS),
+        HeaderValue::from_static(ALLOW_METHODS),
     );
     res.headers_mut().insert(
         "Access-Control-Allow-Headers",
@@ -106,30 +100,72 @@ pub(crate) fn set_content_disposition(
 }
 
 /// Full list of methods dufs implements, used when the target's permissions
-/// are not known (e.g., 401 responses) and as a fallback for 405 responses.
+/// are not known (e.g., 401 responses).
 pub(crate) const ALLOW_METHODS: &str =
-    "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,MKCOL,COPY,PROPPATCH,DELETE,MOVE";
+    "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,MKCOL,COPY,PROPPATCH,DELETE,MOVE,LOCK,UNLOCK";
+
+/// Whether a resource is a directory or file, exists as a directory entry,
+/// and resolves to an existing target. A dangling symlink exists as an entry
+/// but misses as a target.
+#[derive(Clone, Copy)]
+pub(crate) struct AllowTarget {
+    pub(crate) is_dir: bool,
+    pub(crate) is_file: bool,
+    pub(crate) entry_miss: bool,
+    pub(crate) target_miss: bool,
+}
 
 /// Compute the `Allow` header value for a specific resource.
 ///
 /// Reflects server-wide upload/delete flags, the request's access permission,
-/// and whether the target is a file (index-only files are not readable).
+/// and the target's type and existence.
 pub(crate) fn allow_methods(
     perm: AccessPerm,
     allow_upload: bool,
     allow_delete: bool,
-    is_file: bool,
+    target: AllowTarget,
 ) -> HeaderValue {
+    let AllowTarget {
+        is_dir,
+        is_file,
+        entry_miss,
+        target_miss,
+    } = target;
     let mut methods: Vec<&str> = Vec::new();
     if !is_file || !perm.indexonly() {
         methods.extend(["GET", "HEAD", "PROPFIND"]);
     }
     methods.extend(["OPTIONS", "CHECKAUTH", "LOGOUT"]);
-    if perm.readwrite() && allow_upload {
-        methods.extend(["PUT", "PATCH", "MKCOL", "COPY", "PROPPATCH"]);
-    }
-    if perm.readwrite() && allow_delete {
-        methods.extend(["DELETE", "MOVE"]);
+    if perm.readwrite() {
+        if allow_upload {
+            if !is_dir {
+                methods.push("PUT");
+            }
+            if is_file {
+                methods.push("PATCH");
+            }
+            if entry_miss {
+                methods.push("MKCOL");
+            }
+            if is_file {
+                methods.push("COPY");
+            }
+            if !target_miss {
+                methods.push("PROPPATCH");
+            }
+        }
+        if allow_delete && !entry_miss {
+            methods.push("DELETE");
+            if allow_upload {
+                methods.push("MOVE");
+            }
+        }
+        if is_file {
+            methods.push("LOCK");
+        }
+        if !target_miss {
+            methods.push("UNLOCK");
+        }
     }
     HeaderValue::from_str(&methods.join(",")).unwrap()
 }
@@ -226,29 +262,69 @@ mod tests {
     }
 
     #[test]
-    fn allow_methods_reflects_permissions_and_server_flags() {
-        let read = allow_methods(AccessPerm::ReadOnly, true, true, false);
+    fn allow_methods_reflects_permissions_and_target_state() {
+        let file = AllowTarget {
+            is_dir: false,
+            is_file: true,
+            entry_miss: false,
+            target_miss: false,
+        };
+        let dir = AllowTarget {
+            is_dir: true,
+            is_file: false,
+            entry_miss: false,
+            target_miss: false,
+        };
+        let missing = AllowTarget {
+            is_dir: false,
+            is_file: false,
+            entry_miss: true,
+            target_miss: true,
+        };
+
+        let read = allow_methods(AccessPerm::ReadOnly, true, true, file);
         assert_eq!(read, "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT");
 
-        let upload_only = allow_methods(AccessPerm::ReadWrite, true, false, false);
+        let delete_only = allow_methods(AccessPerm::ReadWrite, false, true, file);
         assert_eq!(
-            upload_only,
-            "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,MKCOL,COPY,PROPPATCH"
+            delete_only,
+            "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,DELETE,LOCK,UNLOCK"
         );
 
-        let full = allow_methods(AccessPerm::ReadWrite, true, true, false);
-        assert_eq!(full, ALLOW_METHODS);
+        let upload_only = allow_methods(AccessPerm::ReadWrite, true, false, file);
+        assert_eq!(
+            upload_only,
+            "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,LOCK,UNLOCK"
+        );
 
-        let index_only_file = allow_methods(AccessPerm::IndexOnly, true, true, true);
+        let full_file = allow_methods(AccessPerm::ReadWrite, true, true, file);
+        assert_eq!(
+            full_file,
+            "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,DELETE,MOVE,LOCK,UNLOCK"
+        );
+
+        let full_dir = allow_methods(AccessPerm::ReadWrite, true, true, dir);
+        assert_eq!(
+            full_dir,
+            "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PROPPATCH,DELETE,MOVE,UNLOCK"
+        );
+
+        let full_missing = allow_methods(AccessPerm::ReadWrite, true, true, missing);
+        assert_eq!(
+            full_missing,
+            "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,MKCOL"
+        );
+
+        let index_only_file = allow_methods(AccessPerm::IndexOnly, true, true, file);
         assert_eq!(index_only_file, "OPTIONS,CHECKAUTH,LOGOUT");
 
-        let index_only_dir = allow_methods(AccessPerm::IndexOnly, true, true, false);
+        let index_only_dir = allow_methods(AccessPerm::IndexOnly, true, true, dir);
         assert_eq!(index_only_dir, "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT");
 
-        let allowed = allow_without(&full, "MKCOL");
+        let allowed = allow_without(&HeaderValue::from_static(ALLOW_METHODS), "MKCOL");
         assert_eq!(
             allowed,
-            "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,DELETE,MOVE"
+            "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,DELETE,MOVE,LOCK,UNLOCK"
         );
     }
 

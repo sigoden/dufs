@@ -145,6 +145,10 @@ fn get_dir_simple(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
         resp.headers().get("content-type").unwrap(),
         "text/plain; charset=utf-8"
     );
+    assert_eq!(
+        resp.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
     let text = resp.text().unwrap();
     let mut actual: Vec<String> = text.lines().map(str::to_owned).collect();
     let mut expected: Vec<String> = vec![
@@ -634,7 +638,7 @@ fn options_dir(server: TestServer) -> Result<(), Error> {
     assert_eq!(resp.status(), 200);
     assert_eq!(
         resp.headers().get("allow").unwrap(),
-        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT"
+        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,LOCK,UNLOCK"
     );
     assert_eq!(resp.headers().get("dav").unwrap(), "1, 2, 3");
     Ok(())
@@ -646,8 +650,46 @@ fn options_dir_readwrite(#[with(&["-A"])] server: TestServer) -> Result<(), Erro
     assert_eq!(resp.status(), 200);
     assert_eq!(
         resp.headers().get("allow").unwrap(),
-        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,MKCOL,COPY,PROPPATCH,DELETE,MOVE"
+        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,DELETE,MOVE,LOCK,UNLOCK"
     );
+    Ok(())
+}
+
+#[rstest]
+fn options_existing_directory_readwrite(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    let resp = fetch!(b"OPTIONS", format!("{}dir1", server.url())).send()?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("allow").unwrap(),
+        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PROPPATCH,DELETE,MOVE,UNLOCK"
+    );
+    Ok(())
+}
+
+#[rstest]
+fn options_missing_path_readwrite(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    let resp = fetch!(b"OPTIONS", format!("{}missing", server.url())).send()?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("allow").unwrap(),
+        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,MKCOL"
+    );
+    Ok(())
+}
+
+#[rstest]
+fn options_move_requires_upload(
+    #[with(&["--allow-delete"])] server: TestServer,
+) -> Result<(), Error> {
+    let resp = fetch!(b"OPTIONS", format!("{}test.txt", server.url())).send()?;
+    assert_eq!(resp.status(), 200);
+    let allow = resp.headers().get("allow").unwrap().to_str()?;
+    assert!(!allow.split(',').any(|method| method == "MOVE"));
+    assert!(allow.split(',').any(|method| method == "DELETE"));
+    let resp = fetch!(b"MOVE", format!("{}test.txt", server.url()))
+        .header("Destination", format!("{}moved.txt", server.url()))
+        .send()?;
+    assert_eq!(resp.status(), 403);
     Ok(())
 }
 

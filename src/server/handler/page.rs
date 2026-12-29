@@ -165,6 +165,10 @@ impl Server {
                 .join("");
             res.headers_mut()
                 .typed_insert(ContentType::from(mime_guess::mime::TEXT_PLAIN_UTF_8));
+            res.headers_mut().insert(
+                "x-content-type-options",
+                HeaderValue::from_static("nosniff"),
+            );
             if ctx.head_only() {
                 // HEAD skips listing/search, so the generated output does not
                 // represent the GET body. Omit Content-Length instead of

@@ -198,6 +198,17 @@ fn proppatch_404(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
 }
 
 #[rstest]
+fn proppatch_not_allow_upload(server: TestServer) -> Result<(), Error> {
+    let resp = fetch!(b"PROPPATCH", format!("{}test.html", server.url())).send()?;
+    assert_eq!(resp.status(), 403);
+    assert_eq!(
+        resp.headers().get("x-dufs-error-code").unwrap(),
+        "upload-disabled"
+    );
+    Ok(())
+}
+
+#[rstest]
 fn mkcol_dir(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     let resp = fetch!(b"MKCOL", format!("{}newdir", server.url())).send()?;
     assert_eq!(resp.status(), 201);
@@ -583,7 +594,12 @@ fn move_case_only_rename(#[with(&["-A"])] server: TestServer) -> Result<(), Erro
         .header("Destination", &new_url)
         .header("Overwrite", "T")
         .send()?;
-    assert_eq!(resp.status(), 204);
+    let expected = if utils::fs_folds_case(server.path()) {
+        204
+    } else {
+        201
+    };
+    assert_eq!(resp.status(), expected);
     let resp = reqwest::blocking::get(&new_url)?;
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.text()?, "This is test.txt");
@@ -603,7 +619,12 @@ fn move_case_only_rename_overwrite_false(#[with(&["-A"])] server: TestServer) ->
         .header("Destination", &new_url)
         .header("Overwrite", "F")
         .send()?;
-    assert_eq!(resp.status(), 204);
+    let expected = if utils::fs_folds_case(server.path()) {
+        204
+    } else {
+        201
+    };
+    assert_eq!(resp.status(), expected);
     let resp = reqwest::blocking::get(&new_url)?;
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.text()?, "This is test.txt");

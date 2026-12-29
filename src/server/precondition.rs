@@ -61,11 +61,12 @@ pub(crate) fn insert_file_cache_headers(
 
 /// Evaluate `If-Range` for a GET Range request (RFC 9110 §13.1.5).
 ///
-/// Entity-tags use strong comparison. HTTP-dates must be strong validators
-/// (§8.8.2.2) and exactly equal the current `Last-Modified` value, not merely
-/// earlier than or equal to it. Returns `true` when the Range header may be
-/// processed; `false` means the client's copy is stale and Range must be
-/// ignored in favor of a full 200 response.
+/// Entity-tags use strong comparison. HTTP-dates are parsed in any of the
+/// formats receivers must accept (RFC 9110 §5.6.7) and must exactly equal the
+/// current `Last-Modified` value, not merely be earlier than or equal to it.
+/// Returns `true` when the Range header may be processed; `false` means the
+/// client's copy is stale and Range must be ignored in favor of a full 200
+/// response.
 pub(crate) fn if_range_matches(
     headers: &HeaderMap<HeaderValue>,
     cache_headers: &CacheHeaders,
@@ -84,24 +85,16 @@ pub(crate) fn if_range_matches(
             .unwrap_or(false);
     }
 
-    // dufs only emits strong ETags derived from nanosecond mtime; without one,
-    // the Last-Modified date cannot be treated as a strong validator.
-    if !cache_headers
-        .etag
-        .as_ref()
-        .is_some_and(|etag| !etag.is_weak())
-    {
-        return false;
-    }
     let Some(last_modified) = cache_headers.last_modified else {
         return false;
     };
-    let mut encoded = Vec::new();
-    last_modified.encode(&mut encoded);
-    encoded
-        .first()
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|expected| expected == value)
+    let Ok(value) = HeaderValue::from_str(value) else {
+        return false;
+    };
+    let Ok(parsed) = LastModified::decode(&mut std::iter::once(&value)) else {
+        return false;
+    };
+    parsed == last_modified
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -460,7 +453,7 @@ mod tests {
     }
 
     #[test]
-    fn if_range_requires_exact_date_or_strong_etag() {
+    fn if_range_requires_exact_date_or_matching_strong_etag() {
         let modified = time(1_700_000_000);
         let cache_headers = cache(Some("\"abc\""), Some(modified));
         let mut encoded = Vec::new();
@@ -479,9 +472,16 @@ mod tests {
         headers.insert(IF_RANGE, HeaderValue::from_static("\"other\""));
         assert!(!if_range_matches(&headers, &cache_headers));
 
-        // Exact Last-Modified match is a strong validator for dufs responses.
-        headers.insert(IF_RANGE, HeaderValue::from_str(last_modified).unwrap());
-        assert!(if_range_matches(&headers, &cache_headers));
+        // Exact Last-Modified matches in all HTTP-date formats RFC 9110
+        // requires recipients to accept.
+        for value in [
+            last_modified,
+            "Tuesday, 14-Nov-23 22:13:20 GMT",
+            "Tue Nov 14 22:13:20 2023",
+        ] {
+            headers.insert(IF_RANGE, HeaderValue::from_str(value).unwrap());
+            assert!(if_range_matches(&headers, &cache_headers), "{value}");
+        }
 
         // RFC 9110 §13.1.5: neither an earlier nor a later date matches.
         headers.insert(
@@ -495,12 +495,12 @@ mod tests {
         );
         assert!(!if_range_matches(&headers, &cache_headers));
 
-        // Without a strong ETag, Last-Modified is implicitly weak.
+        // Date matching does not depend on an ETag being present or strong.
         let no_etag = cache(None, Some(modified));
         headers.insert(IF_RANGE, HeaderValue::from_str(last_modified).unwrap());
-        assert!(!if_range_matches(&headers, &no_etag));
+        assert!(if_range_matches(&headers, &no_etag));
         let weak_etag = cache(Some("W/\"abc\""), Some(modified));
-        assert!(!if_range_matches(&headers, &weak_etag));
+        assert!(if_range_matches(&headers, &weak_etag));
     }
 
     #[test]
