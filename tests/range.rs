@@ -104,6 +104,52 @@ fn get_file_range_invalid(server: TestServer) -> Result<(), Error> {
 }
 
 #[rstest]
+fn get_file_range_unknown_unit_ignored(server: TestServer) -> Result<(), Error> {
+    // RFC 9110 §14.2: MUST ignore a Range header with an unknown range unit
+    // and respond as if Range were absent.
+    for range in ["items=0-10", "items=abc", "bytes", "0-10", "=0-1"] {
+        let resp = fetch!(b"GET", format!("{}index.html", server.url()))
+            .header("range", HeaderValue::from_str(range)?)
+            .send()?;
+        assert_eq!(resp.status(), 200, "range: {range}");
+        assert!(resp.headers().get("content-range").is_none());
+        assert_eq!(resp.headers().get("accept-ranges").unwrap(), "bytes");
+        assert_eq!(resp.headers().get("content-length").unwrap(), "18");
+        assert_eq!(resp.text()?, "This is index.html");
+    }
+    Ok(())
+}
+
+#[rstest]
+fn get_file_range_case_insensitive_unit(server: TestServer) -> Result<(), Error> {
+    // RFC 9110 §14.1: range unit names are case-insensitive.
+    for unit in ["Bytes", "BYTES", "bYtEs"] {
+        let resp = fetch!(b"GET", format!("{}index.html", server.url()))
+            .header("range", HeaderValue::from_str(&format!("{unit}=0-6"))?)
+            .send()?;
+        assert_eq!(resp.status(), 206, "unit: {unit}");
+        assert_eq!(resp.headers().get("content-range").unwrap(), "bytes 0-6/18");
+        assert_eq!(resp.headers().get("content-length").unwrap(), "7");
+        assert_eq!(resp.text()?, "This is");
+    }
+    Ok(())
+}
+
+#[rstest]
+fn get_file_range_invalid_bytes_syntax(server: TestServer) -> Result<(), Error> {
+    // RFC 9110 §14.2: an invalid ranges-specifier for a supported unit may
+    // be rejected with 416.
+    for range in ["bytes=foo", "bytes=10-1"] {
+        let resp = fetch!(b"GET", format!("{}index.html", server.url()))
+            .header("range", HeaderValue::from_str(range)?)
+            .send()?;
+        assert_eq!(resp.status(), 416, "range: {range}");
+        assert_eq!(resp.headers().get("content-range").unwrap(), "bytes */18");
+    }
+    Ok(())
+}
+
+#[rstest]
 fn get_file_range_last_pos_beyond_eof(server: TestServer) -> Result<(), Error> {
     // RFC 9110 §14.1.2: last-pos >= size must be clamped to size - 1, not 416
     let resp = fetch!(b"GET", format!("{}index.html", server.url()))

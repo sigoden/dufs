@@ -16,7 +16,7 @@ use crate::http_logger::sanitize_log_value;
 use crate::utils::{
     contains_ntfs_stream_syntax, decode_uri, encode_uri, get_file_name, is_valid_new_component,
     join_within, names_case_equivalent, parse_range, parse_range_strict, to_last_modified,
-    try_get_file_name,
+    try_get_file_name, RangeParse,
 };
 
 use anyhow::{anyhow, Result};
@@ -27,7 +27,7 @@ use futures_util::{pin_mut, TryStreamExt};
 use headers::{
     AcceptRanges, AccessControlAllowOrigin, CacheControl, ContentLength, ContentType, ETag,
     HeaderMap, HeaderMapExt, IfMatch, IfModifiedSince, IfNoneMatch, IfRange, IfUnmodifiedSince,
-    LastModified, Range,
+    LastModified,
 };
 use http_body_util::{combinators::BoxBody, BodyExt, StreamBody};
 use hyper::body::Frame;

@@ -76,8 +76,13 @@ impl Server {
 
         // RFC 9110 §14.2: range handling is only defined for GET. Ignore Range
         // for HEAD and any other method, returning the ordinary 200 headers.
-        let use_range = if *method == Method::GET && headers.typed_get::<Range>().is_some() {
-            headers
+        let range_value = if *method == Method::GET {
+            headers.get(RANGE).and_then(|range| range.to_str().ok())
+        } else {
+            None
+        };
+        let use_range = range_value.is_some()
+            && headers
                 .typed_get::<IfRange>()
                 .map(|if_range| {
                     !if_range.is_modified(
@@ -86,22 +91,14 @@ impl Server {
                     )
                 })
                 // No If-Range means the requested range can be served.
-                .unwrap_or(true)
-        } else {
-            false
-        };
+                .unwrap_or(true);
 
         // RFC 9110 §14.2: a server MAY ignore Range when the selected
         // representation has no content. A zero-length representation has no
         // non-empty byte range to serve and a 206 response cannot express an
         // empty one, so ignore Range and fall through to a 200 response.
         let ranges = if use_range && size != 0 {
-            headers.get(RANGE).map(|range| {
-                range
-                    .to_str()
-                    .ok()
-                    .and_then(|range| parse_range(range, size))
-            })
+            range_value.map(|range| parse_range(range, size))
         } else {
             None
         };
@@ -114,7 +111,7 @@ impl Server {
         set_content_disposition(res, Disposition::Inline, filename)?;
 
         match ranges {
-            Some(Some(ranges)) if ranges.len() == 1 => {
+            Some(RangeParse::Ranges(ranges)) if ranges.len() == 1 => {
                 let (start, end) = ranges[0];
                 file.seek(SeekFrom::Start(start)).await?;
                 let range_size = end - start + 1;
@@ -135,7 +132,7 @@ impl Server {
                 );
                 *res.body_mut() = stream_body.boxed();
             }
-            Some(Some(ranges)) => {
+            Some(RangeParse::Ranges(ranges)) => {
                 *res.status_mut() = StatusCode::PARTIAL_CONTENT;
                 let boundary = Uuid::new_v4();
                 let footer = format!("--{boundary}--\r\n");
@@ -193,12 +190,12 @@ impl Server {
                 );
                 *res.body_mut() = stream_body.boxed();
             }
-            Some(None) => {
+            Some(RangeParse::Unsatisfiable) => {
                 *res.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
                 res.headers_mut()
                     .insert(CONTENT_RANGE, format!("bytes */{size}").parse()?);
             }
-            None => {
+            None | Some(RangeParse::Ignore) => {
                 res.headers_mut()
                     .insert(CONTENT_LENGTH, format!("{size}").parse()?);
                 if head_only {
