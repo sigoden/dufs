@@ -519,18 +519,10 @@ impl Server {
             self.handle_not_found(&ctx, &mut res).await?;
             return Ok(res);
         }
-        // RFC 9110 §13.2.1: preconditions are ignored when the same request
-        // without them would fail before processing request content. COPY/MOVE
-        // validate Destination and Overwrite inside their handlers, so their
-        // conditional headers are evaluated there instead.
-        if !matches!(method.as_str(), "COPY" | "MOVE")
-            && !self
-                .check_if_header(headers, meta.as_ref(), ctx.user(), &mut res)
-                .await
-        {
-            return Ok(res);
-        }
-
+        // WebDAV `If` is evaluated inside each method branch after its
+        // non-precondition checks. GET/HEAD/OPTIONS keep their existing
+        // conditional handling; share-token authentication only applies to
+        // GET/HEAD, so tagged resource lookups never run for token requests.
         match &method {
             &Method::GET | &Method::HEAD => {
                 if is_dir {
@@ -604,12 +596,18 @@ impl Server {
                     DufsErrorCode::PartialPutNotSupported.respond(&mut res);
                 } else if !allow_delete && size > 0 {
                     DufsErrorCode::DeleteDisabled.respond(&mut res);
-                } else if check_preconditions_for_meta(
-                    headers,
-                    meta.as_ref(),
-                    meta.is_some(),
-                    &mut res,
-                ) {
+                } else if self
+                    .check_dav_preconditions(
+                        headers,
+                        PreconditionTarget {
+                            meta: meta.as_ref(),
+                            exists: meta.is_some(),
+                        },
+                        ctx.user(),
+                        &mut res,
+                    )
+                    .await
+                {
                     let body = body
                         .take()
                         .ok_or_else(|| anyhow!("request body already consumed"))?;
@@ -636,12 +634,18 @@ impl Server {
                                 DufsErrorCode::DeleteDisabled.respond(&mut res);
                                 return Ok(res);
                             }
-                            if !check_preconditions_for_meta(
-                                headers,
-                                meta.as_ref(),
-                                meta.is_some(),
-                                &mut res,
-                            ) {
+                            if !self
+                                .check_dav_preconditions(
+                                    headers,
+                                    PreconditionTarget {
+                                        meta: meta.as_ref(),
+                                        exists: meta.is_some(),
+                                    },
+                                    ctx.user(),
+                                    &mut res,
+                                )
+                                .await
+                            {
                                 return Ok(res);
                             }
                             let body = body
@@ -666,12 +670,18 @@ impl Server {
                     // is not traversed.
                     if is_dir && Self::has_restricted_descendant(&ctx.access_paths) {
                         DufsErrorCode::ReadonlyDescendant.respond(&mut res);
-                    } else if check_preconditions_for_meta(
-                        headers,
-                        meta.as_ref(),
-                        entry_exists,
-                        &mut res,
-                    ) && !reject_unexpected_dav_body(body, &mut res).await
+                    } else if !reject_unexpected_dav_body(body, &mut res).await
+                        && self
+                            .check_dav_preconditions(
+                                headers,
+                                PreconditionTarget {
+                                    meta: meta.as_ref(),
+                                    exists: entry_exists,
+                                },
+                                ctx.user(),
+                                &mut res,
+                            )
+                            .await
                     {
                         self.handle_delete(path, &mut res).await?
                     }
@@ -686,12 +696,18 @@ impl Server {
                             // see https://github.com/sigoden/dufs/issues/229
                             ctx.access_paths = GuardedAccess::new(AccessPerm::ReadOnly);
                         }
-                        if !check_preconditions_for_meta(
-                            headers,
-                            meta.as_ref(),
-                            meta.is_some(),
-                            &mut res,
-                        ) {
+                        if !self
+                            .check_dav_preconditions(
+                                headers,
+                                PreconditionTarget {
+                                    meta: meta.as_ref(),
+                                    exists: meta.is_some(),
+                                },
+                                ctx.user(),
+                                &mut res,
+                            )
+                            .await
+                        {
                             return Ok(res);
                         }
                         let Some(depth) = handler::DavDepth::parse_propfind(headers) else {
@@ -712,12 +728,18 @@ impl Server {
                             DufsErrorCode::Forbidden.respond(&mut res);
                             return Ok(res);
                         }
-                        if !check_preconditions_for_meta(
-                            headers,
-                            meta.as_ref(),
-                            meta.is_some(),
-                            &mut res,
-                        ) {
+                        if !self
+                            .check_dav_preconditions(
+                                headers,
+                                PreconditionTarget {
+                                    meta: meta.as_ref(),
+                                    exists: meta.is_some(),
+                                },
+                                ctx.user(),
+                                &mut res,
+                            )
+                            .await
+                        {
                             return Ok(res);
                         }
                         // RFC 4918 §10.2: Depth is ignored for resources without
@@ -738,12 +760,18 @@ impl Server {
                     if !allow_upload {
                         DufsErrorCode::UploadDisabled.respond(&mut res);
                     } else if !target_miss {
-                        if check_preconditions_for_meta(
-                            headers,
-                            meta.as_ref(),
-                            meta.is_some(),
-                            &mut res,
-                        ) {
+                        if self
+                            .check_dav_preconditions(
+                                headers,
+                                PreconditionTarget {
+                                    meta: meta.as_ref(),
+                                    exists: meta.is_some(),
+                                },
+                                ctx.user(),
+                                &mut res,
+                            )
+                            .await
+                        {
                             let body = match read_dav_body(body).await {
                                 Ok(body) => body,
                                 Err(err) => {
@@ -763,12 +791,18 @@ impl Server {
                     } else if !entry_miss {
                         DufsErrorCode::AlreadyExists
                             .respond_method_not_allowed(&mut res, &allow_without(&allow, "MKCOL"));
-                    } else if check_preconditions_for_meta(
-                        headers,
-                        meta.as_ref(),
-                        meta.is_some(),
-                        &mut res,
-                    ) && !reject_unexpected_dav_body(body, &mut res).await
+                    } else if !reject_unexpected_dav_body(body, &mut res).await
+                        && self
+                            .check_dav_preconditions(
+                                headers,
+                                PreconditionTarget {
+                                    meta: meta.as_ref(),
+                                    exists: meta.is_some(),
+                                },
+                                ctx.user(),
+                                &mut res,
+                            )
+                            .await
                     {
                         self.handle_mkcol(path, &allow, &mut res).await?;
                     }

@@ -1130,6 +1130,28 @@ fn token_auth(#[with(&["-a", "user:pass@/"])] server: TestServer) -> Result<(), 
 }
 
 #[rstest]
+fn token_auth_ignores_webdav_if_header(
+    #[with(&["-a", "user:pass@/"])] server: TestServer,
+) -> Result<(), Error> {
+    let token_url = format!("{}index.html?tokengen", server.url());
+    let token = fetch!(b"GET", &token_url)
+        .basic_auth("user", Some("pass"))
+        .send()?
+        .text()?;
+    let url = format!("{}index.html?token={token}", server.url());
+
+    let resp = fetch!(b"GET", &url).header("If", "([\"stale\"])").send()?;
+    assert_eq!(resp.status(), 200);
+
+    // Tagged conditions must not probe resources outside the token's scope.
+    let resp = fetch!(b"GET", &url)
+        .header("If", "</test.html> ([\"stale\"])")
+        .send()?;
+    assert_eq!(resp.status(), 200);
+    Ok(())
+}
+
+#[rstest]
 fn token_auth_with_configured_secret(
     #[with(&["-a", "user:pass@/", "--set", "tokengen-secret=test-secret"])] server: TestServer,
 ) -> Result<(), Error> {

@@ -149,6 +149,18 @@ fn parse_propfind_body(body: &[u8]) -> Result<PropfindRequest, ()> {
                         // RFC 4918 §14.20: `prop` must not contain property
                         // values; `include` children are property names only.
                         Some(start) if depth == start + 1 => props.push(owned_dav_name(&name)),
+                        // RFC 4918 §17: extension elements are allowed inside
+                        // EMPTY elements such as `allprop` and `propname`.
+                        None if matches!(
+                            kind,
+                            Some(PropfindKind::AllProp) | Some(PropfindKind::PropName)
+                        ) =>
+                        {
+                            if name.namespace.as_deref() == Some("DAV:") {
+                                return Err(());
+                            }
+                            skip_depth = Some(depth);
+                        }
                         _ => return Err(()),
                     }
                 }
@@ -220,12 +232,15 @@ fn parse_proppatch_body(body: &[u8]) -> Result<Vec<DavName>, ()> {
                     instruction_is_remove = is_remove;
                     instruction_has_prop = false;
                 } else if depth == 3 {
-                    if instruction_depth != Some(2) || instruction_has_prop {
+                    if instruction_depth != Some(2) {
                         return Err(());
                     }
                     if !is_dav_element(&name, "prop") {
                         skip_depth = Some(depth);
                         continue;
+                    }
+                    if instruction_has_prop {
+                        return Err(());
                     }
                     instruction_has_prop = true;
                     prop_depth = Some(depth);
@@ -246,6 +261,9 @@ fn parse_proppatch_body(body: &[u8]) -> Result<Vec<DavName>, ()> {
                         prop_depth = None;
                     }
                     if instruction_depth == Some(depth) {
+                        if !instruction_has_prop {
+                            return Err(());
+                        }
                         instruction_depth = None;
                         instruction_is_remove = false;
                         instruction_has_prop = false;
@@ -254,9 +272,15 @@ fn parse_proppatch_body(body: &[u8]) -> Result<Vec<DavName>, ()> {
                 depth = depth.saturating_sub(1);
             }
             XmlEvent::Characters(text) | XmlEvent::CData(text)
-                if skip_depth.is_none() && instruction_is_remove && !text.trim().is_empty() =>
+                if skip_depth.is_none() && !text.trim().is_empty() =>
             {
-                return Err(());
+                // `set` property values may contain text, but structural
+                // elements must not. `remove` properties must be empty.
+                let in_set_property_value = !instruction_is_remove
+                    && prop_depth.is_some_and(|prop_depth| depth > prop_depth);
+                if !in_set_property_value {
+                    return Err(());
+                }
             }
             _ => {}
         }

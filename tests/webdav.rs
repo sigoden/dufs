@@ -1289,6 +1289,50 @@ fn webdav_methods_reject_unhandled_bodies(
 }
 
 #[rstest]
+fn preconditions_follow_normal_request_validation(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let resp = fetch!(b"GET", format!("{}missing.txt", server.url()))
+        .header("If", "([\"stale\"])")
+        .send()?;
+    assert_eq!(resp.status(), 404);
+
+    let resp = fetch!(b"DELETE", format!("{}missing.txt", server.url()))
+        .header("If", "([\"stale\"])")
+        .send()?;
+    assert_eq!(resp.status(), 404);
+
+    let resp = fetch!(b"PUT", format!("{}dir1/", server.url()))
+        .header("If", "([\"stale\"])")
+        .body("ignored")
+        .send()?;
+    assert_eq!(resp.status(), 403);
+    assert_eq!(dav_error_code(&resp), Some("is-a-directory"));
+
+    let resp = fetch!(b"PATCH", format!("{}test.txt", server.url()))
+        .header("If", "([\"stale\"])")
+        .body("ignored")
+        .send()?;
+    assert_eq!(resp.status(), 400);
+    assert_eq!(dav_error_code(&resp), Some("missing-upload-offset"));
+
+    let resp = fetch!(b"DELETE", format!("{}test.txt", server.url()))
+        .header("If", "([\"stale\"])")
+        .body("ignored")
+        .send()?;
+    assert_eq!(resp.status(), 415);
+    assert!(server.path().join("test.txt").exists());
+
+    let resp = fetch!(b"MKCOL", format!("{}body-dir", server.url()))
+        .header("If", "([\"stale\"])")
+        .body("ignored")
+        .send()?;
+    assert_eq!(resp.status(), 415);
+    assert!(!server.path().join("body-dir").exists());
+    Ok(())
+}
+
+#[rstest]
 fn webdav_does_not_create_missing_parents(
     #[with(&["-A"])] server: TestServer,
 ) -> Result<(), Error> {
@@ -1358,6 +1402,9 @@ fn proppatch_rejects_unexpected_xml_elements(
         r#"<D:propertyupdate xmlns:D="DAV:"><E:unknown xmlns:E="urn:test"/></D:propertyupdate>"#,
         r#"<D:propertyupdate xmlns:D="DAV:"><D:set><E:unknown xmlns:E="urn:test"/></D:set></D:propertyupdate>"#,
         r#"<D:propertyupdate xmlns:D="DAV:"><D:remove><D:prop><E:unknown xmlns:E="urn:test"><X:nested/></E:unknown></D:prop></D:remove></D:propertyupdate>"#,
+        r#"<D:propertyupdate xmlns:D="DAV:" xmlns:E="urn:test" xmlns:X="urn:test"><D:set/><D:set><D:prop><X:title>New</X:title></D:prop></D:set></D:propertyupdate>"#,
+        r#"<D:propertyupdate xmlns:D="DAV:" xmlns:X="urn:test">garbage<D:set><D:prop><X:title>New</X:title></D:prop></D:set></D:propertyupdate>"#,
+        r#"<D:propertyupdate xmlns:D="DAV:" xmlns:X="urn:test"><D:set><D:prop>garbage<X:title>New</X:title></D:prop></D:set></D:propertyupdate>"#,
     ] {
         let resp = fetch!(b"PROPPATCH", format!("{}test.html", server.url()))
             .body(body)
@@ -1396,6 +1443,20 @@ fn webdav_ignores_extension_elements_alongside_known_directives(
     );
     assert!(!text.contains("ignored"), "{text}");
 
+    for body in [
+        r#"<D:propfind xmlns:D="DAV:" xmlns:E="urn:test"><D:allprop><E:ext>ignored</E:ext></D:allprop></D:propfind>"#,
+        r#"<D:propfind xmlns:D="DAV:" xmlns:E="urn:test"><D:propname><E:ext/></D:propname></D:propfind>"#,
+    ] {
+        let resp = fetch!(b"PROPFIND", format!("{}test.html", server.url()))
+            .header("Depth", "0")
+            .body(body)
+            .send()?;
+        assert_eq!(resp.status(), 207, "body: {body}");
+        let text = resp.text()?;
+        assert!(text.contains("test.html"), "{text}");
+        assert!(!text.contains("ignored"), "{text}");
+    }
+
     let body = r#"<D:propertyupdate xmlns:D="DAV:" xmlns:E="urn:test" xmlns:X="urn:test"><D:set><E:ext><E:nested>ignored</E:nested></E:ext><D:prop><X:title>New</X:title></D:prop></D:set><E:unknown>ignored</E:unknown></D:propertyupdate>"#;
     let resp = fetch!(b"PROPPATCH", format!("{}test.html", server.url()))
         .body(body)
@@ -1403,6 +1464,17 @@ fn webdav_ignores_extension_elements_alongside_known_directives(
     assert_eq!(resp.status(), 207);
     let text = resp.text()?;
     assert!(text.contains("title"), "{text}");
+    assert!(text.contains("HTTP/1.1 403 Forbidden"), "{text}");
+    assert!(!text.contains("ignored"), "{text}");
+
+    let body = r#"<D:propertyupdate xmlns:D="DAV:" xmlns:E="urn:test" xmlns:X="urn:test"><D:set><D:prop><X:title>New</X:title></D:prop><E:after><E:nested>ignored</E:nested></E:after></D:set><D:remove><D:prop><D:displayname/></D:prop><E:tail><E:nested>ignored</E:nested></E:tail></D:remove></D:propertyupdate>"#;
+    let resp = fetch!(b"PROPPATCH", format!("{}test.html", server.url()))
+        .body(body)
+        .send()?;
+    assert_eq!(resp.status(), 207);
+    let text = resp.text()?;
+    assert!(text.contains("title"), "{text}");
+    assert!(text.contains("<D:displayname/>"), "{text}");
     assert!(text.contains("HTTP/1.1 403 Forbidden"), "{text}");
     assert!(!text.contains("ignored"), "{text}");
     Ok(())
