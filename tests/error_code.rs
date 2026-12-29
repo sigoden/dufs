@@ -392,3 +392,28 @@ fn archive_disabled(server: TestServer) -> Result<(), Error> {
     assert_eq!(error_code(&resp), Some("archive-disabled"));
     Ok(())
 }
+
+#[cfg(unix)]
+#[rstest]
+fn internal_error_on_unreadable_dir(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = server.path().join("unreadable");
+    std::fs::create_dir(&dir)?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000))?;
+    if std::fs::read_dir(&dir).is_ok() {
+        // Privileged users bypass directory permissions.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        return Ok(());
+    }
+
+    let resp = fetch!(b"GET", format!("{}unreadable/", server.url())).send()?;
+    assert_eq!(resp.status(), 500);
+    assert_eq!(error_code(&resp), Some("internal-error"));
+
+    let resp = fetch!(b"PROPFIND", format!("{}unreadable/", server.url()))
+        .header("Depth", "1")
+        .send()?;
+    assert_eq!(resp.status(), 500);
+    Ok(())
+}

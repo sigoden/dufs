@@ -44,7 +44,6 @@ pub enum DufsErrorCode {
     DeleteDisabled,
     HashDisabled,
     IsADirectory,
-    InternalError,
     // 404
     ArchiveDisabled,
     // 405
@@ -54,6 +53,8 @@ pub enum DufsErrorCode {
     // 412
     PreconditionFailed,
     DestinationExists,
+    // 500
+    InternalError,
     // 501
     NotImplemented,
 }
@@ -97,11 +98,12 @@ impl DufsErrorCode {
             | PartialPutNotSupported
             | MissingUploadOffset => StatusCode::BAD_REQUEST,
             Forbidden | ReadonlyDescendant | UploadDisabled | DeleteDisabled | HashDisabled
-            | IsADirectory | InternalError => StatusCode::FORBIDDEN,
+            | IsADirectory => StatusCode::FORBIDDEN,
             ArchiveDisabled => StatusCode::NOT_FOUND,
             AlreadyExists => StatusCode::METHOD_NOT_ALLOWED,
             Conflict => StatusCode::CONFLICT,
             PreconditionFailed | DestinationExists => StatusCode::PRECONDITION_FAILED,
+            InternalError => StatusCode::INTERNAL_SERVER_ERROR,
             NotImplemented => StatusCode::NOT_IMPLEMENTED,
         }
     }
@@ -122,7 +124,7 @@ impl DufsErrorCode {
             DeleteDisabled => "Forbidden: delete is disabled",
             HashDisabled => "Forbidden: hash is disabled",
             IsADirectory => "Forbidden: target is a directory",
-            InternalError => "Forbidden: failed to access the directory",
+            InternalError => "Internal Server Error: failed to access the directory",
             ArchiveDisabled => "Not Found",
             MissingUploadOffset => "",
             AlreadyExists => "Already exists",
@@ -157,6 +159,16 @@ impl DufsErrorCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn internal_error_uses_server_error_status() {
+        assert_eq!(
+            DufsErrorCode::InternalError.status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(DufsErrorCode::InternalError.as_str(), "internal-error");
+        assert!(!DufsErrorCode::InternalError.message().contains("Forbidden"));
+    }
 
     #[test]
     fn codes_are_unique() {
