@@ -36,6 +36,7 @@ pub enum DufsErrorCode {
     InvalidDestination,
     InvalidOverwrite,
     PartialPutNotSupported,
+    MissingUploadOffset,
     // 403
     Forbidden,
     ReadonlyDescendant,
@@ -47,7 +48,6 @@ pub enum DufsErrorCode {
     // 404
     ArchiveDisabled,
     // 405
-    MissingUploadOffset,
     AlreadyExists,
     MethodNotAllowed,
     // 409
@@ -93,13 +93,12 @@ impl DufsErrorCode {
             | InvalidDepth
             | InvalidDestination
             | InvalidOverwrite
-            | PartialPutNotSupported => StatusCode::BAD_REQUEST,
+            | PartialPutNotSupported
+            | MissingUploadOffset => StatusCode::BAD_REQUEST,
             Forbidden | ReadonlyDescendant | UploadDisabled | DeleteDisabled | HashDisabled
             | IsADirectory | InternalError => StatusCode::FORBIDDEN,
             ArchiveDisabled => StatusCode::NOT_FOUND,
-            MissingUploadOffset | AlreadyExists | MethodNotAllowed => {
-                StatusCode::METHOD_NOT_ALLOWED
-            }
+            AlreadyExists | MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Conflict => StatusCode::CONFLICT,
             PreconditionFailed | DestinationExists => StatusCode::PRECONDITION_FAILED,
         }
