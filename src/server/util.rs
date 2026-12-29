@@ -1,6 +1,10 @@
 use super::*;
 use std::collections::HashMap;
 
+pub(crate) fn is_head_only(method: &Method) -> bool {
+    *method == Method::HEAD || *method == Method::OPTIONS
+}
+
 pub(crate) fn system_time_to_millis(time: &SystemTime) -> u64 {
     time.duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
@@ -168,7 +172,10 @@ pub(crate) fn parse_upload_offset(
 
 /// Parse `bytes=<size>-` or `bytes=<size>-<end>` as an append at EOF.
 pub(crate) fn parse_explicit_append_offset(value: &str, size: u64) -> Option<u64> {
-    let range = value.strip_prefix("bytes=")?;
+    let (unit, range) = value.split_once('=')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
     if range.contains(',') {
         return None;
     }
@@ -287,6 +294,7 @@ mod tests {
         assert_eq!(parse_explicit_append_offset("bytes=10-20,11-12", 10), None);
         assert_eq!(parse_explicit_append_offset("items=10-", 10), None);
         assert_eq!(parse_explicit_append_offset("bytes=x-", 10), None);
+        assert_eq!(parse_explicit_append_offset("Bytes=10-", 10), Some(10));
     }
 
     #[test]
@@ -302,6 +310,14 @@ mod tests {
         );
         assert_eq!(
             parse_upload_offset(&range_headers("bytes=5-8"), 20).unwrap(),
+            Some(5)
+        );
+        assert_eq!(
+            parse_upload_offset(&range_headers("Bytes=20-"), 20).unwrap(),
+            Some(20)
+        );
+        assert_eq!(
+            parse_upload_offset(&range_headers("Bytes=5-8"), 20).unwrap(),
             Some(5)
         );
         // The whole header is rejected when an earlier range is out of bounds.

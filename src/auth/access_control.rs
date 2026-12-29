@@ -192,13 +192,6 @@ impl AccessControl {
                         request.digest_auth_timeout,
                     ) {
                         AuthResult::Valid => {
-                            if method == Method::OPTIONS {
-                                return GuardOutcome::Granted {
-                                    user: Some(user),
-                                    access: GuardedAccess::new(AccessPerm::ReadOnly),
-                                    via_token: false,
-                                };
-                            }
                             return match self.guard_with_target(ap, path, method, root).await {
                                 Some(access) => GuardOutcome::Granted {
                                     user: Some(user),
@@ -217,22 +210,27 @@ impl AccessControl {
             return GuardOutcome::Unauthorized { stale: false };
         }
 
+        if let Some(ap) = self.anonymous.as_ref() {
+            if let Some(access) = self.guard_with_target(ap, path, method, root).await {
+                return GuardOutcome::Granted {
+                    user: None,
+                    access,
+                    via_token: false,
+                };
+            }
+            if method != Method::OPTIONS {
+                return GuardOutcome::Unauthorized { stale: false };
+            }
+        }
+
+        // OPTIONS remains available without credentials so clients can discover
+        // server and WebDAV capabilities before authenticating. Allow is computed
+        // from the read-only permission as a conservative default.
         if method == Method::OPTIONS {
             return GuardOutcome::Granted {
                 user: None,
                 access: GuardedAccess::new(AccessPerm::ReadOnly),
                 via_token: false,
-            };
-        }
-
-        if let Some(ap) = self.anonymous.as_ref() {
-            return match self.guard_with_target(ap, path, method, root).await {
-                Some(access) => GuardOutcome::Granted {
-                    user: None,
-                    access,
-                    via_token: false,
-                },
-                None => GuardOutcome::Unauthorized { stale: false },
             };
         }
 

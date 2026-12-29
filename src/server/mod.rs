@@ -16,7 +16,7 @@ use crate::http_logger::sanitize_log_value;
 use crate::utils::{
     contains_ntfs_stream_syntax, decode_uri, encode_uri, get_file_name, is_valid_new_component,
     join_within, names_case_equivalent, parse_range, parse_range_strict, to_last_modified,
-    try_get_file_name,
+    try_get_file_name, RangeParse,
 };
 
 use anyhow::{anyhow, Result};
@@ -27,7 +27,7 @@ use futures_util::{pin_mut, TryStreamExt};
 use headers::{
     AcceptRanges, AccessControlAllowOrigin, CacheControl, ContentLength, ContentType, ETag,
     HeaderMap, HeaderMapExt, IfMatch, IfModifiedSince, IfNoneMatch, IfRange, IfUnmodifiedSince,
-    LastModified, Range,
+    LastModified,
 };
 use http_body_util::{combinators::BoxBody, BodyExt, StreamBody};
 use hyper::body::Frame;
@@ -35,7 +35,7 @@ use hyper::{
     body::Incoming,
     header::{
         HeaderValue, AUTHORIZATION, CONNECTION, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
-        CONTENT_TYPE, EXPECT, RANGE,
+        CONTENT_TYPE, EXPECT, IF_RANGE, RANGE,
     },
     Method, StatusCode, Uri,
 };
@@ -88,14 +88,18 @@ pub struct CallOutcome {
 
 /// Shared state for handlers that serve a request after authentication.
 pub(crate) struct RequestContext<'a> {
+    pub(crate) method: &'a Method,
     pub(crate) query: &'a QueryParams,
     pub(crate) headers: &'a HeaderMap<HeaderValue>,
-    pub(crate) head_only: bool,
     pub(crate) user: Option<String>,
     pub(crate) access_paths: GuardedAccess,
 }
 
 impl RequestContext<'_> {
+    pub(crate) fn head_only(&self) -> bool {
+        is_head_only(self.method)
+    }
+
     pub(crate) fn user(&self) -> Option<&str> {
         self.user.as_deref()
     }
@@ -172,11 +176,7 @@ impl Server {
     ) -> Result<CallOutcome, hyper::Error> {
         let skip_access_log = req.uri().path().starts_with(&self.assets_prefix);
         let req_version = req.version();
-        let expect_continue = req
-            .headers()
-            .get(EXPECT)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("100-continue"));
+        let (expect_continue, unsupported_expectation) = parse_expect(req.headers());
         let enable_cors = self.args.enable_cors;
         let mut http_log_data = self.args.http_logger.data(&req, addr);
 
@@ -185,37 +185,54 @@ impl Server {
         let mut body = Some(body);
         let mut linger_needed = false;
 
-        let mut res = match self.handle(head_req, &mut body).await {
-            Ok(res) => {
-                http_log_data.insert("status".to_string(), res.status().as_u16().to_string());
-                if !skip_access_log {
-                    self.args.http_logger.log(&http_log_data, None);
-                }
-                res
+        let mut res = if unsupported_expectation {
+            // RFC 9110 §10.1.1: Expect is a comma-separated, case-insensitive
+            // list; reject any expectation we do not support.
+            let mut res = Response::default();
+            DufsErrorCode::ExpectationFailed.respond(&mut res);
+            http_log_data.insert("status".to_string(), res.status().as_u16().to_string());
+            if !skip_access_log {
+                self.args.http_logger.log(&http_log_data, None);
             }
-            Err(err) => {
-                let mut res = Response::default();
-                let status = StatusCode::INTERNAL_SERVER_ERROR;
-                *res.status_mut() = status;
-                // The request body may have been taken and partially consumed
-                // before the error (e.g. a failed upload), so make sure the
-                // client does not reuse a connection that is about to close.
-                if body.is_none() && req_version == hyper::Version::HTTP_11 {
-                    res.headers_mut()
-                        .insert(CONNECTION, HeaderValue::from_static("close"));
-                    linger_needed = true;
+            res
+        } else {
+            match self.handle(head_req, &mut body).await {
+                Ok(res) => {
+                    http_log_data.insert("status".to_string(), res.status().as_u16().to_string());
+                    if !skip_access_log {
+                        self.args.http_logger.log(&http_log_data, None);
+                    }
+                    res
                 }
-                http_log_data.insert("status".to_string(), status.as_u16().to_string());
-                self.args
-                    .http_logger
-                    .log(&http_log_data, Some(err.to_string()));
-                res
+                Err(err) => {
+                    let mut res = Response::default();
+                    let status = StatusCode::INTERNAL_SERVER_ERROR;
+                    *res.status_mut() = status;
+                    // The request body may have been taken and partially consumed
+                    // before the error (e.g. a failed upload), so make sure the
+                    // client does not reuse a connection that is about to close.
+                    if body.is_none() && req_version == hyper::Version::HTTP_11 {
+                        res.headers_mut()
+                            .insert(CONNECTION, HeaderValue::from_static("close"));
+                        linger_needed = true;
+                    }
+                    http_log_data.insert("status".to_string(), status.as_u16().to_string());
+                    self.args
+                        .http_logger
+                        .log(&http_log_data, Some(err.to_string()));
+                    res
+                }
             }
         };
 
         if let Some(remaining) = body {
-            linger_needed =
-                drain_or_close_body(remaining, req_version, expect_continue, &mut res).await;
+            linger_needed = drain_or_close_body(
+                remaining,
+                req_version,
+                expect_continue || unsupported_expectation,
+                &mut res,
+            )
+            .await;
         }
 
         if enable_cors {
@@ -241,7 +258,7 @@ impl Server {
 
         if (method == Method::GET || method == Method::HEAD)
             && self
-                .handle_internal(&relative_path, method == Method::HEAD, headers, &mut res)
+                .handle_internal(&relative_path, &method, headers, &mut res)
                 .await?
         {
             return Ok(res);
@@ -309,8 +326,6 @@ impl Server {
             return Ok(res);
         }
 
-        let head_only = method == Method::HEAD || method == Method::OPTIONS;
-
         if query_params.flag("tokengen") {
             // A share token must not be able to mint another token, otherwise a
             // short-lived link could be renewed forever regardless of expiry.
@@ -321,7 +336,7 @@ impl Server {
                 self.auth_reject(&mut res, false)?;
                 return Ok(res);
             }
-            self.handle_tokengen(&relative_path, user, head_only, &mut res)
+            self.handle_tokengen(&relative_path, user, &method, &mut res)
                 .await?;
             return Ok(res);
         }
@@ -329,9 +344,9 @@ impl Server {
         // Only the PROPFIND branch mutates the context, downgrading anonymous
         // index-only directory access to read-only (see PROPFIND below).
         let mut ctx = RequestContext {
+            method: &method,
             query: &query_params,
             headers,
-            head_only,
             user,
             access_paths,
         };
@@ -357,7 +372,7 @@ impl Server {
                     DufsErrorCode::Forbidden.respond(&mut res);
                     return Ok(res);
                 }
-                self.handle_send_file(&self.args.serve_path, ctx.headers, ctx.head_only, &mut res)
+                self.handle_send_file(&self.args.serve_path, ctx.headers, ctx.method, &mut res)
                     .await?;
             } else {
                 self.handle_not_found(&ctx, &mut res).await?;
@@ -397,6 +412,17 @@ impl Server {
         let render_index = self.args.render_index;
         let render_spa = self.args.render_spa;
         let render_try_index = self.args.render_try_index;
+        let allow = allow_methods(
+            ctx.access_paths.perm(),
+            allow_upload,
+            allow_delete,
+            AllowTarget {
+                is_dir,
+                is_file,
+                entry_miss,
+                target_miss,
+            },
+        );
 
         let guard_root = match method.as_str() {
             "MOVE" | "DELETE" | "MKCOL" => {
@@ -414,8 +440,8 @@ impl Server {
             return Ok(res);
         }
 
-        match method {
-            Method::GET | Method::HEAD => {
+        match &method {
+            &Method::GET | &Method::HEAD => {
                 if is_dir {
                     if render_try_index {
                         if allow_archive && ctx.query.flag("zip") {
@@ -451,12 +477,12 @@ impl Server {
                             .await?;
                     } else if ctx.query.flag("hash") {
                         if self.args.allow_hash {
-                            self.handle_hash_file(path, ctx.head_only, &mut res).await?;
+                            self.handle_hash_file(path, ctx.method, &mut res).await?;
                         } else {
                             DufsErrorCode::HashDisabled.respond(&mut res);
                         }
                     } else {
-                        self.handle_send_file(path, ctx.headers, ctx.head_only, &mut res)
+                        self.handle_send_file(path, ctx.headers, ctx.method, &mut res)
                             .await?;
                     }
                 } else if entry_miss && ctx.query.flag("edit") && ctx.query.flag("new") {
@@ -473,10 +499,10 @@ impl Server {
                     self.handle_not_found(&ctx, &mut res).await?;
                 }
             }
-            Method::OPTIONS => {
-                set_webdav_headers(&mut res);
+            &Method::OPTIONS => {
+                set_webdav_headers(&mut res, Some(allow.clone()));
             }
-            Method::PUT => {
+            &Method::PUT => {
                 if is_dir {
                     DufsErrorCode::IsADirectory.respond(&mut res);
                 } else if !allow_upload {
@@ -499,7 +525,7 @@ impl Server {
                     self.handle_upload(path, None, size, body, &mut res).await?;
                 }
             }
-            Method::PATCH => {
+            &Method::PATCH => {
                 if target_miss {
                     status_not_found(&mut res);
                 } else if !allow_upload {
@@ -539,7 +565,7 @@ impl Server {
                     }
                 }
             }
-            Method::DELETE => {
+            &Method::DELETE => {
                 if !allow_delete {
                     DufsErrorCode::DeleteDisabled.respond(&mut res);
                 } else if !entry_miss {
@@ -596,7 +622,9 @@ impl Server {
                     }
                 }
                 "PROPPATCH" => {
-                    if !target_miss {
+                    if !allow_upload {
+                        DufsErrorCode::UploadDisabled.respond(&mut res);
+                    } else if !target_miss {
                         if check_preconditions_for_meta(
                             headers,
                             meta.as_ref(),
@@ -613,14 +641,15 @@ impl Server {
                     if !allow_upload {
                         DufsErrorCode::UploadDisabled.respond(&mut res);
                     } else if !entry_miss {
-                        DufsErrorCode::AlreadyExists.respond(&mut res);
+                        DufsErrorCode::AlreadyExists
+                            .respond_method_not_allowed(&mut res, &allow_without(&allow, "MKCOL"));
                     } else if check_preconditions_for_meta(
                         headers,
                         meta.as_ref(),
                         meta.is_some(),
                         &mut res,
                     ) {
-                        self.handle_mkcol(path, &mut res).await?;
+                        self.handle_mkcol(path, &allow, &mut res).await?;
                     }
                 }
                 "COPY" => {
@@ -671,10 +700,84 @@ impl Server {
                     }
                 }
                 _ => {
-                    DufsErrorCode::MethodNotAllowed.respond(&mut res);
+                    // RFC 9110 §15.6.2: unrecognized/unimplemented methods
+                    // belong with 501, not 405 (which requires an Allow header).
+                    DufsErrorCode::NotImplemented.respond(&mut res);
                 }
             },
         }
         Ok(res)
+    }
+}
+
+/// Parse the `Expect` header field per RFC 9110 §10.1.1.
+///
+/// Returns `(expect_continue, unsupported)` where `expect_continue` says
+/// `100-continue` was requested and `unsupported` says at least one other
+/// expectation was requested (or the field value was not valid text).
+fn parse_expect(headers: &HeaderMap<HeaderValue>) -> (bool, bool) {
+    let mut expect_continue = false;
+    let mut unsupported = false;
+    for value in headers.get_all(EXPECT) {
+        let Ok(value) = value.to_str() else {
+            unsupported = true;
+            continue;
+        };
+        for expectation in value.split(',') {
+            let expectation = expectation.trim_ascii();
+            if expectation.is_empty() {
+                continue;
+            }
+            if expectation.eq_ignore_ascii_case("100-continue") {
+                expect_continue = true;
+            } else {
+                unsupported = true;
+            }
+        }
+    }
+    (expect_continue, unsupported)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_expect_handles_case_list_and_unknown_members() {
+        let headers = HeaderMap::new();
+        assert_eq!(parse_expect(&headers), (false, false));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(EXPECT, HeaderValue::from_static("100-continue"));
+        assert_eq!(parse_expect(&headers), (true, false));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(EXPECT, HeaderValue::from_static("100-CONTINUE"));
+        assert_eq!(parse_expect(&headers), (true, false));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(EXPECT, HeaderValue::from_static("100-continue, "));
+        assert_eq!(parse_expect(&headers), (true, false));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(EXPECT, HeaderValue::from_static("bogus"));
+        assert_eq!(parse_expect(&headers), (false, true));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(EXPECT, HeaderValue::from_static("100-continue, bogus"));
+        assert_eq!(parse_expect(&headers), (true, true));
+
+        let mut headers = HeaderMap::new();
+        headers.append(EXPECT, HeaderValue::from_static("100-continue"));
+        headers.append(EXPECT, HeaderValue::from_static("other"));
+        assert_eq!(parse_expect(&headers), (true, true));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(EXPECT, HeaderValue::from_static("100-continue;foo=bar"));
+        assert_eq!(parse_expect(&headers), (false, true));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(EXPECT, HeaderValue::from_bytes(&[0xff]).unwrap());
+        assert_eq!(parse_expect(&headers), (false, true));
     }
 }

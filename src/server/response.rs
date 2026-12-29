@@ -1,23 +1,35 @@
 use super::*;
 
+/// Request headers understood by the server, including WebDAV and conditional
+/// request headers. `Authorization` must be listed explicitly: the Fetch
+/// wildcard does not cover it.
+const CORS_ALLOW_HEADERS: &str = "Authorization,Content-Type,Content-Range,Range,If-Match,If-None-Match,If-Modified-Since,If-Unmodified-Since,If-Range,If,Lock-Token,Depth,Destination,Overwrite,Timeout,X-Update-Range";
+
+/// Response headers useful to cross-origin API clients, including WebDAV
+/// metadata, error details, and authentication challenges.
+const CORS_EXPOSE_HEADERS: &str = "Accept-Ranges,Allow,Content-Disposition,Content-Range,DAV,ETag,Last-Modified,Lock-Token,Location,WWW-Authenticate,X-Dufs-Destination-Entry-Is-Dir,X-Dufs-Destination-Is-Dir,X-Dufs-Error-Code,X-Dufs-Search-Truncated";
+
 pub(crate) fn add_cors(res: &mut Response) {
     // A wildcard origin cannot be combined with credentialed requests, so the
     // credentials header is deliberately omitted. dufs authenticates with
-    // Basic/Digest rather than cookies, and CORS stays as permissive as
-    // possible for every other request.
+    // Basic/Digest rather than cookies; cross-origin API clients should send
+    // an Authorization header directly instead of relying on browser-managed
+    // credentials with `credentials: "include"`. Explicit header lists avoid
+    // the wildcard restrictions that apply to credentialed requests and to
+    // the Authorization request header.
     res.headers_mut()
         .typed_insert(AccessControlAllowOrigin::ANY);
     res.headers_mut().insert(
         "Access-Control-Allow-Methods",
-        HeaderValue::from_static("*"),
+        HeaderValue::from_static(ALLOW_METHODS),
     );
     res.headers_mut().insert(
         "Access-Control-Allow-Headers",
-        HeaderValue::from_static("Authorization,*"),
+        HeaderValue::from_static(CORS_ALLOW_HEADERS),
     );
     res.headers_mut().insert(
         "Access-Control-Expose-Headers",
-        HeaderValue::from_static("*"),
+        HeaderValue::from_static(CORS_EXPOSE_HEADERS),
     );
 }
 
@@ -37,6 +49,8 @@ pub(crate) fn res_multistatus(res: &mut Response, content: &str) {
 
 pub(crate) fn status_not_found(res: &mut Response) {
     *res.status_mut() = StatusCode::NOT_FOUND;
+    res.headers_mut()
+        .typed_insert(ContentType::from(mime_guess::mime::TEXT_PLAIN_UTF_8));
     *res.body_mut() = body_full("Not Found");
 }
 
@@ -85,12 +99,93 @@ pub(crate) fn set_content_disposition(
     Ok(())
 }
 
-pub(crate) fn set_webdav_headers(res: &mut Response) {
+/// Full list of methods dufs implements, used when the target's permissions
+/// are not known (e.g., 401 responses).
+pub(crate) const ALLOW_METHODS: &str =
+    "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,MKCOL,COPY,PROPPATCH,DELETE,MOVE,LOCK,UNLOCK";
+
+/// Whether a resource is a directory or file, exists as a directory entry,
+/// and resolves to an existing target. A dangling symlink exists as an entry
+/// but misses as a target.
+#[derive(Clone, Copy)]
+pub(crate) struct AllowTarget {
+    pub(crate) is_dir: bool,
+    pub(crate) is_file: bool,
+    pub(crate) entry_miss: bool,
+    pub(crate) target_miss: bool,
+}
+
+/// Compute the `Allow` header value for a specific resource.
+///
+/// Reflects server-wide upload/delete flags, the request's access permission,
+/// and the target's type and existence.
+pub(crate) fn allow_methods(
+    perm: AccessPerm,
+    allow_upload: bool,
+    allow_delete: bool,
+    target: AllowTarget,
+) -> HeaderValue {
+    let AllowTarget {
+        is_dir,
+        is_file,
+        entry_miss,
+        target_miss,
+    } = target;
+    let mut methods: Vec<&str> = Vec::new();
+    if !is_file || !perm.indexonly() {
+        methods.extend(["GET", "HEAD", "PROPFIND"]);
+    }
+    methods.extend(["OPTIONS", "CHECKAUTH", "LOGOUT"]);
+    if perm.readwrite() {
+        if allow_upload {
+            if !is_dir {
+                methods.push("PUT");
+            }
+            if is_file {
+                methods.push("PATCH");
+            }
+            if entry_miss {
+                methods.push("MKCOL");
+            }
+            if is_file {
+                methods.push("COPY");
+            }
+            if !target_miss {
+                methods.push("PROPPATCH");
+            }
+        }
+        if allow_delete && !entry_miss {
+            methods.push("DELETE");
+            if allow_upload {
+                methods.push("MOVE");
+            }
+        }
+        if is_file {
+            methods.push("LOCK");
+        }
+        if !target_miss {
+            methods.push("UNLOCK");
+        }
+    }
+    HeaderValue::from_str(&methods.join(",")).unwrap()
+}
+
+/// Remove one method from a computed `Allow` value (e.g., MKCOL on a 405 for
+/// an already existing resource).
+pub(crate) fn allow_without(allow: &HeaderValue, excluded: &str) -> HeaderValue {
+    let value = allow.to_str().unwrap_or(ALLOW_METHODS);
+    let filtered = value
+        .split(',')
+        .filter(|method| *method != excluded)
+        .collect::<Vec<_>>()
+        .join(",");
+    HeaderValue::from_str(&filtered).unwrap()
+}
+
+pub(crate) fn set_webdav_headers(res: &mut Response, allow: Option<HeaderValue>) {
     res.headers_mut().insert(
         "Allow",
-        HeaderValue::from_static(
-            "GET,HEAD,PUT,OPTIONS,DELETE,PATCH,PROPFIND,COPY,MOVE,CHECKAUTH,LOGOUT",
-        ),
+        allow.unwrap_or_else(|| HeaderValue::from_static(ALLOW_METHODS)),
     );
     res.headers_mut()
         .insert("DAV", HeaderValue::from_static("1, 2, 3"));
@@ -147,7 +242,7 @@ pub(crate) async fn get_content_type(file: &mut fs::File, path: &Path) -> Result
 
 impl Server {
     pub(crate) fn auth_reject(&self, res: &mut Response, stale: bool) -> Result<()> {
-        set_webdav_headers(res);
+        set_webdav_headers(res, None);
 
         www_authenticate(res, &self.args, stale)?;
         *res.status_mut() = StatusCode::UNAUTHORIZED;
@@ -164,6 +259,73 @@ mod tests {
     async fn content_type_of(path: &Path) -> String {
         let mut file = fs::File::open(path).await.unwrap();
         get_content_type(&mut file, path).await.unwrap()
+    }
+
+    #[test]
+    fn allow_methods_reflects_permissions_and_target_state() {
+        let file = AllowTarget {
+            is_dir: false,
+            is_file: true,
+            entry_miss: false,
+            target_miss: false,
+        };
+        let dir = AllowTarget {
+            is_dir: true,
+            is_file: false,
+            entry_miss: false,
+            target_miss: false,
+        };
+        let missing = AllowTarget {
+            is_dir: false,
+            is_file: false,
+            entry_miss: true,
+            target_miss: true,
+        };
+
+        let read = allow_methods(AccessPerm::ReadOnly, true, true, file);
+        assert_eq!(read, "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT");
+
+        let delete_only = allow_methods(AccessPerm::ReadWrite, false, true, file);
+        assert_eq!(
+            delete_only,
+            "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,DELETE,LOCK,UNLOCK"
+        );
+
+        let upload_only = allow_methods(AccessPerm::ReadWrite, true, false, file);
+        assert_eq!(
+            upload_only,
+            "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,LOCK,UNLOCK"
+        );
+
+        let full_file = allow_methods(AccessPerm::ReadWrite, true, true, file);
+        assert_eq!(
+            full_file,
+            "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,DELETE,MOVE,LOCK,UNLOCK"
+        );
+
+        let full_dir = allow_methods(AccessPerm::ReadWrite, true, true, dir);
+        assert_eq!(
+            full_dir,
+            "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PROPPATCH,DELETE,MOVE,UNLOCK"
+        );
+
+        let full_missing = allow_methods(AccessPerm::ReadWrite, true, true, missing);
+        assert_eq!(
+            full_missing,
+            "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,MKCOL"
+        );
+
+        let index_only_file = allow_methods(AccessPerm::IndexOnly, true, true, file);
+        assert_eq!(index_only_file, "OPTIONS,CHECKAUTH,LOGOUT");
+
+        let index_only_dir = allow_methods(AccessPerm::IndexOnly, true, true, dir);
+        assert_eq!(index_only_dir, "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT");
+
+        let allowed = allow_without(&HeaderValue::from_static(ALLOW_METHODS), "MKCOL");
+        assert_eq!(
+            allowed,
+            "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,DELETE,MOVE,LOCK,UNLOCK"
+        );
     }
 
     #[tokio::test]

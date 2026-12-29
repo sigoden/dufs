@@ -17,7 +17,7 @@ fn no_auth(#[with(&["--auth", "user:pass@/:rw", "-A"])] server: TestServer) -> R
         .map(|v| v.to_str().unwrap())
         .collect();
     assert!(values[0].starts_with("Digest"));
-    assert!(values[1].starts_with("Basic"));
+    assert_eq!(values[1], "Basic realm=\"DUFS\", charset=\"UTF-8\"");
 
     let url = format!("{}file1", server.url());
     let resp = fetch!(b"PUT", &url).body(b"abc".to_vec()).send()?;
@@ -92,7 +92,7 @@ fn auth_digest_replay_and_uri_binding(
         .body(b"changed".to_vec())
         .header("Authorization", &authorization)
         .send()?;
-    assert_eq!(resp.status(), 201);
+    assert_eq!(resp.status(), 204);
     let resp = send_with_digest_auth(fetch!(b"GET", &url), "user", "pass")?;
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.text()?, "changed");
@@ -129,11 +129,18 @@ fn auth_hashed_password(
     let url = format!("{}file1", server.url());
     let resp = fetch!(b"PUT", &url).body(b"abc".to_vec()).send()?;
     assert_eq!(resp.status(), 401);
+    let challenges: Vec<&str> = resp
+        .headers()
+        .get_all("www-authenticate")
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .collect();
+    assert_eq!(challenges, vec!["Basic realm=\"DUFS\", charset=\"UTF-8\""]);
     if let Err(err) = send_with_digest_auth(fetch!(b"PUT", &url).body(b"abc".to_vec()), user, pass)
     {
         assert_eq!(
             err.to_string(),
-            r#"Missing "realm" in header: Basic realm="DUFS""#
+            r#"Missing "realm" in header: Basic realm="DUFS", charset="UTF-8""#
         );
     }
     let resp = fetch!(b"PUT", &url)
@@ -272,6 +279,54 @@ fn auth_skip_on_options_method(
     let url = format!("{}index.html", server.url());
     let resp = fetch!(b"OPTIONS", &url).send()?;
     assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("allow").unwrap(),
+        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT"
+    );
+    Ok(())
+}
+
+#[rstest]
+fn auth_options_allow_reflects_authenticated_permission(
+    #[with(&["--auth", "user:pass@/:rw", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let url = format!("{}index.html", server.url());
+    let resp = fetch!(b"OPTIONS", &url)
+        .basic_auth("user", Some("pass"))
+        .send()?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("allow").unwrap(),
+        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,DELETE,MOVE,LOCK,UNLOCK"
+    );
+    Ok(())
+}
+
+#[rstest]
+fn auth_anonymous_options_allow_reflects_permission(
+    #[with(&["--auth", "@/:rw", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let url = format!("{}index.html", server.url());
+    let resp = fetch!(b"OPTIONS", &url).send()?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("allow").unwrap(),
+        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,DELETE,MOVE,LOCK,UNLOCK"
+    );
+    Ok(())
+}
+
+#[rstest]
+fn auth_anonymous_options_unmatched_path_still_allowed(
+    #[with(&["--auth", "@/dir1:rw", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let url = format!("{}index.html", server.url());
+    let resp = fetch!(b"OPTIONS", &url).send()?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("allow").unwrap(),
+        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT"
+    );
     Ok(())
 }
 
@@ -381,7 +436,7 @@ fn auth_nest(
     let resp = send_with_digest_auth(fetch!(b"PUT", &url).body(b"abc".to_vec()), "user3", "pass3")?;
     assert_eq!(resp.status(), 201);
     let resp = send_with_digest_auth(fetch!(b"PUT", &url).body(b"abc".to_vec()), "user", "pass")?;
-    assert_eq!(resp.status(), 201);
+    assert_eq!(resp.status(), 204);
     Ok(())
 }
 
@@ -412,6 +467,45 @@ fn auth_basic(
         .basic_auth(user, Some(pass))
         .send()?;
     assert_eq!(resp.status(), 201);
+    Ok(())
+}
+
+#[rstest]
+fn auth_scheme_case_insensitive_and_multi_space(
+    #[with(&["--auth", "user:pass@/:rw", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let url = format!("{}index.html", server.url());
+    for authorization in [
+        "basic dXNlcjpwYXNz",
+        "BASIC  dXNlcjpwYXNz",
+        "bAsIc   dXNlcjpwYXNz",
+    ] {
+        let resp = fetch!(b"GET", &url)
+            .header("Authorization", authorization)
+            .send()?;
+        assert_eq!(resp.status(), 200, "{authorization}");
+    }
+    for authorization in ["Basic dXNlcg==", "Basic", "Basic\tdXNlcjpwYXNz"] {
+        let resp = fetch!(b"GET", &url)
+            .header("Authorization", authorization)
+            .send()?;
+        assert_eq!(resp.status(), 401, "{authorization}");
+    }
+
+    let challenge = fetch!(b"GET", &url).send()?;
+    assert_eq!(challenge.status(), 401);
+    let authorization = digest_authorization(fetch!(b"GET", &url), &challenge, "user", "pass")?;
+    let rest = authorization.strip_prefix("Digest ").unwrap();
+    for header in [
+        format!("digest {rest}"),
+        format!("DIGEST   {rest}"),
+        format!("dIgEsT  {rest}"),
+    ] {
+        let resp = fetch!(b"GET", &url)
+            .header("Authorization", &header)
+            .send()?;
+        assert_eq!(resp.status(), 200, "{header}");
+    }
     Ok(())
 }
 
@@ -458,7 +552,7 @@ fn auth_webdav_digest_move_and_copy_allowed(
         "user",
         "pass",
     )?;
-    assert_eq!(resp.status(), 204);
+    assert_eq!(resp.status(), 201);
     assert!(server.path().join("dir1/moved.html").exists());
 
     let origin_url = format!("{}test.html", server.url());
@@ -468,7 +562,7 @@ fn auth_webdav_digest_move_and_copy_allowed(
         "user",
         "pass",
     )?;
-    assert_eq!(resp.status(), 204);
+    assert_eq!(resp.status(), 201);
     assert!(server.path().join("test-copy.html").exists());
     Ok(())
 }
@@ -1007,7 +1101,7 @@ fn auth_anonymous_no_precedence(
     assert_eq!(resp.status(), 401);
 
     let resp = send_with_digest_auth(fetch!(b"PUT", &url).body(b"abc".to_vec()), "user", "pass")?;
-    assert_eq!(resp.status(), 201);
+    assert_eq!(resp.status(), 204);
 
     Ok(())
 }
@@ -1318,7 +1412,7 @@ fn move_destination_allowed_without_restricted_descendant(
         .basic_auth("user", Some("pass"))
         .header("Destination", format!("{}team/other", server.url()))
         .send()?;
-    assert_eq!(resp.status(), 204);
+    assert_eq!(resp.status(), 201);
     assert!(server.path().join("team/other/shared/file.txt").exists());
     Ok(())
 }
@@ -1339,7 +1433,7 @@ fn recursive_ops_allowed_without_restricted_descendant(
         .basic_auth("user", Some("pass"))
         .header("Destination", format!("{}dir3-moved", server.url()))
         .send()?;
-    assert_eq!(resp.status(), 204);
+    assert_eq!(resp.status(), 201);
     assert!(!server.path().join("dir3").exists());
     assert!(server.path().join("dir3-moved").exists());
     assert!(server.path().join("dir1/test.txt").exists());

@@ -42,6 +42,49 @@ fn get_file_range_if_range(server: TestServer) -> Result<(), Error> {
 }
 
 #[rstest]
+fn get_file_range_if_range_date_must_match_exactly(server: TestServer) -> Result<(), Error> {
+    // RFC 9110 §13.1.5: HTTP-date If-Range is true only on exact match with
+    // Last-Modified (and only for strong validators), unlike If-Modified-Since.
+    let url = format!("{}index.html", server.url());
+    let head = fetch!(b"HEAD", &url).send()?;
+    let etag = head.headers().get("etag").unwrap().to_str()?;
+    let last_modified = head.headers().get("last-modified").unwrap().to_str()?;
+
+    let resp = fetch!(b"GET", &url)
+        .header("range", "bytes=0-6")
+        .header("if-range", last_modified)
+        .send()?;
+    assert_eq!(resp.status(), 206);
+    assert_eq!(resp.headers().get("content-range").unwrap(), "bytes 0-6/18");
+    assert_eq!(resp.text()?, "This is");
+
+    // A future date must not be treated like If-Modified-Since.
+    for date in [
+        "Wed, 21 Oct 2099 07:28:00 GMT",
+        "Wed, 21 Oct 2015 07:28:00 GMT",
+    ] {
+        let resp = fetch!(b"GET", &url)
+            .header("range", "bytes=0-6")
+            .header("if-range", date)
+            .send()?;
+        assert_eq!(resp.status(), 200, "date: {date}");
+        assert!(resp.headers().get("content-range").is_none());
+        assert_eq!(resp.headers().get("content-length").unwrap(), "18");
+        assert_eq!(resp.text()?, "This is index.html");
+    }
+
+    // Weak entity tags cannot be used as If-Range validators.
+    let weak_etag = format!("W/{etag}");
+    let resp = fetch!(b"GET", &url)
+        .header("range", "bytes=0-6")
+        .header("if-range", weak_etag)
+        .send()?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text()?, "This is index.html");
+    Ok(())
+}
+
+#[rstest]
 fn get_file_range_beyond(server: TestServer) -> Result<(), Error> {
     // last-pos beyond EOF is clamped to size - 1 (RFC 9110 §14.1.2)
     let resp = fetch!(b"GET", format!("{}index.html", server.url()))
@@ -104,6 +147,52 @@ fn get_file_range_invalid(server: TestServer) -> Result<(), Error> {
 }
 
 #[rstest]
+fn get_file_range_unknown_unit_ignored(server: TestServer) -> Result<(), Error> {
+    // RFC 9110 §14.2: MUST ignore a Range header with an unknown range unit
+    // and respond as if Range were absent.
+    for range in ["items=0-10", "items=abc", "bytes", "0-10", "=0-1"] {
+        let resp = fetch!(b"GET", format!("{}index.html", server.url()))
+            .header("range", HeaderValue::from_str(range)?)
+            .send()?;
+        assert_eq!(resp.status(), 200, "range: {range}");
+        assert!(resp.headers().get("content-range").is_none());
+        assert_eq!(resp.headers().get("accept-ranges").unwrap(), "bytes");
+        assert_eq!(resp.headers().get("content-length").unwrap(), "18");
+        assert_eq!(resp.text()?, "This is index.html");
+    }
+    Ok(())
+}
+
+#[rstest]
+fn get_file_range_case_insensitive_unit(server: TestServer) -> Result<(), Error> {
+    // RFC 9110 §14.1: range unit names are case-insensitive.
+    for unit in ["Bytes", "BYTES", "bYtEs"] {
+        let resp = fetch!(b"GET", format!("{}index.html", server.url()))
+            .header("range", HeaderValue::from_str(&format!("{unit}=0-6"))?)
+            .send()?;
+        assert_eq!(resp.status(), 206, "unit: {unit}");
+        assert_eq!(resp.headers().get("content-range").unwrap(), "bytes 0-6/18");
+        assert_eq!(resp.headers().get("content-length").unwrap(), "7");
+        assert_eq!(resp.text()?, "This is");
+    }
+    Ok(())
+}
+
+#[rstest]
+fn get_file_range_invalid_bytes_syntax(server: TestServer) -> Result<(), Error> {
+    // RFC 9110 §14.2: an invalid ranges-specifier for a supported unit may
+    // be rejected with 416.
+    for range in ["bytes=foo", "bytes=10-1"] {
+        let resp = fetch!(b"GET", format!("{}index.html", server.url()))
+            .header("range", HeaderValue::from_str(range)?)
+            .send()?;
+        assert_eq!(resp.status(), 416, "range: {range}");
+        assert_eq!(resp.headers().get("content-range").unwrap(), "bytes */18");
+    }
+    Ok(())
+}
+
+#[rstest]
 fn get_file_range_last_pos_beyond_eof(server: TestServer) -> Result<(), Error> {
     // RFC 9110 §14.1.2: last-pos >= size must be clamped to size - 1, not 416
     let resp = fetch!(b"GET", format!("{}index.html", server.url()))
@@ -152,17 +241,19 @@ fn get_file_range_last_pos_beyond_eof_middle(server: TestServer) -> Result<(), E
 }
 
 #[rstest]
-fn head_file_range_last_pos_beyond_eof(server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"HEAD", format!("{}index.html", server.url()))
-        .header("range", HeaderValue::from_static("bytes=0-19"))
-        .send()?;
-    assert_eq!(resp.status(), 206);
-    assert_eq!(
-        resp.headers().get("content-range").unwrap(),
-        "bytes 0-17/18"
-    );
-    assert_eq!(resp.headers().get("accept-ranges").unwrap(), "bytes");
-    assert_eq!(resp.headers().get("content-length").unwrap(), "18");
+fn head_file_range_ignored(server: TestServer) -> Result<(), Error> {
+    // RFC 9110 §14.2: range handling is only defined for GET; HEAD must ignore
+    // Range and return the ordinary 200 headers.
+    for range in ["bytes=0-19", "bytes=0-6", "bytes=20-", "bytes=-0"] {
+        let resp = fetch!(b"HEAD", format!("{}index.html", server.url()))
+            .header("range", HeaderValue::from_str(range)?)
+            .send()?;
+        assert_eq!(resp.status(), 200, "range: {range}");
+        assert!(resp.headers().get("content-range").is_none());
+        assert_eq!(resp.headers().get("accept-ranges").unwrap(), "bytes");
+        assert_eq!(resp.headers().get("content-length").unwrap(), "18");
+        assert_eq!(resp.text()?, "");
+    }
     Ok(())
 }
 
@@ -298,31 +389,19 @@ fn get_file_multipart_range_too_many(server: TestServer) -> Result<(), Error> {
 }
 
 #[rstest]
-fn head_file_multipart_range(server: TestServer) -> Result<(), Error> {
-    // HEAD must report the same headers as GET without transferring a body
-    let get = fetch!(b"GET", format!("{}index.html", server.url()))
-        .header("range", HeaderValue::from_static("bytes=0-11, 6-17"))
-        .send()?;
-    assert_eq!(get.status(), 206);
-    let content_type = get
-        .headers()
-        .get("content-type")
-        .unwrap()
-        .to_str()?
-        .to_string();
-    assert!(content_type.starts_with("multipart/byteranges; boundary="));
-    let body_len = get.text()?.len();
-
+fn head_file_multipart_range_ignored(server: TestServer) -> Result<(), Error> {
+    // HEAD must ignore Range and return the same headers as an ordinary HEAD.
     let resp = fetch!(b"HEAD", format!("{}index.html", server.url()))
         .header("range", HeaderValue::from_static("bytes=0-11, 6-17"))
         .send()?;
-    assert_eq!(resp.status(), 206);
-    let head_content_type = resp.headers().get("content-type").unwrap().to_str()?;
-    assert!(head_content_type.starts_with("multipart/byteranges; boundary="));
+    assert_eq!(resp.status(), 200);
     assert_eq!(
-        resp.headers().get("content-length").unwrap(),
-        &body_len.to_string()
+        resp.headers().get("content-type").unwrap(),
+        "text/html; charset=UTF-8"
     );
+    assert!(resp.headers().get("content-range").is_none());
+    assert_eq!(resp.headers().get("accept-ranges").unwrap(), "bytes");
+    assert_eq!(resp.headers().get("content-length").unwrap(), "18");
     assert_eq!(resp.text()?, "");
     Ok(())
 }

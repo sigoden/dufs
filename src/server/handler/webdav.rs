@@ -84,9 +84,15 @@ impl Server {
         Ok(())
     }
 
-    pub(crate) async fn handle_mkcol(&self, path: &Path, res: &mut Response) -> Result<()> {
+    pub(crate) async fn handle_mkcol(
+        &self,
+        path: &Path,
+        allow: &HeaderValue,
+        res: &mut Response,
+    ) -> Result<()> {
         if fs::symlink_metadata(path).await.is_ok() {
-            DufsErrorCode::AlreadyExists.respond(res);
+            DufsErrorCode::AlreadyExists
+                .respond_method_not_allowed(res, &allow_without(allow, "MKCOL"));
             return Ok(());
         }
         if has_unusable_ancestor(path).await {
@@ -99,7 +105,8 @@ impl Server {
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 if fs::symlink_metadata(path).await.is_ok() {
-                    DufsErrorCode::AlreadyExists.respond(res);
+                    DufsErrorCode::AlreadyExists
+                        .respond_method_not_allowed(res, &allow_without(allow, "MKCOL"));
                 } else {
                     DufsErrorCode::Conflict.respond(res);
                 }
@@ -151,7 +158,8 @@ impl Server {
             DufsErrorCode::InvalidDestination.respond(res);
             return Ok(());
         }
-        if !overwrite && fs::symlink_metadata(&dest.path).await.is_ok() {
+        let dest_existed = fs::symlink_metadata(&dest.path).await.is_ok();
+        if !overwrite && dest_existed {
             DufsErrorCode::DestinationExists.respond(res);
             return Ok(());
         }
@@ -199,7 +207,13 @@ impl Server {
             Err(err) => return Err(err.into()),
         }
 
-        status_no_content(res);
+        // RFC 4918 §9.8.5: 201 when a new destination is created, 204 when an
+        // existing destination is overwritten.
+        if dest_existed {
+            status_no_content(res);
+        } else {
+            *res.status_mut() = StatusCode::CREATED;
+        }
         Ok(())
     }
 
@@ -339,7 +353,15 @@ impl Server {
             Err(err) => return Err(err.into()),
         }
 
-        status_no_content(res);
+        // RFC 4918 §9.9.4: 201 when a new destination URL mapping is created,
+        // 204 when an existing destination is overwritten. On a case-insensitive
+        // filesystem a case-only rename resolves to the same entry and is 204;
+        // on a case-sensitive filesystem it creates a new mapping and is 201.
+        if dest.case_rename || dest_meta.is_some() {
+            status_no_content(res);
+        } else {
+            *res.status_mut() = StatusCode::CREATED;
+        }
         Ok(())
     }
 

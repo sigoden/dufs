@@ -143,7 +143,11 @@ fn get_dir_simple(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     assert_eq!(resp.status(), 200);
     assert_eq!(
         resp.headers().get("content-type").unwrap(),
-        "text/html; charset=utf-8"
+        "text/plain; charset=utf-8"
+    );
+    assert_eq!(
+        resp.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
     );
     let text = resp.text().unwrap();
     let mut actual: Vec<String> = text.lines().map(str::to_owned).collect();
@@ -153,7 +157,7 @@ fn get_dir_simple(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
         "a.txt".to_owned(),
         ".env".to_owned(),
         "100%.txt".to_owned(),
-        "c&amp;d.txt".to_owned(),
+        "c&d.txt".to_owned(),
         "中文.txt".to_owned(),
     ];
     actual.sort();
@@ -505,7 +509,7 @@ fn hash_file(#[with(&["--allow-hash"])] server: TestServer) -> Result<(), Error>
     let resp = reqwest::blocking::get(format!("{}index.html?hash", server.url()))?;
     assert_eq!(
         resp.headers().get("content-type").unwrap(),
-        "text/html; charset=utf-8"
+        "text/plain; charset=utf-8"
     );
     assert_eq!(resp.status(), 200);
     assert_eq!(
@@ -526,6 +530,11 @@ fn no_hash_file(server: TestServer) -> Result<(), Error> {
 fn get_file_404(server: TestServer) -> Result<(), Error> {
     let resp = reqwest::blocking::get(format!("{}404", server.url()))?;
     assert_eq!(resp.status(), 404);
+    assert_eq!(
+        resp.headers().get("content-type").unwrap(),
+        "text/plain; charset=utf-8"
+    );
+    assert_eq!(resp.text()?, "Not Found");
     Ok(())
 }
 
@@ -629,9 +638,58 @@ fn options_dir(server: TestServer) -> Result<(), Error> {
     assert_eq!(resp.status(), 200);
     assert_eq!(
         resp.headers().get("allow").unwrap(),
-        "GET,HEAD,PUT,OPTIONS,DELETE,PATCH,PROPFIND,COPY,MOVE,CHECKAUTH,LOGOUT"
+        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,LOCK,UNLOCK"
     );
     assert_eq!(resp.headers().get("dav").unwrap(), "1, 2, 3");
+    Ok(())
+}
+
+#[rstest]
+fn options_dir_readwrite(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    let resp = fetch!(b"OPTIONS", format!("{}index.html", server.url())).send()?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("allow").unwrap(),
+        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,DELETE,MOVE,LOCK,UNLOCK"
+    );
+    Ok(())
+}
+
+#[rstest]
+fn options_existing_directory_readwrite(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    let resp = fetch!(b"OPTIONS", format!("{}dir1", server.url())).send()?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("allow").unwrap(),
+        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PROPPATCH,DELETE,MOVE,UNLOCK"
+    );
+    Ok(())
+}
+
+#[rstest]
+fn options_missing_path_readwrite(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    let resp = fetch!(b"OPTIONS", format!("{}missing", server.url())).send()?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("allow").unwrap(),
+        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,MKCOL"
+    );
+    Ok(())
+}
+
+#[rstest]
+fn options_move_requires_upload(
+    #[with(&["--allow-delete"])] server: TestServer,
+) -> Result<(), Error> {
+    let resp = fetch!(b"OPTIONS", format!("{}test.txt", server.url())).send()?;
+    assert_eq!(resp.status(), 200);
+    let allow = resp.headers().get("allow").unwrap().to_str()?;
+    assert!(!allow.split(',').any(|method| method == "MOVE"));
+    assert!(allow.split(',').any(|method| method == "DELETE"));
+    let resp = fetch!(b"MOVE", format!("{}test.txt", server.url()))
+        .header("Destination", format!("{}moved.txt", server.url()))
+        .send()?;
+    assert_eq!(resp.status(), 403);
     Ok(())
 }
 
@@ -640,9 +698,15 @@ fn put_file(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     let url = format!("{}file1", server.url());
     let resp = fetch!(b"PUT", &url).body(b"abc".to_vec()).send()?;
     assert_eq!(resp.status(), 201);
-    let resp = reqwest::blocking::get(url)?;
+    let resp = reqwest::blocking::get(&url)?;
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.text()?, "abc");
+
+    // RFC 9110 §9.3.4: overwriting an existing representation is 204.
+    let resp = fetch!(b"PUT", &url).body(b"xyz".to_vec()).send()?;
+    assert_eq!(resp.status(), 204);
+    let resp = reqwest::blocking::get(url)?;
+    assert_eq!(resp.text()?, "xyz");
     Ok(())
 }
 

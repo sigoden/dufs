@@ -88,7 +88,7 @@ impl Server {
         set_content_disposition(res, Disposition::Attachment, &format!("{filename}.zip"))?;
         res.headers_mut()
             .insert("content-type", HeaderValue::from_static("application/zip"));
-        if ctx.head_only {
+        if ctx.head_only() {
             return Ok(());
         }
         let path = path.to_owned();

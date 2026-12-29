@@ -1,7 +1,8 @@
 use crate::http::body_full;
 use crate::server::Response;
 
-use hyper::header::HeaderValue;
+use headers::{ContentType, HeaderMapExt};
+use hyper::header::{HeaderValue, ALLOW};
 use hyper::StatusCode;
 
 /// Response header carrying the machine-readable error reason.
@@ -36,6 +37,7 @@ pub enum DufsErrorCode {
     InvalidDestination,
     InvalidOverwrite,
     PartialPutNotSupported,
+    MissingUploadOffset,
     // 403
     Forbidden,
     ReadonlyDescendant,
@@ -43,18 +45,21 @@ pub enum DufsErrorCode {
     DeleteDisabled,
     HashDisabled,
     IsADirectory,
-    InternalError,
     // 404
     ArchiveDisabled,
     // 405
-    MissingUploadOffset,
     AlreadyExists,
-    MethodNotAllowed,
     // 409
     Conflict,
     // 412
     PreconditionFailed,
     DestinationExists,
+    // 417
+    ExpectationFailed,
+    // 500
+    InternalError,
+    // 501
+    NotImplemented,
 }
 
 impl DufsErrorCode {
@@ -78,10 +83,11 @@ impl DufsErrorCode {
             ArchiveDisabled => "archive-disabled",
             MissingUploadOffset => "missing-upload-offset",
             AlreadyExists => "already-exists",
-            MethodNotAllowed => "method-not-allowed",
             Conflict => "conflict",
             PreconditionFailed => "precondition-failed",
             DestinationExists => "destination-exists",
+            ExpectationFailed => "expectation-failed",
+            NotImplemented => "not-implemented",
         }
     }
 
@@ -93,15 +99,17 @@ impl DufsErrorCode {
             | InvalidDepth
             | InvalidDestination
             | InvalidOverwrite
-            | PartialPutNotSupported => StatusCode::BAD_REQUEST,
+            | PartialPutNotSupported
+            | MissingUploadOffset => StatusCode::BAD_REQUEST,
             Forbidden | ReadonlyDescendant | UploadDisabled | DeleteDisabled | HashDisabled
-            | IsADirectory | InternalError => StatusCode::FORBIDDEN,
+            | IsADirectory => StatusCode::FORBIDDEN,
             ArchiveDisabled => StatusCode::NOT_FOUND,
-            MissingUploadOffset | AlreadyExists | MethodNotAllowed => {
-                StatusCode::METHOD_NOT_ALLOWED
-            }
+            AlreadyExists => StatusCode::METHOD_NOT_ALLOWED,
             Conflict => StatusCode::CONFLICT,
             PreconditionFailed | DestinationExists => StatusCode::PRECONDITION_FAILED,
+            ExpectationFailed => StatusCode::EXPECTATION_FAILED,
+            InternalError => StatusCode::INTERNAL_SERVER_ERROR,
+            NotImplemented => StatusCode::NOT_IMPLEMENTED,
         }
     }
 
@@ -121,12 +129,13 @@ impl DufsErrorCode {
             DeleteDisabled => "Forbidden: delete is disabled",
             HashDisabled => "Forbidden: hash is disabled",
             IsADirectory => "Forbidden: target is a directory",
-            InternalError => "Forbidden: failed to access the directory",
+            InternalError => "Internal Server Error: failed to access the directory",
             ArchiveDisabled => "Not Found",
             MissingUploadOffset => "",
             AlreadyExists => "Already exists",
+            ExpectationFailed => "Expectation Failed",
             Conflict => "Conflict",
-            MethodNotAllowed | PreconditionFailed | DestinationExists => "",
+            PreconditionFailed | DestinationExists | NotImplemented => "",
         }
     }
 
@@ -138,12 +147,26 @@ impl DufsErrorCode {
 
     /// Same as [`Self::respond`], but with a dynamic human-readable body.
     pub fn respond_with(self, res: &mut Response, message: &str) {
-        *res.status_mut() = self.status();
+        let status = self.status();
+        *res.status_mut() = status;
         res.headers_mut()
             .insert(ERROR_CODE_HEADER, HeaderValue::from_static(self.as_str()));
         if !message.is_empty() {
+            res.headers_mut()
+                .typed_insert(ContentType::from(mime_guess::mime::TEXT_PLAIN_UTF_8));
             *res.body_mut() = body_full(message.to_string());
         }
+    }
+
+    /// Respond with a 405 and the `Allow` value computed for the target.
+    ///
+    /// RFC 9110 §15.5.6 requires a 405 response to list the supported methods;
+    /// callers must provide the resource-specific list rather than a static
+    /// server-wide one.
+    pub fn respond_method_not_allowed(self, res: &mut Response, allow: &HeaderValue) {
+        debug_assert_eq!(self.status(), StatusCode::METHOD_NOT_ALLOWED);
+        self.respond(res);
+        res.headers_mut().insert(ALLOW, allow.clone());
     }
 }
 
@@ -152,9 +175,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn internal_error_uses_server_error_status() {
+        assert_eq!(
+            DufsErrorCode::InternalError.status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(DufsErrorCode::InternalError.as_str(), "internal-error");
+        assert!(!DufsErrorCode::InternalError.message().contains("Forbidden"));
+    }
+
+    #[test]
     fn codes_are_unique() {
         use DufsErrorCode::*;
-        const ALL: [DufsErrorCode; 20] = [
+        const ALL: [DufsErrorCode; 21] = [
             InvalidPath,
             InvalidUploadOffset,
             InvalidDepth,
@@ -171,10 +204,11 @@ mod tests {
             ArchiveDisabled,
             MissingUploadOffset,
             AlreadyExists,
-            MethodNotAllowed,
             Conflict,
             PreconditionFailed,
             DestinationExists,
+            ExpectationFailed,
+            NotImplemented,
         ];
         let mut codes = std::collections::HashSet::new();
         for code in ALL {

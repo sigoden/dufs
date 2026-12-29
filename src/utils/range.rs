@@ -5,8 +5,28 @@
 /// small request into a lot of work (and, previously, memory).
 pub(crate) const MAX_RANGES: usize = 32;
 
-pub fn parse_range(range: &str, size: u64) -> Option<Vec<(u64, u64)>> {
-    parse_ranges(range, size, RangeParseMode::SkipUnsatisfiable)
+/// Outcome of parsing a `Range` header field for a GET request.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RangeParse {
+    /// RFC 9110 §14.2: unknown range unit (or no ranges-specifier) — MUST
+    /// ignore the Range header and serve the full representation with 200.
+    Ignore,
+    /// `bytes` unit with an invalid or unsatisfiable range-set — 416 (RFC 9110
+    /// §14.2 allows rejecting an invalid ranges-specifier).
+    Unsatisfiable,
+    /// One or more satisfiable byte ranges — 206.
+    Ranges(Vec<(u64, u64)>),
+}
+
+/// Parse a GET `Range` header field for a representation of `size` bytes.
+pub(crate) fn parse_range(range: &str, size: u64) -> RangeParse {
+    let Some(ranges) = byte_ranges(range) else {
+        return RangeParse::Ignore;
+    };
+    match parse_byte_ranges(ranges, size, RangeParseMode::SkipUnsatisfiable) {
+        Some(ranges) => RangeParse::Ranges(ranges),
+        None => RangeParse::Unsatisfiable,
+    }
 }
 
 /// Parse a range set where every range has to be satisfiable.
@@ -14,8 +34,17 @@ pub fn parse_range(range: &str, size: u64) -> Option<Vec<(u64, u64)>> {
 /// `X-Update-Range` takes its offset from the first range and never serves the
 /// others, so reject the header as a whole if any range is out of bounds
 /// instead of silently ignoring it.
-pub fn parse_range_strict(range: &str, size: u64) -> Option<Vec<(u64, u64)>> {
-    parse_ranges(range, size, RangeParseMode::RequireSatisfiable)
+pub(crate) fn parse_range_strict(range: &str, size: u64) -> Option<Vec<(u64, u64)>> {
+    let ranges = byte_ranges(range)?;
+    parse_byte_ranges(ranges, size, RangeParseMode::RequireSatisfiable)
+}
+
+/// Extract the range-set of a `bytes` ranges-specifier, if supported.
+///
+/// Range unit names are case-insensitive (RFC 9110 §14.1).
+fn byte_ranges(range: &str) -> Option<&str> {
+    let (unit, ranges) = range.split_once('=')?;
+    unit.eq_ignore_ascii_case("bytes").then_some(ranges)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -24,12 +53,7 @@ enum RangeParseMode {
     RequireSatisfiable,
 }
 
-fn parse_ranges(range: &str, size: u64, mode: RangeParseMode) -> Option<Vec<(u64, u64)>> {
-    let (unit, ranges) = range.split_once('=')?;
-    if unit != "bytes" {
-        return None;
-    }
-
+fn parse_byte_ranges(ranges: &str, size: u64, mode: RangeParseMode) -> Option<Vec<(u64, u64)>> {
     let mut result: Vec<(u64, u64)> = Vec::new();
     for range in ranges.split(',') {
         let (start, end) = range.trim().split_once('-')?;
@@ -97,45 +121,58 @@ mod tests {
 
     #[test]
     fn test_parse_range() {
-        assert_eq!(parse_range("bytes=0-499", 500), Some(vec![(0, 499)]));
-        assert_eq!(parse_range("bytes=0-", 500), Some(vec![(0, 499)]));
-        assert_eq!(parse_range("bytes=299-", 500), Some(vec![(299, 499)]));
-        assert_eq!(parse_range("bytes=-500", 500), Some(vec![(0, 499)]));
-        assert_eq!(parse_range("bytes=-300", 500), Some(vec![(200, 499)]));
+        let ranges = |v| RangeParse::Ranges(v);
+        assert_eq!(parse_range("bytes=0-499", 500), ranges(vec![(0, 499)]));
+        assert_eq!(parse_range("bytes=0-", 500), ranges(vec![(0, 499)]));
+        assert_eq!(parse_range("bytes=299-", 500), ranges(vec![(299, 499)]));
+        assert_eq!(parse_range("bytes=-500", 500), ranges(vec![(0, 499)]));
+        assert_eq!(parse_range("bytes=-300", 500), ranges(vec![(200, 499)]));
         assert_eq!(
             parse_range("bytes=0-199, 100-399, 400-, -200", 500),
-            Some(vec![(0, 199), (100, 399), (400, 499), (300, 499)])
+            ranges(vec![(0, 199), (100, 399), (400, 499), (300, 499)])
         );
         // RFC 9110 §14.1.2: last-pos >= size is clamped to size - 1
-        assert_eq!(parse_range("bytes=0-500", 500), Some(vec![(0, 499)]));
-        assert_eq!(parse_range("bytes=0-999", 500), Some(vec![(0, 499)]));
-        assert_eq!(parse_range("bytes=300-999", 500), Some(vec![(300, 499)]));
+        assert_eq!(parse_range("bytes=0-500", 500), ranges(vec![(0, 499)]));
+        assert_eq!(parse_range("bytes=0-999", 500), ranges(vec![(0, 499)]));
+        assert_eq!(parse_range("bytes=300-999", 500), ranges(vec![(300, 499)]));
         assert_eq!(
             parse_range("bytes=0-199, 300-999", 500),
-            Some(vec![(0, 199), (300, 499)])
+            ranges(vec![(0, 199), (300, 499)])
         );
         // issue #735: 5-byte file
-        assert_eq!(parse_range("bytes=0-5", 5), Some(vec![(0, 4)]));
-        assert_eq!(parse_range("bytes=0-9", 5), Some(vec![(0, 4)]));
-        assert_eq!(parse_range("bytes=5-", 5), None);
+        assert_eq!(parse_range("bytes=0-5", 5), ranges(vec![(0, 4)]));
+        assert_eq!(parse_range("bytes=0-9", 5), ranges(vec![(0, 4)]));
+        assert_eq!(parse_range("bytes=5-", 5), RangeParse::Unsatisfiable);
         // RFC 9110 §14.1.2: a suffix longer than the file selects the whole file
-        assert_eq!(parse_range("bytes=-501", 500), Some(vec![(0, 499)]));
-        assert_eq!(parse_range("bytes=-65536", 18), Some(vec![(0, 17)]));
+        assert_eq!(parse_range("bytes=-501", 500), ranges(vec![(0, 499)]));
+        assert_eq!(parse_range("bytes=-65536", 18), ranges(vec![(0, 17)]));
         // A zero-length representation has no representable byte range; the
         // server ignores Range for it and answers 200 (RFC 9110 §14.2).
-        assert_eq!(parse_range("bytes=-5", 0), None);
-        assert_eq!(parse_range("bytes=0-199,", 500), None);
+        assert_eq!(parse_range("bytes=-5", 0), RangeParse::Unsatisfiable);
+        assert_eq!(parse_range("bytes=0-199,", 500), RangeParse::Unsatisfiable);
         // RFC 9110 §14.1.1: unsatisfiable ranges are skipped as long as one
         // range of the set is satisfiable
-        assert_eq!(parse_range("bytes=0-199, 500-", 500), Some(vec![(0, 199)]));
+        assert_eq!(
+            parse_range("bytes=0-199, 500-", 500),
+            ranges(vec![(0, 199)])
+        );
         assert_eq!(
             parse_range("bytes=500-, 600-699, 0-199, -0", 500),
-            Some(vec![(0, 199)])
+            ranges(vec![(0, 199)])
         );
-        assert_eq!(parse_range("bytes=500-, 600-699, -0", 500), None);
+        assert_eq!(
+            parse_range("bytes=500-, 600-699, -0", 500),
+            RangeParse::Unsatisfiable
+        );
         // a malformed range still invalidates the whole set
-        assert_eq!(parse_range("bytes=0-199, 600-x", 500), None);
-        assert_eq!(parse_range("bytes=0-199, 600-599", 500), None);
+        assert_eq!(
+            parse_range("bytes=0-199, 600-x", 500),
+            RangeParse::Unsatisfiable
+        );
+        assert_eq!(
+            parse_range("bytes=0-199, 600-599", 500),
+            RangeParse::Unsatisfiable
+        );
         // strict parsing (used by X-Update-Range) requires every range to be
         // satisfiable
         assert_eq!(
@@ -146,17 +183,48 @@ mod tests {
         assert_eq!(parse_range_strict("bytes=500-, 0-199", 500), None);
         assert_eq!(parse_range_strict("bytes=0-199, -0", 500), None);
         // a zero-length suffix range is unsatisfiable and must not underflow
-        assert_eq!(parse_range("bytes=-0", 500), None);
-        assert_eq!(parse_range("bytes=-0", 0), None);
-        assert_eq!(parse_range("bytes=0-", 0), None);
-        assert_eq!(parse_range("bytes=0-0", 0), None);
+        assert_eq!(parse_range("bytes=-0", 500), RangeParse::Unsatisfiable);
+        assert_eq!(parse_range("bytes=-0", 0), RangeParse::Unsatisfiable);
+        assert_eq!(parse_range("bytes=0-", 0), RangeParse::Unsatisfiable);
+        assert_eq!(parse_range("bytes=0-0", 0), RangeParse::Unsatisfiable);
         // duplicate ranges are ignored
-        assert_eq!(parse_range("bytes=0-9, 0-9, 0-9", 500), Some(vec![(0, 9)]));
+        assert_eq!(
+            parse_range("bytes=0-9, 0-9, 0-9", 500),
+            ranges(vec![(0, 9)])
+        );
         // too many ranges are rejected to bound the work of a single request
         let too_many = (0..MAX_RANGES + 1)
             .map(|i| format!("{}-{}", i * 2, i * 2 + 1))
             .collect::<Vec<_>>()
             .join(",");
-        assert_eq!(parse_range(&format!("bytes={too_many}"), 1000), None);
+        assert_eq!(
+            parse_range(&format!("bytes={too_many}"), 1000),
+            RangeParse::Unsatisfiable
+        );
+    }
+
+    #[test]
+    fn test_parse_range_unknown_unit_is_ignored() {
+        // RFC 9110 §14.2: unknown range unit MUST be ignored, not 416
+        for range in ["items=0-10", "items=abc", "bytes", "0-10", "=0-1"] {
+            assert_eq!(parse_range(range, 500), RangeParse::Ignore, "{range}");
+            assert_eq!(parse_range(range, 0), RangeParse::Ignore, "{range}");
+        }
+        // RFC 9110 §14.1: range-unit is case-insensitive
+        for unit in ["Bytes", "BYTES", "bYtEs"] {
+            assert_eq!(
+                parse_range(&format!("{unit}=0-1"), 500),
+                RangeParse::Ranges(vec![(0, 1)])
+            );
+            assert_eq!(
+                parse_range_strict(&format!("{unit}=0-1"), 500),
+                Some(vec![(0, 1)])
+            );
+        }
+        // X-Update-Range still rejects unknown units
+        assert_eq!(parse_range_strict("items=0-1", 500), None);
+        // Invalid `bytes` syntax may be rejected
+        assert_eq!(parse_range("bytes=foo", 500), RangeParse::Unsatisfiable);
+        assert_eq!(parse_range("bytes=10-1", 500), RangeParse::Unsatisfiable);
     }
 }

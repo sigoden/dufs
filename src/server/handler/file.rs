@@ -50,7 +50,7 @@ impl Server {
             .typed_insert(ContentType::from(mime_guess::mime::APPLICATION_JSON));
         res.headers_mut()
             .typed_insert(ContentLength(output.len() as u64));
-        if ctx.head_only {
+        if ctx.head_only() {
             return Ok(());
         }
         *res.body_mut() = body_full(output);
@@ -61,9 +61,10 @@ impl Server {
         &self,
         path: &Path,
         headers: &HeaderMap<HeaderValue>,
-        head_only: bool,
+        method: &Method,
         res: &mut Response,
     ) -> Result<()> {
+        let head_only = is_head_only(method);
         let mut file = fs::File::open(path).await?;
         let meta = file.metadata().await?;
         let size = meta.len();
@@ -73,32 +74,21 @@ impl Server {
         }
         insert_file_cache_headers(res.headers_mut(), &cache_headers);
 
-        let use_range = if headers.typed_get::<Range>().is_some() {
-            headers
-                .typed_get::<IfRange>()
-                .map(|if_range| {
-                    !if_range.is_modified(
-                        cache_headers.etag.as_ref(),
-                        cache_headers.last_modified.as_ref(),
-                    )
-                })
-                // No If-Range means the requested range can be served.
-                .unwrap_or(true)
+        // RFC 9110 §14.2: range handling is only defined for GET. Ignore Range
+        // for HEAD and any other method, returning the ordinary 200 headers.
+        let range_value = if *method == Method::GET {
+            headers.get(RANGE).and_then(|range| range.to_str().ok())
         } else {
-            false
+            None
         };
+        let use_range = range_value.is_some() && if_range_matches(headers, &cache_headers);
 
         // RFC 9110 §14.2: a server MAY ignore Range when the selected
         // representation has no content. A zero-length representation has no
         // non-empty byte range to serve and a 206 response cannot express an
         // empty one, so ignore Range and fall through to a 200 response.
         let ranges = if use_range && size != 0 {
-            headers.get(RANGE).map(|range| {
-                range
-                    .to_str()
-                    .ok()
-                    .and_then(|range| parse_range(range, size))
-            })
+            range_value.map(|range| parse_range(range, size))
         } else {
             None
         };
@@ -111,7 +101,7 @@ impl Server {
         set_content_disposition(res, Disposition::Inline, filename)?;
 
         match ranges {
-            Some(Some(ranges)) if ranges.len() == 1 => {
+            Some(RangeParse::Ranges(ranges)) if ranges.len() == 1 => {
                 let (start, end) = ranges[0];
                 file.seek(SeekFrom::Start(start)).await?;
                 let range_size = end - start + 1;
@@ -132,13 +122,13 @@ impl Server {
                 );
                 *res.body_mut() = stream_body.boxed();
             }
-            Some(Some(ranges)) => {
+            Some(RangeParse::Ranges(ranges)) => {
                 *res.status_mut() = StatusCode::PARTIAL_CONTENT;
                 let boundary = Uuid::new_v4();
                 let footer = format!("--{boundary}--\r\n");
 
-                // Compute the exact length up front, so a HEAD request (and
-                // the Content-Length header) never has to read the file.
+                // Compute the exact length up front so Content-Length is known
+                // before streaming the body.
                 let mut content_length = footer.len();
                 for (start, end) in &ranges {
                     let range_size = end - start + 1;
@@ -190,12 +180,12 @@ impl Server {
                 );
                 *res.body_mut() = stream_body.boxed();
             }
-            Some(None) => {
+            Some(RangeParse::Unsatisfiable) => {
                 *res.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
                 res.headers_mut()
                     .insert(CONTENT_RANGE, format!("bytes */{size}").parse()?);
             }
-            None => {
+            None | Some(RangeParse::Ignore) => {
                 res.headers_mut()
                     .insert(CONTENT_LENGTH, format!("{size}").parse()?);
                 if head_only {
@@ -217,12 +207,13 @@ impl Server {
     pub(crate) async fn handle_hash_file(
         &self,
         path: &Path,
-        head_only: bool,
+        method: &Method,
         res: &mut Response,
     ) -> Result<()> {
+        let head_only = is_head_only(method);
         let output = sha256_file(path).await?;
         res.headers_mut()
-            .typed_insert(ContentType::from(mime_guess::mime::TEXT_HTML_UTF_8));
+            .typed_insert(ContentType::from(mime_guess::mime::TEXT_PLAIN_UTF_8));
         res.headers_mut()
             .typed_insert(ContentLength(output.len() as u64));
         if !head_only {

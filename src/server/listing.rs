@@ -293,7 +293,7 @@ impl Server {
         res: &mut Response,
     ) -> Result<()> {
         let mut paths = vec![];
-        if !ctx.head_only && exist {
+        if !ctx.head_only() && exist {
             paths = match self
                 .list_dir(path, path, &ctx.access_paths, ctx.user())
                 .await
@@ -325,7 +325,7 @@ impl Server {
         }
 
         let mut truncation = None;
-        if !ctx.head_only {
+        if !ctx.head_only() {
             let max_results =
                 (self.args.set.search_max_results > 0).then_some(self.args.set.search_max_results);
             let max_entries =

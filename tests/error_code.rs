@@ -45,9 +45,13 @@ fn invalid_upload_offset(#[with(&["-A"])] server: TestServer) -> Result<(), Erro
         .send()?;
     assert_eq!(resp.status(), 400);
     assert_eq!(error_code(&resp), Some("invalid-upload-offset"));
+    assert_eq!(
+        resp.headers().get("content-type").unwrap(),
+        "text/plain; charset=utf-8"
+    );
 
     let resp = fetch!(b"PATCH", &url).body("abc").send()?;
-    assert_eq!(resp.status(), 405);
+    assert_eq!(resp.status(), 400);
     assert_eq!(error_code(&resp), Some("missing-upload-offset"));
     Ok(())
 }
@@ -127,14 +131,19 @@ fn mkcol_already_exists(#[with(&["-A"])] server: TestServer) -> Result<(), Error
     let resp = fetch!(b"MKCOL", format!("{}dir1/", server.url())).send()?;
     assert_eq!(resp.status(), 405);
     assert_eq!(error_code(&resp), Some("already-exists"));
+    assert_eq!(
+        resp.headers().get("allow").unwrap(),
+        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PROPPATCH,DELETE,MOVE,UNLOCK"
+    );
     Ok(())
 }
 
 #[rstest]
-fn method_not_allowed(server: TestServer) -> Result<(), Error> {
+fn method_not_implemented(server: TestServer) -> Result<(), Error> {
+    // RFC 9110 §15.6.2: unrecognized methods return 501, not 405.
     let resp = fetch!(b"FOO", server.url()).send()?;
-    assert_eq!(resp.status(), 405);
-    assert_eq!(error_code(&resp), Some("method-not-allowed"));
+    assert_eq!(resp.status(), 501);
+    assert_eq!(error_code(&resp), Some("not-implemented"));
     Ok(())
 }
 
@@ -385,5 +394,30 @@ fn archive_disabled(server: TestServer) -> Result<(), Error> {
     let resp = fetch!(b"GET", format!("{}?zip", server.url())).send()?;
     assert_eq!(resp.status(), 404);
     assert_eq!(error_code(&resp), Some("archive-disabled"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[rstest]
+fn internal_error_on_unreadable_dir(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = server.path().join("unreadable");
+    std::fs::create_dir(&dir)?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000))?;
+    if std::fs::read_dir(&dir).is_ok() {
+        // Privileged users bypass directory permissions.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        return Ok(());
+    }
+
+    let resp = fetch!(b"GET", format!("{}unreadable/", server.url())).send()?;
+    assert_eq!(resp.status(), 500);
+    assert_eq!(error_code(&resp), Some("internal-error"));
+
+    let resp = fetch!(b"PROPFIND", format!("{}unreadable/", server.url()))
+        .header("Depth", "1")
+        .send()?;
+    assert_eq!(resp.status(), 500);
     Ok(())
 }
