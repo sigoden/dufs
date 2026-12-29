@@ -45,6 +45,10 @@ fn invalid_upload_offset(#[with(&["-A"])] server: TestServer) -> Result<(), Erro
         .send()?;
     assert_eq!(resp.status(), 400);
     assert_eq!(error_code(&resp), Some("invalid-upload-offset"));
+    assert_eq!(
+        resp.headers().get("content-type").unwrap(),
+        "text/plain; charset=utf-8"
+    );
 
     let resp = fetch!(b"PATCH", &url).body("abc").send()?;
     assert_eq!(resp.status(), 400);

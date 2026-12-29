@@ -143,7 +143,7 @@ fn get_dir_simple(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     assert_eq!(resp.status(), 200);
     assert_eq!(
         resp.headers().get("content-type").unwrap(),
-        "text/html; charset=utf-8"
+        "text/plain; charset=utf-8"
     );
     let text = resp.text().unwrap();
     let mut actual: Vec<String> = text.lines().map(str::to_owned).collect();
@@ -153,7 +153,7 @@ fn get_dir_simple(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
         "a.txt".to_owned(),
         ".env".to_owned(),
         "100%.txt".to_owned(),
-        "c&amp;d.txt".to_owned(),
+        "c&d.txt".to_owned(),
         "中文.txt".to_owned(),
     ];
     actual.sort();
@@ -505,7 +505,7 @@ fn hash_file(#[with(&["--allow-hash"])] server: TestServer) -> Result<(), Error>
     let resp = reqwest::blocking::get(format!("{}index.html?hash", server.url()))?;
     assert_eq!(
         resp.headers().get("content-type").unwrap(),
-        "text/html; charset=utf-8"
+        "text/plain; charset=utf-8"
     );
     assert_eq!(resp.status(), 200);
     assert_eq!(
@@ -526,6 +526,11 @@ fn no_hash_file(server: TestServer) -> Result<(), Error> {
 fn get_file_404(server: TestServer) -> Result<(), Error> {
     let resp = reqwest::blocking::get(format!("{}404", server.url()))?;
     assert_eq!(resp.status(), 404);
+    assert_eq!(
+        resp.headers().get("content-type").unwrap(),
+        "text/plain; charset=utf-8"
+    );
+    assert_eq!(resp.text()?, "Not Found");
     Ok(())
 }
 

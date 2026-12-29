@@ -155,17 +155,16 @@ impl Server {
             let output = paths
                 .into_iter()
                 .map(|v| {
-                    let displayname = escape_str_pcdata(&v.name);
                     if v.is_dir() {
-                        format!("{}/\n", displayname)
+                        format!("{}/\n", v.name)
                     } else {
-                        format!("{}\n", displayname)
+                        format!("{}\n", v.name)
                     }
                 })
                 .collect::<Vec<String>>()
                 .join("");
             res.headers_mut()
-                .typed_insert(ContentType::from(mime_guess::mime::TEXT_HTML_UTF_8));
+                .typed_insert(ContentType::from(mime_guess::mime::TEXT_PLAIN_UTF_8));
             if ctx.head_only() {
                 // HEAD skips listing/search, so the generated output does not
                 // represent the GET body. Omit Content-Length instead of

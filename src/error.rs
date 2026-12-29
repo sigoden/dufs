@@ -1,6 +1,7 @@
 use crate::http::body_full;
 use crate::server::{Response, ALLOW_METHODS};
 
+use headers::{ContentType, HeaderMapExt};
 use hyper::header::{HeaderValue, ALLOW};
 use hyper::StatusCode;
 
@@ -151,6 +152,8 @@ impl DufsErrorCode {
                 .insert(ALLOW, HeaderValue::from_static(ALLOW_METHODS));
         }
         if !message.is_empty() {
+            res.headers_mut()
+                .typed_insert(ContentType::from(mime_guess::mime::TEXT_PLAIN_UTF_8));
             *res.body_mut() = body_full(message.to_string());
         }
     }

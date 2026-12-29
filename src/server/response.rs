@@ -37,6 +37,8 @@ pub(crate) fn res_multistatus(res: &mut Response, content: &str) {
 
 pub(crate) fn status_not_found(res: &mut Response) {
     *res.status_mut() = StatusCode::NOT_FOUND;
+    res.headers_mut()
+        .typed_insert(ContentType::from(mime_guess::mime::TEXT_PLAIN_UTF_8));
     *res.body_mut() = body_full("Not Found");
 }
 

@@ -223,7 +223,7 @@ impl Server {
         let head_only = is_head_only(method);
         let output = sha256_file(path).await?;
         res.headers_mut()
-            .typed_insert(ContentType::from(mime_guess::mime::TEXT_HTML_UTF_8));
+            .typed_insert(ContentType::from(mime_guess::mime::TEXT_PLAIN_UTF_8));
         res.headers_mut()
             .typed_insert(ContentLength(output.len() as u64));
         if !head_only {
