@@ -691,14 +691,19 @@ impl Server {
             return Ok(());
         }
         if source_entry_is_dir && copy_depth == DavDepth::Infinity {
-            let copy_tree_supported = tokio::task::spawn_blocking({
+            let copy_tree_supported = match tokio::task::spawn_blocking({
                 let path = path.to_path_buf();
                 move || collection_copy_supported(&path)
             })
             .await
-            .ok()
-            .and_then(|result| result.ok())
-            .unwrap_or(false);
+            {
+                Ok(Ok(supported)) => supported,
+                Ok(Err(err)) if err.kind() == io::ErrorKind::NotFound => {
+                    status_not_found(res);
+                    return Ok(());
+                }
+                _ => false,
+            };
             if !copy_tree_supported {
                 status_forbidden_message(
                     res,
@@ -706,14 +711,19 @@ impl Server {
                 );
                 return Ok(());
             }
-            if self.args.auth.has_rules()
-                && !self
-                    .collection_copy_allowed(path, ctx.user())
-                    .await
-                    .unwrap_or(false)
-            {
-                DufsErrorCode::Forbidden.respond(res);
-                return Ok(());
+            if self.args.auth.has_rules() {
+                let allowed = match self.collection_copy_allowed(path, ctx.user()).await {
+                    Ok(allowed) => allowed,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        status_not_found(res);
+                        return Ok(());
+                    }
+                    Err(_) => false,
+                };
+                if !allowed {
+                    DufsErrorCode::Forbidden.respond(res);
+                    return Ok(());
+                }
             }
         }
 
@@ -723,6 +733,10 @@ impl Server {
             .check_dav_preconditions(req.headers(), target, ctx.user(), res)
             .await
         {
+            return Ok(());
+        }
+        if entry_missing(path).await {
+            status_not_found(res);
             return Ok(());
         }
         ensure_path_parent(&dest.path).await?;
@@ -748,7 +762,7 @@ impl Server {
         )
         .await
         {
-            return respond_copy_error(err, res);
+            return respond_copy_entry_error(path, err, res).await;
         }
         if !failures.is_empty() {
             self.respond_copy_failures(&dest.path, &failures, res);
@@ -885,6 +899,10 @@ impl Server {
         {
             return Ok(());
         }
+        if entry_missing(path).await {
+            status_not_found(res);
+            return Ok(());
+        }
         ensure_path_parent(&dest.path).await?;
 
         // RFC 4918 §9.9.3: an existing destination is removed with Depth:
@@ -916,7 +934,11 @@ impl Server {
                     return Ok(());
                 }
                 io::ErrorKind::NotFound => {
-                    DufsErrorCode::Conflict.respond(res);
+                    if entry_missing(path).await {
+                        status_not_found(res);
+                    } else {
+                        DufsErrorCode::Conflict.respond(res);
+                    }
                     return Ok(());
                 }
                 _ => return Err(err.into()),
@@ -1067,6 +1089,21 @@ async fn copy_entry(
     }
 }
 
+async fn entry_missing(path: &Path) -> bool {
+    matches!(
+        fs::symlink_metadata(path).await,
+        Err(err) if err.kind() == io::ErrorKind::NotFound
+    )
+}
+
+async fn respond_copy_entry_error(src: &Path, err: io::Error, res: &mut Response) -> Result<()> {
+    if err.kind() == io::ErrorKind::NotFound && entry_missing(src).await {
+        status_not_found(res);
+        return Ok(());
+    }
+    respond_copy_error(err, res)
+}
+
 fn respond_copy_error(err: io::Error, res: &mut Response) -> Result<()> {
     match err.kind() {
         io::ErrorKind::AlreadyExists => DufsErrorCode::DestinationExists.respond(res),
@@ -1183,6 +1220,31 @@ mod tests {
             assert_eq!(failure.status, status, "{kind:?}");
             assert_eq!(failure.dest, Path::new("/dest"));
         }
+    }
+
+    #[tokio::test]
+    async fn copy_entry_error_maps_vanished_source_to_not_found() {
+        use assert_fs::prelude::*;
+
+        let dir = assert_fs::TempDir::new().unwrap();
+        let missing = dir.path().join("missing");
+        let mut res = Response::default();
+        respond_copy_entry_error(&missing, io::Error::from(io::ErrorKind::NotFound), &mut res)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+        let existing = dir.child("source.txt");
+        existing.write_str("x").unwrap();
+        let mut res = Response::default();
+        respond_copy_entry_error(
+            existing.path(),
+            io::Error::from(io::ErrorKind::NotFound),
+            &mut res,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
     }
 
     #[test]
