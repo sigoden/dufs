@@ -1,4 +1,5 @@
 use super::*;
+use crate::fs::{entry_identity, file_identity, EntryIdentity};
 
 impl Server {
     pub(crate) async fn handle_upload(
@@ -175,6 +176,11 @@ impl Server {
                 (file, StatusCode::NO_CONTENT)
             }
         };
+        let opened_identity = if upload_offset.is_none() {
+            file_identity(&file).await
+        } else {
+            None
+        };
         let body = body
             .take()
             .ok_or_else(|| anyhow!("request body already consumed"))?;
@@ -189,7 +195,7 @@ impl Server {
         let size = file.metadata().await.map_or(0, |v| v.len());
         if ret.is_err() {
             if upload_offset.is_none() && size < self.args.set.resumable_upload_min_size {
-                let _ = tokio::fs::remove_file(&path).await;
+                cleanup_failed_upload(path, opened_identity).await;
             }
             ret?;
         }
@@ -267,5 +273,54 @@ impl Server {
             editable: true,
         };
         self.render_edit_page(&edit_data, ctx.method, res)
+    }
+}
+
+async fn cleanup_failed_upload(path: &Path, opened_identity: Option<EntryIdentity>) {
+    let Some(opened_identity) = opened_identity else {
+        return;
+    };
+    if entry_identity(path).await.as_ref() == Some(&opened_identity) {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use assert_fs::prelude::*;
+
+    #[tokio::test]
+    async fn cleanup_failed_upload_skips_replaced_file() {
+        let dir = assert_fs::TempDir::new().unwrap();
+        let file = dir.child("upload.bin");
+        file.write_str("partial").unwrap();
+        let opened = fs::OpenOptions::new()
+            .write(true)
+            .open(file.path())
+            .await
+            .unwrap();
+        let identity = file_identity(&opened).await;
+
+        std::fs::remove_file(file.path()).unwrap();
+        std::fs::write(file.path(), "replacement").unwrap();
+        cleanup_failed_upload(file.path(), identity).await;
+        assert_eq!(std::fs::read_to_string(file.path()).unwrap(), "replacement");
+    }
+
+    #[tokio::test]
+    async fn cleanup_failed_upload_removes_the_opened_file() {
+        let dir = assert_fs::TempDir::new().unwrap();
+        let file = dir.child("upload.bin");
+        file.write_str("partial").unwrap();
+        let opened = fs::OpenOptions::new()
+            .write(true)
+            .open(file.path())
+            .await
+            .unwrap();
+        let identity = file_identity(&opened).await;
+
+        cleanup_failed_upload(file.path(), identity).await;
+        assert!(std::fs::symlink_metadata(file.path()).is_err());
     }
 }
