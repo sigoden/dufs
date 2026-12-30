@@ -42,3 +42,25 @@ fn path_prefix_propfind(
     assert!(text.contains("<D:href>/xyz/</D:href>"));
     Ok(())
 }
+
+#[rstest]
+fn path_prefix_non_ascii(
+    #[with(&["--path-prefix", "中文 目录"])] server: TestServer,
+) -> Result<(), Error> {
+    let prefix = utils::encode_uri("中文 目录");
+    let resp = fetch!(b"GET", format!("{}{prefix}/", server.url())).send()?;
+    assert_resp_paths!(resp);
+
+    let resp = fetch!(b"GET", format!("{}{prefix}/test.txt", server.url())).send()?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text()?, "This is test.txt");
+
+    let version = env!("CARGO_PKG_VERSION");
+    let resp = fetch!(
+        b"GET",
+        format!("{}{prefix}/__dufs_v{version}__/index.css", server.url())
+    )
+    .send()?;
+    assert_eq!(resp.status(), 200);
+    Ok(())
+}

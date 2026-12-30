@@ -1021,4 +1021,39 @@ mod tests {
         headers.insert(EXPECT, HeaderValue::from_bytes(&[0xff]).unwrap());
         assert_eq!(parse_expect(&headers), (false, true));
     }
+
+    #[test]
+    fn request_declares_body_detects_chunked_and_positive_content_length() {
+        let mut headers = HeaderMap::new();
+        assert!(!request_declares_body(&headers));
+
+        headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+        assert!(request_declares_body(&headers));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+        assert!(!request_declares_body(&headers));
+
+        headers.append(CONTENT_LENGTH, HeaderValue::from_static("5"));
+        assert!(request_declares_body(&headers));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_LENGTH, HeaderValue::from_bytes(&[0xff]).unwrap());
+        assert!(!request_declares_body(&headers));
+    }
+
+    #[test]
+    fn respond_dav_body_error_sets_status_and_connection_close() {
+        assert_eq!(DAV_XML_BODY_LIMIT, 1024 * 1024);
+
+        let mut res = Response::default();
+        respond_dav_body_error(&mut res, DavBodyError::TooLarge);
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(res.headers()[CONNECTION], "close");
+
+        let mut res = Response::default();
+        respond_dav_body_error(&mut res, DavBodyError::Read(anyhow!("broken stream")));
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(res.headers()[CONNECTION], "close");
+    }
 }

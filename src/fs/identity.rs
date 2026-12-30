@@ -472,4 +472,50 @@ mod tests {
                 .await
         );
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_move_would_loop_bounds_expansions_and_stops_at_non_dir() {
+        use assert_fs::prelude::*;
+        use std::os::unix::fs::symlink;
+
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("dest.txt").write_str("data").unwrap();
+        dir.child("other.txt").write_str("data").unwrap();
+        let root = dir.path();
+        let dest = root.join("dest.txt");
+        let link = root.join("link");
+
+        // A chain longer than MAX_SYMLINK_EXPANSIONS must terminate conservatively.
+        for i in 0..45 {
+            let target = if i == 44 {
+                "other.txt".to_string()
+            } else {
+                format!("s{}", i + 1)
+            };
+            symlink(target, root.join(format!("s{i}"))).unwrap();
+        }
+        symlink("s0", &link).unwrap();
+        assert!(symlink_move_would_loop(&link, &dest).await);
+
+        // Traversing through a regular file with pending components cannot loop.
+        std::fs::remove_file(&link).unwrap();
+        symlink("other.txt/child", &link).unwrap();
+        assert!(!symlink_move_would_loop(&link, &dest).await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dest_parent_in_dir_fails_closed_on_dangling_ancestor() {
+        use assert_fs::prelude::*;
+        use std::os::unix::fs::symlink;
+
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("src").create_dir_all().unwrap();
+        symlink("missing-target", dir.path().join("dangling")).unwrap();
+        let root = tokio::fs::canonicalize(dir.path()).await.unwrap();
+        assert!(
+            !dest_parent_in_dir(&root.join("dangling/child/file.txt"), &root.join("src")).await
+        );
+    }
 }

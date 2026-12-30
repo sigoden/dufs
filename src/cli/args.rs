@@ -478,4 +478,84 @@ mod tests {
         let message = format!("{err:#}");
         assert!(message.contains("external-symlinks"), "{message}");
     }
+
+    #[test]
+    fn test_cli_config_and_path_errors() {
+        let tmpdir = assert_fs::TempDir::new().unwrap();
+        let missing = tmpdir.child("missing.yaml");
+        let bad = tmpdir.child("bad.yaml");
+        bad.write_str("bind: [unclosed\n").unwrap();
+        let no_index = tmpdir.child("assets");
+        no_index.create_dir_all().unwrap();
+        let missing_path = tmpdir.child("no-such-path");
+
+        for (args, expected) in [
+            (
+                vec!["", "-c", &missing.to_string_lossy()],
+                "Failed to read config at",
+            ),
+            (
+                vec!["", "-c", &bad.to_string_lossy()],
+                "Failed to load config at",
+            ),
+            (vec!["", &missing_path.to_string_lossy()], "doesn't exist"),
+            (
+                vec![
+                    "",
+                    &tmpdir.to_string_lossy(),
+                    "--assets",
+                    &no_index.to_string_lossy(),
+                ],
+                "doesn't contains index.html",
+            ),
+        ] {
+            let matches = build_cli().try_get_matches_from(&args).unwrap();
+            let err = Args::parse(matches).unwrap_err().to_string();
+            assert!(err.contains(expected), "expected `{expected}` in `{err}`");
+        }
+    }
+
+    #[test]
+    fn test_tls_arg_pairing_and_yaml_upload_concurrency_zero() {
+        #[cfg(feature = "tls")]
+        for (args, expected) in [
+            (
+                vec!["", "--tls-cert", "tests/data/cert.pem"],
+                "No tls-key set",
+            ),
+            (
+                vec!["", "--tls-key", "tests/data/key_pkcs8.pem"],
+                "No tls-cert set",
+            ),
+        ] {
+            let matches = build_cli().try_get_matches_from(&args).unwrap();
+            let err = Args::parse(matches).unwrap_err().to_string();
+            assert!(err.contains(expected), "expected `{expected}` in `{err}`");
+        }
+
+        let tmpdir = assert_fs::TempDir::new().unwrap();
+        let config_file = tmpdir.child("config.yaml");
+        config_file
+            .write_str("set:\n  upload-concurrency: 0\n")
+            .unwrap();
+        let matches = build_cli()
+            .try_get_matches_from(vec!["", "-c", &config_file.to_string_lossy()])
+            .unwrap();
+        let err = Args::parse(matches).unwrap_err().to_string();
+        assert!(err.contains("Invalid upload-concurrency `0`"), "{err}");
+    }
+
+    #[test]
+    fn test_uri_prefix_encoding() {
+        let matches = build_cli().try_get_matches_from(vec![""]).unwrap();
+        assert_eq!(Args::parse(matches).unwrap().uri_prefix, "/");
+
+        let matches = build_cli()
+            .try_get_matches_from(vec!["", "--path-prefix", " 中文/a b "])
+            .unwrap();
+        assert_eq!(
+            Args::parse(matches).unwrap().uri_prefix,
+            "/%20%E4%B8%AD%E6%96%87/a%20b%20/"
+        );
+    }
 }

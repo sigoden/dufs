@@ -273,6 +273,28 @@ fn copy_directory_symlink_source(#[with(&["-A"])] server: TestServer) -> Result<
 }
 
 #[rstest]
+fn copy_directory_into_itself(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    let resp = fetch!(b"COPY", format!("{}dir1", server.url()))
+        .header("Destination", format!("{}dir1/nested", server.url()))
+        .send()?;
+    assert_eq!(resp.status(), 409);
+    assert_eq!(utils::error_code(&resp), Some("conflict"));
+    assert!(server.path().join("dir1/index.html").is_file());
+    assert!(!server.path().join("dir1/nested").exists());
+
+    std::fs::create_dir(server.path().join("dir1/nested"))?;
+    std::fs::write(server.path().join("dir1/nested/keep.txt"), "keep")?;
+    let resp = fetch!(b"COPY", format!("{}dir1/nested", server.url()))
+        .header("Destination", format!("{}dir1", server.url()))
+        .header("Overwrite", "T")
+        .send()?;
+    assert_eq!(resp.status(), 409);
+    assert_eq!(utils::error_code(&resp), Some("conflict"));
+    assert!(server.path().join("dir1/nested/keep.txt").is_file());
+    Ok(())
+}
+
+#[rstest]
 fn move_directory_into_itself(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     let resp = fetch!(b"MOVE", format!("{}dir1", server.url()))
         .header("Destination", format!("{}dir1/nested", server.url()))

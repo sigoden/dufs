@@ -1087,3 +1087,77 @@ async fn remove_fs_entry(path: &Path) -> io::Result<()> {
         fs::remove_file(path).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dav_depth_rejects_multiple_and_non_utf8_headers() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(DavDepth::parse_propfind(&headers), Some(DavDepth::One));
+        assert_eq!(DavDepth::parse_copy(&headers), Some(DavDepth::Infinity));
+
+        headers.insert("depth", HeaderValue::from_static("0"));
+        assert_eq!(DavDepth::parse_propfind(&headers), Some(DavDepth::Zero));
+
+        headers.append("depth", HeaderValue::from_static("1"));
+        assert_eq!(DavDepth::parse_propfind(&headers), None);
+
+        let mut headers = HeaderMap::new();
+        headers.insert("depth", HeaderValue::from_bytes(&[0xff]).unwrap());
+        assert_eq!(DavDepth::parse_copy(&headers), None);
+    }
+
+    #[test]
+    fn copy_failure_maps_io_errors_to_status() {
+        for (kind, status) in [
+            (
+                io::ErrorKind::AlreadyExists,
+                StatusCode::PRECONDITION_FAILED,
+            ),
+            (io::ErrorKind::NotFound, StatusCode::CONFLICT),
+            (io::ErrorKind::PermissionDenied, StatusCode::FORBIDDEN),
+            (io::ErrorKind::IsADirectory, StatusCode::BAD_REQUEST),
+            (io::ErrorKind::NotADirectory, StatusCode::BAD_REQUEST),
+            (io::ErrorKind::InvalidInput, StatusCode::BAD_REQUEST),
+            (io::ErrorKind::Other, StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            let failure = CopyFailure::from_io(Path::new("/dest"), io::Error::new(kind, "test"));
+            assert_eq!(failure.status, status, "{kind:?}");
+            assert_eq!(failure.dest, Path::new("/dest"));
+        }
+    }
+
+    #[test]
+    fn dav_xml_parsers_reject_structural_edge_cases() {
+        for body in [
+            r#"<D:propfind xmlns:D="DAV:"><D:include><D:getetag/></D:include></D:propfind>"#,
+            r#"<D:propfind xmlns:D="DAV:"><D:prop><D:getetag><D:nested/></D:getetag></D:prop></D:propfind>"#,
+            r#"<D:propfind xmlns:D="DAV:"><D:allprop/><D:prop/></D:propfind>"#,
+            r#"<D:propfind xmlns:D="DAV:"><D:allprop/><D:include>text<D:getetag/></D:include></D:propfind>"#,
+        ] {
+            assert!(
+                matches!(
+                    parse_propfind_body(body.as_bytes()),
+                    Err(PropfindBodyError::Invalid)
+                ),
+                "expected invalid PROPFIND: {body}"
+            );
+        }
+        assert!(parse_propfind_body(
+            br#"<D:propfind xmlns:D="DAV:"><D:allprop/><D:include><D:getetag/></D:include></D:propfind>"#
+        )
+        .is_ok());
+
+        for body in [
+            r#"<D:propertyupdate xmlns:D="DAV:"><D:remove><D:prop><D:x><D:nested/></D:x></D:prop></D:remove></D:propertyupdate>"#,
+            r#"<D:propertyupdate xmlns:D="DAV:"><D:set><D:prop/></D:set><D:set><D:prop/></D:set></D:propertyupdate>"#,
+        ] {
+            assert!(
+                parse_proppatch_body(body.as_bytes()).is_err(),
+                "expected invalid PROPPATCH: {body}"
+            );
+        }
+    }
+}

@@ -604,6 +604,8 @@ pub(crate) fn split_rules(rules: &[&str]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use assert_fs::prelude::*;
 
     #[test]
     fn test_split_account_paths() {
@@ -878,5 +880,105 @@ mod tests {
             auth.target_has_restricted_descendant(Some("alice"), "public/link", &root)
                 .await
         );
+    }
+
+    #[test]
+    fn test_reject_invalid_rule_syntax_and_duplicate_anonymous() {
+        for rules in [
+            vec!["@/", "@/"],
+            vec!["user:pass@/:rw", "@/", "@/:ro"],
+            vec![":pass@/:rw"],
+            vec!["user:@/:rw"],
+            vec!["user:pass@/:rwx"],
+            vec!["user:pass@/:rw,/:ro"],
+        ] {
+            assert!(AccessControl::new(&rules).is_err(), "{rules:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn guard_propagates_stale_digest_nonce() {
+        use crate::auth::test_util::*;
+        let mut auth = AccessControl::new(&["user:pass@/:rw"]).unwrap();
+        auth.nonce_secret = test_nonce_secret();
+        let nonce = nonce_with_offset(DEFAULT_DIGEST_AUTH_TIMEOUT.as_secs() as u32 + 60);
+        let authorization = digest_authorization("user", "pass", &nonce, "/index.html", "00000001");
+        let outcome = auth
+            .guard(&GuardRequest {
+                path: "index.html",
+                method: &Method::GET,
+                request_target: "/index.html",
+                authorization: Some(&authorization),
+                token: None,
+                root: Path::new("."),
+                digest_auth_timeout: DEFAULT_DIGEST_AUTH_TIMEOUT,
+            })
+            .await;
+        assert!(matches!(
+            outcome,
+            GuardOutcome::Unauthorized { stale: true }
+        ));
+    }
+
+    #[tokio::test]
+    async fn verify_token_rejects_malformed_and_removed_user() {
+        let mut auth = AccessControl::new(&["user:pass@/:rw"]).unwrap();
+        auth.set_tokengen_secret("instance-secret").unwrap();
+        let token = auth
+            .generate_token("index.html", "user", Duration::from_secs(60))
+            .unwrap();
+        assert!(auth.verify_token("deadbeef", "index.html").is_err());
+        assert!(auth
+            .verify_token(&token.replace('a', "z"), "index.html")
+            .is_err());
+
+        let mut changed = AccessControl::new(&["other:pass@/:rw"]).unwrap();
+        changed.set_tokengen_secret("instance-secret").unwrap();
+        assert!(changed.verify_token(&token, "index.html").is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn guard_denies_unresolved_symlink_target() {
+        let dir = assert_fs::TempDir::new().unwrap();
+        std::os::unix::fs::symlink("loop", dir.path().join("loop")).unwrap();
+        let root = tokio::fs::canonicalize(dir.path()).await.unwrap();
+        let auth = AccessControl::new(&["user:pass@/:rw"]).unwrap();
+        assert!(
+            !auth
+                .can_access(Some("user"), "loop", &Method::GET, &root)
+                .await
+        );
+        assert!(
+            !auth
+                .can_access(Some("user"), "loop", &Method::DELETE, &root)
+                .await
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn guard_token_denies_unresolved_symlink_target() {
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("public").create_dir_all().unwrap();
+        std::os::unix::fs::symlink("loop", dir.path().join("public/loop")).unwrap();
+        let root = tokio::fs::canonicalize(dir.path()).await.unwrap();
+        let mut auth = AccessControl::new(&["user:pass@/public:rw"]).unwrap();
+        auth.set_tokengen_secret("instance-secret").unwrap();
+        let token = auth
+            .generate_token("public/loop", "user", Duration::from_secs(60))
+            .unwrap();
+        let outcome = auth
+            .guard(&GuardRequest {
+                path: "public/loop",
+                method: &Method::GET,
+                request_target: "/public/loop",
+                authorization: None,
+                token: Some(&token),
+                root: &root,
+                digest_auth_timeout: DEFAULT_DIGEST_AUTH_TIMEOUT,
+            })
+            .await;
+        assert!(matches!(outcome, GuardOutcome::Forbidden));
     }
 }
