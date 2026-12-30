@@ -285,7 +285,7 @@ Use a long random secret and do not reuse it across environments. Because a nonc
 
 #### Share Token
 
-Create a share token for a file with `?tokengen` to allow temporary access to that file without credentials:
+Create a share token with `?tokengen` to allow temporary, credential-free `GET`/`HEAD` access to a path (useful for browser downloads or clients that do not send `Authorization`):
 
 ```sh
 # Generate a token (requires authentication)
@@ -293,9 +293,13 @@ TOKEN=$(curl -sS -u admin:admin 'http://127.0.0.1:5000/file.txt?tokengen')
 
 # Access the file with the token, no credentials required
 curl "http://127.0.0.1:5000/file.txt?token=$TOKEN"
+
+# Download a directory as a ZIP archive with the token
+TOKEN=$(curl -sS -u admin:admin 'http://127.0.0.1:5000/dir/?tokengen')
+curl -o dir.zip "http://127.0.0.1:5000/dir/?token=$TOKEN&zip"
 ```
 
-- **Scope**: valid only for GET/HEAD requests to that exact path; cannot create new tokens.
+- **Scope**: signed for one exact request path and accepted only for `GET`/`HEAD`; it cannot be used for another path, for write methods, or to create new tokens.
 - **Derivation**:
   ```text
   secret_hash = SHA-256("dufs-tokengen-secret-v1\0" + secret)

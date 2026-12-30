@@ -1,7 +1,7 @@
 mod fixtures;
 mod utils;
 
-use fixtures::{server, Error, TestServer, BIN_FILE};
+use fixtures::{server, Error, TestServer, BIN_FILE, SPECIAL_CHARS_FILE};
 use rstest::rstest;
 use serde_json::Value;
 use utils::retrieve_edit_file;
@@ -351,8 +351,10 @@ fn get_dir_zip_preserves_names(
 #[case::allow_search(server(&["--allow-search"]), "test.html")]
 #[case::allow_all(server(&["-A"]), "test.html")]
 #[case::allow_all_bin_file(server(&["-A"]), BIN_FILE)]
+#[case::allow_all_special_chars_file(server(&["-A"]), SPECIAL_CHARS_FILE)]
 fn get_dir_search(#[case] server: TestServer, #[case] query: &str) -> Result<(), Error> {
-    let resp = reqwest::blocking::get(format!("{}?q={query}", server.url()))?;
+    let resp =
+        reqwest::blocking::get(format!("{}?q={}", server.url(), urlencoding::encode(query)))?;
     assert_eq!(resp.status(), 200);
     let mut paths = utils::retrieve_index_paths(&resp.text()?);
     paths.sort();
@@ -523,13 +525,23 @@ fn get_file_404(server: TestServer) -> Result<(), Error> {
 }
 
 #[rstest]
-fn get_file_emoji_path(server: TestServer) -> Result<(), Error> {
-    let resp = reqwest::blocking::get(format!("{}{BIN_FILE}", server.url()))?;
+fn get_file_content_disposition_non_ascii_and_reserved_chars(
+    server: TestServer,
+) -> Result<(), Error> {
+    let resp = reqwest::blocking::get(format!(
+        "{}{}",
+        server.url(),
+        utils::encode_uri(SPECIAL_CHARS_FILE)
+    ))?;
     assert_eq!(resp.status(), 200);
-    assert_eq!(
-        resp.headers().get("content-disposition").unwrap(),
-        "inline; filename=\"😀.bin\"; filename*=UTF-8''%F0%9F%98%80.bin"
+    let disposition = resp.headers().get("content-disposition").unwrap();
+    let expected = format!(
+        "inline; filename=\"{}\"; filename*=UTF-8''{}",
+        SPECIAL_CHARS_FILE,
+        utils::encode_uri(SPECIAL_CHARS_FILE)
     );
+    assert_eq!(disposition, expected.as_str());
+    assert_eq!(resp.text()?, SPECIAL_CHARS_FILE);
     Ok(())
 }
 
@@ -570,6 +582,7 @@ fn get_file_content_disposition_escapes_quotes(server: TestServer) -> Result<(),
 #[rstest]
 #[case(&[] as &[&str], "index.html", true)]
 #[case(&[], BIN_FILE, false)]
+#[case(&[], SPECIAL_CHARS_FILE, true)]
 #[case(&["--set", "edit-max-size=10b"], "index.html", false)]
 fn get_file_edit(
     #[case] args: &[&str],
@@ -577,7 +590,11 @@ fn get_file_edit(
     #[case] editable: bool,
 ) -> Result<(), Error> {
     let server = server(args);
-    let resp = fetch!(b"GET", format!("{}{file}?edit", server.url())).send()?;
+    let resp = fetch!(
+        b"GET",
+        format!("{}{}?edit", server.url(), utils::encode_uri(file))
+    )
+    .send()?;
     assert_eq!(resp.status(), 200);
     let body = resp.text()?;
     assert_eq!(retrieve_edit_file(&body), Some(editable));

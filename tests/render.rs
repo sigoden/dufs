@@ -1,7 +1,7 @@
 mod fixtures;
 mod utils;
 
-use fixtures::{server, Error, TestServer, BIN_FILE, DIR_NO_FOUND, DIR_NO_INDEX, FILES};
+use fixtures::{server, Error, TestServer, DIR_NO_FOUND, DIR_NO_INDEX, FILES, SPECIAL_CHARS_FILE};
 use rstest::rstest;
 
 #[rstest]
@@ -66,12 +66,17 @@ fn render_try_index3(
 #[case(server(&["--render-try-index"] as &[&str]), false)]
 #[case(server(&["--render-try-index", "--allow-search"] as &[&str]), true)]
 fn render_try_index4(#[case] server: TestServer, #[case] searched: bool) -> Result<(), Error> {
-    let resp = reqwest::blocking::get(format!("{}{}?q={}", server.url(), DIR_NO_INDEX, BIN_FILE))?;
+    let resp = reqwest::blocking::get(format!(
+        "{}{}?q={}",
+        server.url(),
+        DIR_NO_INDEX,
+        urlencoding::encode(SPECIAL_CHARS_FILE)
+    ))?;
     assert_eq!(resp.status(), 200);
     let mut paths = utils::retrieve_index_paths(&resp.text()?);
     paths.sort();
     if searched {
-        assert_eq!(paths, vec![BIN_FILE.to_string()]);
+        assert_eq!(paths, vec![SPECIAL_CHARS_FILE.to_string()]);
     } else {
         let mut expected: Vec<String> = FILES
             .iter()

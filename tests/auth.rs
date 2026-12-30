@@ -1031,11 +1031,39 @@ fn token_auth(#[with(&["-a", "user:pass@/"])] server: TestServer) -> Result<(), 
     let url = format!("{}index.html?token={token}", server.url());
     let resp = fetch!(b"GET", &url).send()?;
     assert_eq!(resp.status(), 200);
-    let content_length = resp.headers().get("content-length");
+    let content_length = resp.headers().get("content-length").cloned();
     assert!(content_length.is_some());
+    assert_eq!(resp.text()?, "This is index.html");
     let head = fetch!(b"HEAD", &url).send()?;
     assert_eq!(head.status(), 200);
-    assert_eq!(head.headers().get("content-length"), content_length);
+    assert_eq!(
+        head.headers().get("content-length"),
+        content_length.as_ref()
+    );
+    Ok(())
+}
+
+#[rstest]
+fn token_auth_zip_dir(
+    #[with(&["-A", "-a", "user:pass@/"])] server: TestServer,
+) -> Result<(), Error> {
+    let url = server.url();
+    let token = fetch!(b"GET", &format!("{url}?tokengen"))
+        .basic_auth("user", Some("pass"))
+        .send()?
+        .text()?;
+    let resp = fetch!(b"GET", &format!("{url}?token={token}&zip")).send()?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("content-type").unwrap(),
+        "application/zip"
+    );
+    let entries = utils::read_zip_entries(&resp.bytes()?)?;
+    assert_eq!(
+        entries.get("index.html").map(Vec::as_slice),
+        Some(b"This is index.html".as_slice())
+    );
+    assert!(entries.contains_key("test.txt"));
     Ok(())
 }
 
