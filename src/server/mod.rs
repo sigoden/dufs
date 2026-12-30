@@ -688,7 +688,7 @@ impl Server {
                             }
                             self.handle_upload(
                                 path,
-                                Some(offset),
+                                Some((offset, offset == size)),
                                 headers,
                                 ctx.user(),
                                 body,

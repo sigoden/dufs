@@ -7,7 +7,7 @@ impl Server {
     pub(crate) async fn handle_upload(
         &self,
         path: &Path,
-        upload_offset: Option<u64>,
+        upload_offset: Option<(u64, bool)>,
         headers: &HeaderMap<HeaderValue>,
         user: Option<&str>,
         body: &mut Option<Incoming>,
@@ -28,7 +28,7 @@ impl Server {
     async fn handle_upload_inner(
         &self,
         path: &Path,
-        upload_offset: Option<u64>,
+        upload_offset: Option<(u64, bool)>,
         headers: &HeaderMap<HeaderValue>,
         user: Option<&str>,
         body: &mut Option<Incoming>,
@@ -172,85 +172,14 @@ impl Server {
                     },
                 )
             }
-            Some(_) => {
-                let mut opened = None;
-                for attempt in 0..MAX_UPLOAD_OPEN_ATTEMPTS {
-                    let mut file = match fs::OpenOptions::new().write(true).open(path).await {
-                        Ok(file) => file,
-                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                            status_not_found(res);
-                            return Ok(());
-                        }
-                        Err(err) => return Err(err.into()),
-                    };
-                    let meta = file.metadata().await?;
-                    let current_size = meta.len();
-                    let offset = match parse_upload_offset(headers, current_size) {
-                        Ok(Some(offset)) => offset,
-                        Ok(None) => {
-                            DufsErrorCode::MissingUploadOffset.respond(res);
-                            return Ok(());
-                        }
-                        Err(err) => {
-                            DufsErrorCode::InvalidUploadOffset
-                                .respond_with(&mut *res, &err.to_string());
-                            return Ok(());
-                        }
-                    };
-                    if offset < current_size && !self.args.allow_delete {
-                        DufsErrorCode::DeleteDisabled.respond(res);
-                        return Ok(());
-                    }
-                    if !self
-                        .check_dav_preconditions(
-                            headers,
-                            PreconditionTarget {
-                                meta: Some(&meta),
-                                exists: true,
-                            },
-                            user,
-                            res,
-                        )
-                        .await
-                    {
-                        return Ok(());
-                    }
-                    if offset == current_size {
-                        let append_file = match fs::OpenOptions::new().append(true).open(path).await
-                        {
-                            Ok(file) => file,
-                            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                                if attempt + 1 < MAX_UPLOAD_OPEN_ATTEMPTS {
-                                    continue;
-                                }
-                                status_not_found(res);
-                                return Ok(());
-                            }
-                            Err(err) => return Err(err.into()),
-                        };
-                        let original_id = file_identity(&file).await;
-                        let append_id = file_identity(&append_file).await;
-                        if let (Some(original_id), Some(append_id)) = (&original_id, &append_id) {
-                            if original_id != append_id {
-                                if attempt + 1 < MAX_UPLOAD_OPEN_ATTEMPTS {
-                                    continue;
-                                }
-                                DufsErrorCode::Conflict.respond(res);
-                                return Ok(());
-                            }
-                        }
-                        opened = Some((append_file, StatusCode::NO_CONTENT));
-                    } else {
-                        file.seek(SeekFrom::Start(offset)).await?;
-                        opened = Some((file, StatusCode::NO_CONTENT));
-                    }
-                    break;
-                }
-                let Some(opened) = opened else {
-                    DufsErrorCode::Conflict.respond(res);
+            Some((offset, append)) => {
+                let Some(file) = self
+                    .open_patch_target(path, offset, append, headers, user, res)
+                    .await?
+                else {
                     return Ok(());
                 };
-                opened
+                (file, StatusCode::NO_CONTENT)
             }
         };
         let opened_identity = if upload_offset.is_none() {
@@ -280,6 +209,49 @@ impl Server {
         *res.status_mut() = status;
 
         Ok(())
+    }
+
+    async fn open_patch_target(
+        &self,
+        path: &Path,
+        offset: u64,
+        append: bool,
+        headers: &HeaderMap<HeaderValue>,
+        user: Option<&str>,
+        res: &mut Response,
+    ) -> Result<Option<fs::File>> {
+        let opened = if append {
+            fs::OpenOptions::new().append(true).open(path).await
+        } else {
+            fs::OpenOptions::new().write(true).open(path).await
+        };
+        let mut file = match opened {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                status_not_found(res);
+                return Ok(None);
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let meta = file.metadata().await?;
+        if !self
+            .check_dav_preconditions(
+                headers,
+                PreconditionTarget {
+                    meta: Some(&meta),
+                    exists: true,
+                },
+                user,
+                res,
+            )
+            .await
+        {
+            return Ok(None);
+        }
+        if !append {
+            file.seek(SeekFrom::Start(offset)).await?;
+        }
+        Ok(Some(file))
     }
 
     pub(crate) async fn handle_edit_file(
@@ -380,6 +352,53 @@ async fn cleanup_failed_upload(path: &Path, opened_identity: Option<EntryIdentit
 mod tests {
     use super::*;
     use assert_fs::prelude::*;
+
+    #[tokio::test]
+    async fn open_patch_target_uses_planned_offset_without_reparsing() {
+        use std::io::Write;
+
+        let dir = assert_fs::TempDir::new().unwrap();
+        let root = tokio::fs::canonicalize(dir.path()).await.unwrap();
+        let path = root.join("upload.bin");
+        std::fs::write(&path, b"abcdXXXX").unwrap();
+        let server = Server::init(
+            Args {
+                serve_path: root,
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(true)),
+        )
+        .unwrap();
+
+        // The request was planned when the file was 4 bytes (`bytes=4-`),
+        // but it has since grown to 8 bytes. It must still append at EOF.
+        let mut headers = HeaderMap::new();
+        headers.insert("x-update-range", HeaderValue::from_static("bytes=4-"));
+        let mut res = Response::default();
+        let file = server
+            .open_patch_target(&path, 4, true, &headers, None, &mut res)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut file = file.into_std().await;
+        file.write_all(b"ZZ").unwrap();
+        drop(file);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "abcdXXXXZZ");
+
+        // A suffix range planned at offset 2 must keep that offset even
+        // after the file grew.
+        headers.insert("x-update-range", HeaderValue::from_static("bytes=-2"));
+        let mut res = Response::default();
+        let file = server
+            .open_patch_target(&path, 2, false, &headers, None, &mut res)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut file = file.into_std().await;
+        file.write_all(b"YY").unwrap();
+        drop(file);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "abYYXXXXZZ");
+    }
 
     #[tokio::test]
     async fn cleanup_failed_upload_skips_replaced_file() {
