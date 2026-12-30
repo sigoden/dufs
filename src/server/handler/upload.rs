@@ -35,7 +35,7 @@ impl Server {
         res: &mut Response,
     ) -> Result<()> {
         ensure_path_parent(path).await?;
-        let (mut file, status) = match upload_offset {
+        let (mut file, status, cleanup_path, opened_identity) = match upload_offset {
             None => {
                 // RFC 9110 §9.3.4: 201 only when creating a new resource;
                 // overwriting an existing representation is 204. Follow
@@ -180,6 +180,8 @@ impl Server {
                     } else {
                         StatusCode::CREATED
                     },
+                    Some(cleanup_path),
+                    opened_identity,
                 )
             }
             Some((offset, append)) => {
@@ -189,13 +191,8 @@ impl Server {
                 else {
                     return Ok(());
                 };
-                (file, StatusCode::NO_CONTENT)
+                (file, StatusCode::NO_CONTENT, None, None)
             }
-        };
-        let opened_identity = if upload_offset.is_none() {
-            file_identity(&file).await
-        } else {
-            None
         };
         let body = body
             .take()
@@ -210,8 +207,10 @@ impl Server {
         let ret = io::copy(&mut body_reader, &mut file).await;
         let size = file.metadata().await.map_or(0, |v| v.len());
         if ret.is_err() {
-            if upload_offset.is_none() && size < self.args.set.resumable_upload_min_size {
-                cleanup_failed_upload(path, opened_identity).await;
+            if let Some(cleanup_path) = cleanup_path.as_deref() {
+                if size < self.args.set.resumable_upload_min_size {
+                    cleanup_failed_upload(cleanup_path, opened_identity).await;
+                }
             }
             ret?;
         }
@@ -478,6 +477,26 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::PRECONDITION_FAILED);
         assert!(std::fs::symlink_metadata(&path).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cleanup_failed_upload_removes_created_dangling_target() {
+        let dir = assert_fs::TempDir::new().unwrap();
+        let target = dir.path().join("target.bin");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink("target.bin", &link).unwrap();
+        let opened = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .await
+            .unwrap();
+        let identity = file_identity(&opened).await;
+
+        cleanup_failed_upload(&target, identity).await;
+        assert!(std::fs::symlink_metadata(&target).is_err());
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
     }
 
     #[tokio::test]
