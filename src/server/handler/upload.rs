@@ -43,7 +43,7 @@ impl Server {
                 // dangling symlink still counts as creating a resource, but
                 // defer truncation until after preconditions are rechecked on
                 // the opened handle.
-                let (mut file, existed) = if self.args.allow_delete {
+                let (mut file, existed, cleanup_path) = if self.args.allow_delete {
                     let mut opened = None;
                     for attempt in 0..MAX_UPLOAD_OPEN_ATTEMPTS {
                         match fs::OpenOptions::new()
@@ -53,13 +53,13 @@ impl Server {
                             .await
                         {
                             Ok(file) => {
-                                opened = Some((file, false));
+                                opened = Some((file, false, path.to_path_buf()));
                                 break;
                             }
                             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                                 match fs::OpenOptions::new().write(true).open(path).await {
                                     Ok(file) => {
-                                        opened = Some((file, true));
+                                        opened = Some((file, true, path.to_path_buf()));
                                         break;
                                     }
                                     Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -86,7 +86,7 @@ impl Server {
                                             .await
                                         {
                                             Ok(file) => {
-                                                opened = Some((file, false));
+                                                opened = Some((file, false, target));
                                                 break;
                                             }
                                             Err(err)
@@ -119,7 +119,7 @@ impl Server {
                         .open(path)
                         .await
                     {
-                        Ok(file) => (file, false),
+                        Ok(file) => (file, false, path.to_path_buf()),
                         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                             let meta = fs::metadata(path).await.ok();
                             let exists = meta.is_some();
@@ -144,6 +144,7 @@ impl Server {
                     }
                 };
                 let meta = file.metadata().await?;
+                let opened_identity = file_identity(&file).await;
                 let condition_meta = existed.then_some(&meta);
                 if !self
                     .check_dav_preconditions(
@@ -157,6 +158,15 @@ impl Server {
                     )
                     .await
                 {
+                    if !existed {
+                        cleanup_created_empty_upload(
+                            &cleanup_path,
+                            &file,
+                            &meta,
+                            opened_identity.as_ref(),
+                        )
+                        .await;
+                    }
                     return Ok(());
                 }
                 if existed {
@@ -348,10 +358,48 @@ async fn cleanup_failed_upload(path: &Path, opened_identity: Option<EntryIdentit
     }
 }
 
+async fn cleanup_created_empty_upload(
+    path: &Path,
+    file: &fs::File,
+    initial_meta: &Metadata,
+    opened_identity: Option<&EntryIdentity>,
+) {
+    let Some(opened_identity) = opened_identity else {
+        return;
+    };
+    let Ok(current_meta) = file.metadata().await else {
+        return;
+    };
+    if current_meta.len() != 0 || current_meta.modified().ok() != initial_meta.modified().ok() {
+        return;
+    }
+    if entry_identity(path).await.as_ref() == Some(opened_identity) {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use assert_fs::prelude::*;
+
+    #[tokio::test]
+    async fn cleanup_failed_upload_skips_replaced_file() {
+        let dir = assert_fs::TempDir::new().unwrap();
+        let file = dir.child("upload.bin");
+        file.write_str("partial").unwrap();
+        let opened = fs::OpenOptions::new()
+            .write(true)
+            .open(file.path())
+            .await
+            .unwrap();
+        let identity = file_identity(&opened).await;
+
+        std::fs::remove_file(file.path()).unwrap();
+        std::fs::write(file.path(), "replacement").unwrap();
+        cleanup_failed_upload(file.path(), identity).await;
+        assert_eq!(std::fs::read_to_string(file.path()).unwrap(), "replacement");
+    }
 
     #[tokio::test]
     async fn open_patch_target_uses_planned_offset_without_reparsing() {
@@ -401,21 +449,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cleanup_failed_upload_skips_replaced_file() {
+    async fn put_precondition_failure_cleans_created_empty_file() {
         let dir = assert_fs::TempDir::new().unwrap();
-        let file = dir.child("upload.bin");
-        file.write_str("partial").unwrap();
-        let opened = fs::OpenOptions::new()
-            .write(true)
-            .open(file.path())
+        let root = tokio::fs::canonicalize(dir.path()).await.unwrap();
+        let path = root.join("upload.txt");
+        std::fs::write(&path, b"old").unwrap();
+        let server = Server::init(
+            Args {
+                serve_path: root,
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(true)),
+        )
+        .unwrap();
+        let old_meta = std::fs::metadata(&path).unwrap();
+        let etag = etag_from_metadata(&old_meta).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("if-match", HeaderValue::from_str(&etag).unwrap());
+        // Simulate another request deleting the file after the initial
+        // precondition check in the router.
+        std::fs::remove_file(&path).unwrap();
+
+        let mut body = None;
+        let mut res = Response::default();
+        server
+            .handle_upload(&path, None, &headers, None, &mut body, &mut res)
             .await
             .unwrap();
-        let identity = file_identity(&opened).await;
-
-        std::fs::remove_file(file.path()).unwrap();
-        std::fs::write(file.path(), "replacement").unwrap();
-        cleanup_failed_upload(file.path(), identity).await;
-        assert_eq!(std::fs::read_to_string(file.path()).unwrap(), "replacement");
+        assert_eq!(res.status(), StatusCode::PRECONDITION_FAILED);
+        assert!(std::fs::symlink_metadata(&path).is_err());
     }
 
     #[tokio::test]
