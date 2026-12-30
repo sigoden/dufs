@@ -359,8 +359,15 @@ async fn cleanup_failed_upload(path: &Path, opened_identity: Option<EntryIdentit
     let Some(opened_identity) = opened_identity else {
         return;
     };
-    if entry_identity(path).await.as_ref() == Some(&opened_identity) {
-        let _ = tokio::fs::remove_file(path).await;
+    // Resolve the real target so a failed overwrite through an existing
+    // symlink compares and removes the opened target file instead of the
+    // symlink entry.
+    let target = match fs::canonicalize(path).await {
+        Ok(target) => target,
+        Err(_) => path.to_path_buf(),
+    };
+    if entry_identity(&target).await.as_ref() == Some(&opened_identity) {
+        let _ = tokio::fs::remove_file(&target).await;
     }
 }
 
@@ -509,6 +516,26 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::PRECONDITION_FAILED);
         assert!(std::fs::symlink_metadata(&path).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cleanup_failed_upload_removes_target_opened_through_symlink() {
+        let dir = assert_fs::TempDir::new().unwrap();
+        let target = dir.child("target.bin");
+        target.write_str("partial").unwrap();
+        let link = dir.child("link");
+        std::os::unix::fs::symlink("target.bin", link.path()).unwrap();
+        let opened = fs::OpenOptions::new()
+            .write(true)
+            .open(link.path())
+            .await
+            .unwrap();
+        let identity = file_identity(&opened).await;
+
+        cleanup_failed_upload(link.path(), identity).await;
+        assert!(std::fs::symlink_metadata(target.path()).is_err());
+        assert!(std::fs::symlink_metadata(link.path()).unwrap().is_symlink());
     }
 
     #[cfg(unix)]
