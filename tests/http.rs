@@ -782,6 +782,46 @@ fn delete_file(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
 }
 
 #[rstest]
+fn delete_file_concurrent(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    let client = reqwest::blocking::Client::new();
+    let base_url = server.url();
+    for round in 0..20 {
+        let name = format!("delete-race-{round}");
+        std::fs::write(server.path().join(&name), "data")?;
+        let url = format!("{base_url}{name}");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let statuses = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let client = client.clone();
+                    let url = url.clone();
+                    let barrier = barrier.clone();
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let resp = client.delete(&url).send()?;
+                        Ok::<_, reqwest::Error>(resp.status())
+                    })
+                })
+                .collect();
+            let mut statuses = vec![];
+            for handle in handles {
+                statuses.push(handle.join().unwrap()?);
+            }
+            Ok::<_, Error>(statuses)
+        })?;
+        assert_eq!(
+            statuses.iter().filter(|status| **status == 204).count(),
+            1,
+            "{statuses:?}"
+        );
+        for status in statuses {
+            assert!(status == 204 || status == 404, "unexpected status {status}");
+        }
+    }
+    Ok(())
+}
+
+#[rstest]
 fn delete_file_404(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     let resp = fetch!(b"DELETE", format!("{}file1", server.url())).send()?;
     assert_eq!(resp.status(), 404);

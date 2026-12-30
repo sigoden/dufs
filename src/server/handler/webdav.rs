@@ -468,7 +468,14 @@ pub(crate) fn reject_propfind_infinite_depth(depth: DavDepth, res: &mut Response
 
 impl Server {
     pub(crate) async fn handle_delete(&self, path: &Path, res: &mut Response) -> Result<()> {
-        remove_fs_entry(path).await?;
+        match remove_fs_entry(path).await {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                status_not_found(res);
+                return Ok(());
+            }
+            Err(err) => return Err(err.into()),
+        }
 
         status_no_content(res);
         Ok(())
@@ -482,9 +489,14 @@ impl Server {
         ctx: &RequestContext<'_>,
         res: &mut Response,
     ) -> Result<()> {
-        let mut paths = match self.to_pathitem(path, &self.args.serve_path).await? {
-            Some(v) => vec![v],
-            None => vec![],
+        let mut paths = match self.to_pathitem(path, &self.args.serve_path).await {
+            Ok(Some(v)) => vec![v],
+            Ok(None) => vec![],
+            Err(err) if is_not_found_error(&err) => {
+                status_not_found(res);
+                return Ok(());
+            }
+            Err(err) => return Err(err),
         };
         if depth == DavDepth::One {
             match self
@@ -492,6 +504,10 @@ impl Server {
                 .await
             {
                 Ok(child) => paths.extend(child),
+                Err(err) if is_not_found_error(&err) => {
+                    status_not_found(res);
+                    return Ok(());
+                }
                 Err(_) => {
                     DufsErrorCode::InternalError.respond(res);
                     return Ok(());
@@ -512,13 +528,16 @@ impl Server {
         request: &PropfindRequest,
         res: &mut Response,
     ) -> Result<()> {
-        if let Some(pathitem) = self.to_pathitem(path, &self.args.serve_path).await? {
-            res_multistatus(
-                res,
-                &to_dav_response(&pathitem, self.args.uri_prefix.as_str(), request),
-            );
-        } else {
-            status_not_found(res);
+        match self.to_pathitem(path, &self.args.serve_path).await {
+            Ok(Some(pathitem)) => {
+                res_multistatus(
+                    res,
+                    &to_dav_response(&pathitem, self.args.uri_prefix.as_str(), request),
+                );
+            }
+            Ok(None) => status_not_found(res),
+            Err(err) if is_not_found_error(&err) => status_not_found(res),
+            Err(err) => return Err(err),
         }
         Ok(())
     }
@@ -592,7 +611,14 @@ impl Server {
             return Ok(());
         }
 
-        let source_entry_meta = fs::symlink_metadata(path).await?;
+        let source_entry_meta = match fs::symlink_metadata(path).await {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                status_not_found(res);
+                return Ok(());
+            }
+            Err(err) => return Err(err.into()),
+        };
         let source_entry_is_dir = source_entry_meta.is_dir();
         if !source_entry_is_dir {
             // A symlink to a directory is still a link entry. Keep treating it
@@ -645,7 +671,7 @@ impl Server {
         } else {
             DavDepth::Infinity
         };
-        let dest_existed = fs::symlink_metadata(&dest.path).await.is_ok();
+        let mut dest_existed = fs::symlink_metadata(&dest.path).await.is_ok();
         if !overwrite && dest_existed {
             DufsErrorCode::DestinationExists.respond(res);
             return Ok(());
@@ -705,7 +731,13 @@ impl Server {
         // RFC 4918 §9.8.5: an existing destination is removed before the copy
         // when Overwrite is T. No temporary sibling is created in the parent.
         if dest_existed && overwrite {
-            remove_fs_entry(&dest.path).await?;
+            match remove_fs_entry(&dest.path).await {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    dest_existed = false;
+                }
+                Err(err) => return Err(err.into()),
+            }
         }
         if let Err(err) = copy_entry(
             path,
@@ -780,7 +812,7 @@ impl Server {
             DufsErrorCode::InvalidOverwrite.respond(res);
             return Ok(());
         };
-        let dest_meta = if dest.case_rename {
+        let mut dest_meta = if dest.case_rename {
             None
         } else {
             fs::symlink_metadata(&dest.path).await.ok()
@@ -858,7 +890,13 @@ impl Server {
         // RFC 4918 §9.9.3: an existing destination is removed with Depth:
         // infinity before the move when Overwrite is T.
         if dest_meta.is_some() {
-            remove_fs_entry(&dest.path).await?;
+            match remove_fs_entry(&dest.path).await {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    dest_meta = None;
+                }
+                Err(err) => return Err(err.into()),
+            }
         }
 
         match fs::rename(path, &dest.path).await {

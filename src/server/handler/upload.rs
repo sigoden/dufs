@@ -129,10 +129,18 @@ impl Server {
             Some(_) => {
                 let append_requested =
                     headers.get("x-update-range").and_then(|v| v.to_str().ok()) == Some("append");
-                let mut file = if append_requested {
-                    fs::OpenOptions::new().append(true).open(path).await?
+                let opened = if append_requested {
+                    fs::OpenOptions::new().append(true).open(path).await
                 } else {
-                    fs::OpenOptions::new().write(true).open(path).await?
+                    fs::OpenOptions::new().write(true).open(path).await
+                };
+                let mut file = match opened {
+                    Ok(file) => file,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        status_not_found(res);
+                        return Ok(());
+                    }
+                    Err(err) => return Err(err.into()),
                 };
                 let meta = file.metadata().await?;
                 let current_size = meta.len();
@@ -212,14 +220,28 @@ impl Server {
         ctx: &RequestContext<'_>,
         res: &mut Response,
     ) -> Result<()> {
-        let meta = fs::metadata(path).await?;
+        let meta = match fs::metadata(path).await {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                status_not_found(res);
+                return Ok(());
+            }
+            Err(err) => return Err(err.into()),
+        };
         let href = format!(
             "/{}",
             normalize_path(path.strip_prefix(&self.args.serve_path)?)
         );
         let mut editable = false;
         if meta.is_file() && meta.len() <= self.args.set.edit_max_size {
-            let file = fs::File::open(path).await?;
+            let file = match fs::File::open(path).await {
+                Ok(file) => file,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    status_not_found(res);
+                    return Ok(());
+                }
+                Err(err) => return Err(err.into()),
+            };
             let mut buffer: Vec<u8> = vec![];
             file.take(1024).read_to_end(&mut buffer).await?;
             editable = content_inspector::inspect(&buffer).is_text();

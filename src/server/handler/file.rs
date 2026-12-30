@@ -65,7 +65,14 @@ impl Server {
         res: &mut Response,
     ) -> Result<()> {
         let head_only = is_head_only(method);
-        let mut file = fs::File::open(path).await?;
+        let mut file = match fs::File::open(path).await {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                status_not_found(res);
+                return Ok(());
+            }
+            Err(err) => return Err(err.into()),
+        };
         let meta = file.metadata().await?;
         let size = meta.len();
         let cache_headers = extract_cache_headers(&meta);
@@ -211,7 +218,14 @@ impl Server {
         res: &mut Response,
     ) -> Result<()> {
         let head_only = is_head_only(method);
-        let output = sha256_file(path).await?;
+        let output = match sha256_file(path).await {
+            Ok(output) => output,
+            Err(err) if is_not_found_error(&err) => {
+                status_not_found(res);
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
         res.headers_mut()
             .typed_insert(ContentType::from(mime_guess::mime::TEXT_PLAIN_UTF_8));
         res.headers_mut()

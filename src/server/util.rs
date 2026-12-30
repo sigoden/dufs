@@ -5,6 +5,11 @@ pub(crate) fn is_head_only(method: &Method) -> bool {
     *method == Method::HEAD || *method == Method::OPTIONS
 }
 
+pub(crate) fn is_not_found_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<io::Error>()
+        .is_some_and(|err| err.kind() == io::ErrorKind::NotFound)
+}
+
 pub(crate) fn system_time_to_millis(time: &SystemTime) -> u64 {
     time.duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
