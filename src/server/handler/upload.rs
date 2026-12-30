@@ -35,6 +35,11 @@ impl Server {
         res: &mut Response,
     ) -> Result<()> {
         ensure_path_parent(path).await?;
+        // Conditional creates are atomic via create_new. Overwrite PUT and
+        // PATCH recheck preconditions on the opened handle, but that recheck is
+        // intentionally best-effort: without locking two concurrent writers
+        // can both pass it. The server accepts that window rather than
+        // serializing uploads or limiting concurrency.
         let (mut file, status, cleanup_path, opened_identity) = match upload_offset {
             None => {
                 // RFC 9110 §9.3.4: 201 only when creating a new resource;
@@ -244,9 +249,14 @@ impl Server {
         };
         let meta = file.metadata().await?;
         if !append && offset > meta.len() {
-            // The file shrank or was replaced after the router planned the
-            // overwrite offset. Seeking past EOF would create a sparse hole, so
-            // reject the request instead of writing at the stale offset.
+            // The planned offset/append mode was captured during routing,
+            // before this handle was opened. A concurrent truncate or
+            // replacement can still happen between this check and the write,
+            // and append mode writes at the current EOF rather than the
+            // planned offset. Under the current lock-free design this race
+            // cannot be fully solved; this check only rejects stale offsets
+            // that are already visible here. For non-append writes, seeking
+            // past EOF would also create a sparse hole.
             DufsErrorCode::Conflict.respond(res);
             return Ok(None);
         }
