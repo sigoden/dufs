@@ -986,4 +986,34 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn merge_enforces_depth_and_permission_limits() {
+        let mut paths = AccessPaths::default();
+        let deep = |depth: usize| format!("/{}:rw", vec!["d"; depth].join("/"));
+        assert!(paths.merge(&deep(MAX_ACCESS_PATH_DEPTH)).is_some());
+        assert!(AccessPaths::default()
+            .merge(&deep(MAX_ACCESS_PATH_DEPTH + 1))
+            .is_none());
+        assert!(AccessPaths::default().merge("/:rwx").is_none());
+        assert!(AccessPaths::default().merge("/:rw,/:ro").is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn entry_access_fails_closed_on_ambiguous_hardlink_alias() {
+        use assert_fs::prelude::*;
+        let dir = assert_fs::TempDir::new().unwrap();
+        let secret = dir.child("secret.txt");
+        secret.write_str("secret").unwrap();
+        std::fs::hard_link(secret.path(), dir.child("alias.txt").path()).unwrap();
+        std::fs::hard_link(secret.path(), dir.child("probe.txt").path()).unwrap();
+
+        let mut paths = AccessPaths::default();
+        paths.merge("/secret.txt:ro,/alias.txt:rw").unwrap();
+        let access = paths.entry_access("probe.txt", &[], Some(dir.path())).await;
+        assert_eq!(access.perm, AccessPerm::IndexOnly);
+        assert!(!access.deletable);
+        assert!(!access.restricted);
+    }
 }

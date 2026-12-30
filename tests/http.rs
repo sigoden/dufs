@@ -882,3 +882,35 @@ fn get_large_file_and_range_after_content_sniff(server: TestServer) -> Result<()
     assert_eq!(resp.text()?, "");
     Ok(())
 }
+
+#[rstest]
+fn patch_requires_upload(server: TestServer) -> Result<(), Error> {
+    let resp = fetch!(b"PATCH", format!("{}test.txt", server.url()))
+        .header("X-Update-Range", "append")
+        .body("extra")
+        .send()?;
+    assert_eq!(resp.status(), 403);
+    assert_eq!(utils::error_code(&resp), Some("upload-disabled"));
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("test.txt"))?,
+        "This is test.txt"
+    );
+    Ok(())
+}
+
+#[rstest]
+fn patch_overwrite_requires_delete(
+    #[with(&["--allow-upload"])] server: TestServer,
+) -> Result<(), Error> {
+    let resp = fetch!(b"PATCH", format!("{}test.txt", server.url()))
+        .header("X-Update-Range", "bytes=0-")
+        .body("nope")
+        .send()?;
+    assert_eq!(resp.status(), 403);
+    assert_eq!(utils::error_code(&resp), Some("delete-disabled"));
+    assert_eq!(
+        std::fs::read_to_string(server.path().join("test.txt"))?,
+        "This is test.txt"
+    );
+    Ok(())
+}

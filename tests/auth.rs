@@ -1254,6 +1254,29 @@ fn move_ancestor_denied_with_restricted_descendant(
     Ok(())
 }
 
+/// Copying a collection that contains a `:ro` descendant must be refused.
+#[rstest]
+#[case("user:pass@/:rw,/dir1/test.txt:ro", false)]
+#[case("user:pass@/:rw,/dir1/dir2:ro", true)]
+fn copy_collection_denied_with_restricted_descendant(
+    #[case] rule: &str,
+    #[case] nested: bool,
+) -> Result<(), Error> {
+    let server = server(&["--auth", rule, "-A"]);
+    if nested {
+        std::fs::create_dir_all(server.path().join("dir1/dir2"))?;
+        std::fs::write(server.path().join("dir1/dir2/keep.txt"), "keep")?;
+    }
+    let resp = fetch!(b"COPY", format!("{}dir1/", server.url()))
+        .basic_auth("user", Some("pass"))
+        .header("Destination", format!("{}copied", server.url()))
+        .send()?;
+    assert_eq!(resp.status(), 403);
+    assert_eq!(utils::error_code(&resp), Some("forbidden"));
+    assert!(!server.path().join("copied").exists());
+    Ok(())
+}
+
 /// A `MOVE` destination whose subtree contains a `:ro` rule must be refused,
 /// whether or not the destination directory already exists and is empty.
 #[rstest]

@@ -468,3 +468,60 @@ async fn shutdown_signal() {
         error!("Failed to install CTRL+C signal handler, {e}");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Args {
+        let mut argv = vec![""];
+        argv.extend_from_slice(args);
+        Args::parse(build_cli().try_get_matches_from(argv).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn print_listening_formats_single_multi_tls_ipv6_and_unix() {
+        let args = parse(&["--bind", "127.0.0.1", "--port", "5001"]);
+        assert_eq!(
+            print_listening(&args, &check_addrs(&args).unwrap()).unwrap(),
+            "Listening on http://127.0.0.1:5001/"
+        );
+
+        let args = parse(&[
+            "--bind",
+            "127.0.0.1,::1",
+            "--port",
+            "5002",
+            "--path-prefix",
+            "pub",
+        ]);
+        assert_eq!(
+            print_listening(&args, &check_addrs(&args).unwrap()).unwrap(),
+            "Listening on:\n  http://127.0.0.1:5002/pub/\n  http://[::1]:5002/pub/\n"
+        );
+
+        let args = parse(&[
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            "5003",
+            "--tls-cert",
+            "cert.pem",
+            "--tls-key",
+            "key.pem",
+        ]);
+        assert_eq!(
+            print_listening(&args, &check_addrs(&args).unwrap()).unwrap(),
+            "Listening on https://127.0.0.1:5003/"
+        );
+
+        #[cfg(unix)]
+        {
+            let args = parse(&["--bind", "/tmp/opencode/dufs.sock"]);
+            assert_eq!(
+                print_listening(&args, &check_addrs(&args).unwrap()).unwrap(),
+                "Listening on /tmp/opencode/dufs.sock"
+            );
+        }
+    }
+}

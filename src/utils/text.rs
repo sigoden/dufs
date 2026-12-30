@@ -224,4 +224,36 @@ mod tests {
         assert!(glob("*/", "abc/"));
         assert!(!glob("*/", "abc"));
     }
+
+    #[test]
+    fn decode_uri_rejects_invalid_utf8() {
+        assert!(decode_uri("%FF").is_none());
+        assert_eq!(decode_uri("%E4%B8%AD").unwrap(), "中");
+        assert_eq!(decode_uri("hello%20world").unwrap(), "hello world");
+    }
+
+    #[test]
+    fn is_valid_new_component_rejects_unsafe_names() {
+        for name in ["", ".", "..", "a\0b"] {
+            assert!(!is_valid_new_component(name), "{name:?}");
+        }
+        for name in ["hello.txt", "中文"] {
+            assert!(is_valid_new_component(name), "{name:?}");
+        }
+        assert_eq!(is_valid_new_component("a:b"), !cfg!(windows));
+        #[cfg(windows)]
+        for name in ["CON", "file.", "file ", "a<b", "a|b"] {
+            assert!(!is_valid_new_component(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn try_get_file_name_errors_without_file_name() {
+        assert!(try_get_file_name(Path::new("/")).is_err());
+        assert_eq!(
+            try_get_file_name(Path::new("/dir/file.txt")).unwrap(),
+            "file.txt"
+        );
+        assert_eq!(contains_ntfs_stream_syntax("a:b"), cfg!(windows));
+    }
 }

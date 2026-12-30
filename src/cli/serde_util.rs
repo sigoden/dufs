@@ -182,3 +182,47 @@ where
     let value: String = Deserialize::deserialize(deserializer)?;
     value.parse().map_err(serde::de::Error::custom)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserialize_numeric_durations_and_sizes() {
+        let args: Args = serde_saphyr::from_str(
+            "set:\n  search-timeout: 0\n  header-read-timeout: -0\n  edit-max-size: 0\n  resumable-upload-min-size: 1024\n",
+        )
+        .unwrap();
+        assert_eq!(args.set.search_timeout, Duration::ZERO);
+        assert_eq!(args.set.header_read_timeout, Duration::ZERO);
+        assert_eq!(args.set.edit_max_size, 0);
+        assert_eq!(args.set.resumable_upload_min_size, 1024);
+
+        for yaml in [
+            "set:\n  search-timeout: 30\n",
+            "set:\n  search-timeout: -30\n",
+            "set:\n  edit-max-size: -1\n",
+            "set:\n  token-expiration: 3600\n",
+        ] {
+            assert!(
+                serde_saphyr::from_str::<Args>(yaml).is_err(),
+                "expected error for {yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn deserialize_log_format_and_invalid_auth_in_config() {
+        let args: Args =
+            serde_saphyr::from_str("log-format: \"$status|$http_user_agent\"\n").unwrap();
+        let req = hyper::Request::builder()
+            .uri("/")
+            .header("user-agent", "agent/1")
+            .body(())
+            .unwrap();
+        let data = args.http_logger.data(&req, None);
+        assert_eq!(data.get("user-agent").map(String::as_str), Some("agent/1"));
+
+        assert!(serde_saphyr::from_str::<Args>("auth:\n  - user:pass@/:rwx\n").is_err());
+    }
+}

@@ -978,4 +978,85 @@ mod tests {
         let second = extract_cache_headers(&std::fs::metadata(file.path()).unwrap());
         assert_ne!(first.etag, second.etag);
     }
+
+    #[test]
+    fn if_parser_accepts_and_rejects_edge_cases() {
+        for valid in [
+            "(<urn:uuid:1234>)",
+            "(NOT [\"abc\"])",
+            "([W/\"a]b\"])",
+            "<http://example.com/file.txt> ([\"abc\"]) (<urn:uuid:1>)",
+        ] {
+            assert!(IfParser::new(valid).parse().is_ok(), "{valid}");
+        }
+        for invalid in [
+            "",
+            "()",
+            "(<urn:uuid:1234>) trailing",
+            "([\"abc\")",
+            "([invalid])",
+            "<http://example.com/file.txt>",
+        ] {
+            assert!(IfParser::new(invalid).parse().is_err(), "{invalid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn evaluate_if_header_rejects_multiple_and_cross_host_tags() {
+        use assert_fs::prelude::*;
+        let dir = assert_fs::TempDir::new().unwrap();
+        let file = dir.child("file.txt");
+        file.write_str("data").unwrap();
+        let args = crate::cli::Args {
+            serve_path: tokio::fs::canonicalize(dir.path()).await.unwrap(),
+            uri_prefix: "/".to_string(),
+            ..Default::default()
+        };
+        let server = Server::init(args, Arc::new(AtomicBool::new(true))).unwrap();
+        let meta = std::fs::metadata(file.path()).unwrap();
+        let etag = etag_from_metadata(&meta).unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert("host", HeaderValue::from_static("example.com"));
+        headers.append("if", HeaderValue::from_static("([\"wrong\"])"));
+        headers.append("if", HeaderValue::from_static("([\"wrong\"])"));
+        assert_eq!(
+            server.evaluate_if_header(&headers, Some(&meta), None).await,
+            None
+        );
+
+        // A tagged resource on another authority must never expose an ETag.
+        headers.clear();
+        headers.insert("host", HeaderValue::from_static("example.com"));
+        headers.insert(
+            "if",
+            HeaderValue::from_str(&format!("<http://other.com/file.txt> ([{etag}])")).unwrap(),
+        );
+        let tagged = format!("<http://other.com/file.txt> ([{etag}])");
+        assert!(
+            IfParser::new(&tagged).parse().is_ok(),
+            "failed to parse {tagged}"
+        );
+        assert_eq!(
+            server.evaluate_if_header(&headers, Some(&meta), None).await,
+            Some(false)
+        );
+
+        // Matching host and ETag succeeds.
+        headers.insert(
+            "if",
+            HeaderValue::from_str(&format!("<http://example.com/file.txt> ([{etag}])")).unwrap(),
+        );
+        assert_eq!(
+            server.evaluate_if_header(&headers, Some(&meta), None).await,
+            Some(true)
+        );
+
+        // Untagged Not with a wrong ETag passes.
+        headers.insert("if", HeaderValue::from_static("(Not [\"wrong\"])"));
+        assert_eq!(
+            server.evaluate_if_header(&headers, Some(&meta), None).await,
+            Some(true)
+        );
+    }
 }

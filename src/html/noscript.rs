@@ -130,6 +130,7 @@ fn format_size(size: u64, path_type: PathType) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::DataKind;
 
     #[test]
     fn detect_noscript_matches_prefixes_case_insensitively() {
@@ -150,5 +151,64 @@ mod tests {
         assert!(!detect_noscript(""));
         // Non-ASCII user agents still use the same lowercasing behavior.
         assert!(detect_noscript("CURL/8.0 中文"));
+    }
+
+    #[test]
+    fn noscript_renders_truncation_reasons_and_size_limits() {
+        let path = |name: &str, size: u64, path_type: PathType| PathItem {
+            path_type,
+            name: name.to_string(),
+            mtime: 0,
+            size,
+            etag: None,
+            allow_upload: false,
+            allow_delete: false,
+            readonly_descendant: false,
+        };
+        let make_data = |reason: Option<SearchTruncationReason>, paths: Vec<PathItem>| IndexData {
+            href: "/".to_string(),
+            kind: DataKind::Index,
+            uri_prefix: "/".to_string(),
+            sort: crate::cli::SortBy::Name,
+            order: crate::cli::SortOrder::Asc,
+            upload_concurrency: 1,
+            allow_upload: false,
+            allow_delete: false,
+            allow_search: false,
+            allow_archive: false,
+            dir_exists: true,
+            auth: false,
+            user: None,
+            paths,
+            search_truncated: Some(true),
+            search_truncated_reason: reason,
+        };
+
+        for (reason, notice) in [
+            (
+                Some(SearchTruncationReason::MaxResults),
+                "result limit was reached",
+            ),
+            (
+                Some(SearchTruncationReason::MaxEntries),
+                "directory traversal limit was reached",
+            ),
+            (Some(SearchTruncationReason::Timeout), "search timed out"),
+            (None, "server search limit was reached"),
+        ] {
+            let html = generate_noscript_html(&make_data(reason, vec![]));
+            assert!(html.contains(notice), "missing `{notice}`");
+        }
+
+        let html = generate_noscript_html(&make_data(
+            None,
+            vec![
+                path("bigdir", MAX_SUBPATHS_COUNT, PathType::Dir),
+                path("huge.bin", 1024u64.pow(5) * 2, PathType::File),
+            ],
+        ));
+        assert!(html.contains(&format!(">{} items", MAX_SUBPATHS_COUNT - 1)));
+        assert!(html.contains("2.00 PB"));
+        assert_eq!(format_mtime(i64::MAX as u64), None);
     }
 }

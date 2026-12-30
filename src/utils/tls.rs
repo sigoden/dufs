@@ -38,3 +38,34 @@ pub fn load_private_key<T: AsRef<Path>>(file_name: T) -> Result<PrivateKeyDer<'s
         )
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use assert_fs::prelude::*;
+
+    #[test]
+    fn load_certs_rejects_empty_and_corrupt_pem() {
+        let dir = assert_fs::TempDir::new().unwrap();
+        let empty = dir.child("empty.pem");
+        empty.write_str("").unwrap();
+        let err = load_certs(empty.path()).unwrap_err().to_string();
+        assert!(err.contains("No supported certificate"), "{err}");
+
+        let corrupt = dir.child("corrupt.pem");
+        corrupt
+            .write_str("-----BEGIN CERTIFICATE-----\n!!!not-base64!!!\n-----END CERTIFICATE-----\n")
+            .unwrap();
+        let err = load_certs(corrupt.path()).unwrap_err().to_string();
+        assert!(err.contains("Invalid certificate data"), "{err}");
+    }
+
+    #[test]
+    fn load_private_key_rejects_corrupt_pem() {
+        let dir = assert_fs::TempDir::new().unwrap();
+        let key = dir.child("key.pem");
+        key.write_str("not a private key").unwrap();
+        let err = load_private_key(key.path()).unwrap_err().to_string();
+        assert!(err.contains("Failed to load key file at"), "{err}");
+    }
+}

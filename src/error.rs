@@ -219,4 +219,136 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn error_codes_map_to_status_and_message() {
+        use DufsErrorCode::*;
+        for (code, name, status, message) in [
+            (
+                InvalidPath,
+                "invalid-path",
+                StatusCode::BAD_REQUEST,
+                "Invalid Path",
+            ),
+            (
+                InvalidUploadOffset,
+                "invalid-upload-offset",
+                StatusCode::BAD_REQUEST,
+                "Invalid X-Update-Range Header",
+            ),
+            (
+                InvalidDepth,
+                "invalid-depth",
+                StatusCode::BAD_REQUEST,
+                "Invalid depth: expected 0, 1, or infinity.",
+            ),
+            (
+                InvalidDestination,
+                "invalid-destination",
+                StatusCode::BAD_REQUEST,
+                "Invalid Destination",
+            ),
+            (
+                InvalidOverwrite,
+                "invalid-overwrite",
+                StatusCode::BAD_REQUEST,
+                "Invalid Overwrite header",
+            ),
+            (
+                PartialPutNotSupported,
+                "partial-put-not-supported",
+                StatusCode::BAD_REQUEST,
+                "Partial PUT is not supported",
+            ),
+            (Forbidden, "forbidden", StatusCode::FORBIDDEN, "Forbidden"),
+            (
+                ReadonlyDescendant,
+                "readonly-descendant",
+                StatusCode::FORBIDDEN,
+                "Forbidden: the target directory contains read-only entries",
+            ),
+            (
+                UploadDisabled,
+                "upload-disabled",
+                StatusCode::FORBIDDEN,
+                "Forbidden: upload is disabled",
+            ),
+            (
+                DeleteDisabled,
+                "delete-disabled",
+                StatusCode::FORBIDDEN,
+                "Forbidden: delete is disabled",
+            ),
+            (
+                HashDisabled,
+                "hash-disabled",
+                StatusCode::FORBIDDEN,
+                "Forbidden: hash is disabled",
+            ),
+            (
+                IsADirectory,
+                "is-a-directory",
+                StatusCode::FORBIDDEN,
+                "Forbidden: target is a directory",
+            ),
+            (
+                InternalError,
+                "internal-error",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal Server Error: failed to access the directory",
+            ),
+            (
+                ArchiveDisabled,
+                "archive-disabled",
+                StatusCode::NOT_FOUND,
+                "Not Found",
+            ),
+            (
+                MissingUploadOffset,
+                "missing-upload-offset",
+                StatusCode::BAD_REQUEST,
+                "",
+            ),
+            (
+                AlreadyExists,
+                "already-exists",
+                StatusCode::METHOD_NOT_ALLOWED,
+                "Already exists",
+            ),
+            (Conflict, "conflict", StatusCode::CONFLICT, "Conflict"),
+            (
+                PreconditionFailed,
+                "precondition-failed",
+                StatusCode::PRECONDITION_FAILED,
+                "",
+            ),
+            (
+                DestinationExists,
+                "destination-exists",
+                StatusCode::PRECONDITION_FAILED,
+                "",
+            ),
+            (
+                ExpectationFailed,
+                "expectation-failed",
+                StatusCode::EXPECTATION_FAILED,
+                "Expectation Failed",
+            ),
+            (
+                NotImplemented,
+                "not-implemented",
+                StatusCode::NOT_IMPLEMENTED,
+                "",
+            ),
+        ] {
+            assert_eq!(code.as_str(), name);
+            assert_eq!(code.status(), status, "{name}");
+            assert_eq!(code.message(), message, "{name}");
+        }
+        let mut res = crate::server::Response::default();
+        AlreadyExists.respond_method_not_allowed(&mut res, &HeaderValue::from_static("GET, HEAD"));
+        assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(res.headers()[ERROR_CODE_HEADER], "already-exists");
+        assert_eq!(res.headers()[ALLOW], "GET, HEAD");
+    }
 }

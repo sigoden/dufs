@@ -8,7 +8,7 @@ use fixtures::{port, tmpdir, wait_for_port, CommandSpawn, Error, Port};
 
 use assert_fs::fixture::{PathChild, TempDir};
 use rstest::rstest;
-use std::io::Read;
+use std::io::{Read, Write as _};
 use std::process::{Child, Command, Stdio};
 
 fn spawn_with_stdout(
@@ -248,5 +248,64 @@ fn default_logs_internal_requests(tmpdir: TempDir, port: Port) -> Result<(), Err
         .any(|line| line == format!("GET|/__dufs_v{version}__/index.css|200")));
 
     child.kill()?;
+    Ok(())
+}
+
+#[rstest]
+fn log_level_error_and_time_variables(tmpdir: TempDir, port: Port) -> Result<(), Error> {
+    let mut child = Command::new(assert_cmd::cargo::cargo_bin!())
+        .arg(tmpdir.path())
+        .arg("-p")
+        .arg(port.to_string())
+        .args([
+            "-A",
+            "--log-format",
+            "$log_level|$request_method|$status|$msec|$time_iso8601",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn_locked()?;
+    wait_for_port(&port);
+
+    assert_eq!(
+        fetch!(b"GET", &format!("http://localhost:{port}/test.txt"))
+            .send()?
+            .status(),
+        200
+    );
+
+    // PUT to a path whose parent is a file triggers a 500 with an error log.
+    let mut stream = std::net::TcpStream::connect(format!("127.0.0.1:{port}"))?;
+    stream.write_all(
+        format!(
+            "PUT /test.txt/denied.bin HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 1\r\n\r\nx"
+        )
+        .as_bytes(),
+    )?;
+    let (status, _) = utils::read_http_response_head(&mut std::io::BufReader::new(stream))?;
+    assert_eq!(status, 500);
+
+    child.kill()?;
+    let output = child.wait_with_output()?;
+    let stdout = String::from_utf8(output.stdout)?;
+    let stderr = String::from_utf8(output.stderr)?;
+    let info = stdout
+        .lines()
+        .find(|line| line.starts_with("INFO|GET|200|"))
+        .expect("missing INFO log on stdout");
+    let error = stderr
+        .lines()
+        .find(|line| line.starts_with("ERROR|PUT|500|"))
+        .expect("missing ERROR log on stderr");
+
+    let msec = regex::Regex::new(r"^\d+\.\d{3}$")?;
+    let iso8601 = regex::Regex::new(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(Z|[+-]\d{2}:\d{2})$")?;
+    for line in [info, error] {
+        let parts: Vec<&str> = line.split('|').collect();
+        assert_eq!(parts.len(), 5, "unexpected log line: {line}");
+        assert!(msec.is_match(parts[3]), "bad $msec: {line}");
+        let timestamp = parts[4].split_whitespace().next().unwrap_or_default();
+        assert!(iso8601.is_match(timestamp), "bad $time_iso8601: {line}");
+    }
     Ok(())
 }

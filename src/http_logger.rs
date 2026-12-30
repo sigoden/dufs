@@ -262,6 +262,7 @@ pub(crate) fn sanitize_log_value(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     #[test]
     fn data_only_collects_variables_the_format_uses() {
@@ -326,5 +327,99 @@ mod tests {
                 LogElement::Literal("|$$".into()),
             ]
         );
+    }
+
+    static RECORDS: Mutex<Vec<(log::Level, String)>> = Mutex::new(Vec::new());
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct CaptureLogger;
+
+    impl log::Log for CaptureLogger {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record) {
+            RECORDS
+                .lock()
+                .unwrap()
+                .push((record.level(), record.args().to_string()));
+        }
+
+        fn flush(&self) {}
+    }
+
+    fn install_capture_logger() {
+        static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        INIT.get_or_init(|| {
+            log::set_boxed_logger(Box::new(CaptureLogger)).unwrap();
+            log::set_max_level(log::LevelFilter::Info);
+        });
+    }
+
+    #[test]
+    fn log_formats_time_level_and_sanitizes_values() {
+        install_capture_logger();
+        let _test_guard = TEST_LOCK.lock().unwrap();
+        RECORDS.lock().unwrap().clear();
+        let logger: HttpLogger =
+            "$time_local|$time_iso8601|$msec|$log_level|$request_uri|$http_x_missing|$status"
+                .parse()
+                .unwrap();
+        let req = hyper::Request::builder()
+            .uri("/dir/a%20b?x=1")
+            .body(())
+            .unwrap();
+        let data = logger.data(&req, None);
+
+        logger.log(&data, None);
+        let (level, line) = RECORDS.lock().unwrap().last().unwrap().clone();
+        assert_eq!(level, log::Level::Info);
+        let parts: Vec<&str> = line.split('|').collect();
+        assert_eq!(parts.len(), 7, "unexpected log line: {line}");
+        assert!(
+            regex::Regex::new(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$")
+                .unwrap()
+                .is_match(parts[0]),
+            "bad $time_local: {line}"
+        );
+        assert!(
+            regex::Regex::new(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(Z|[+-]\d{2}:\d{2})$")
+                .unwrap()
+                .is_match(parts[1]),
+            "bad $time_iso8601: {line}"
+        );
+        assert!(
+            regex::Regex::new(r"^\d+\.\d{3}$")
+                .unwrap()
+                .is_match(parts[2]),
+            "bad $msec: {line}"
+        );
+        assert_eq!(parts[3], "INFO");
+        assert_eq!(parts[4], "/dir/a b?x=1");
+        assert_eq!(parts[5], "-");
+        assert_eq!(parts[6], "-");
+
+        logger.log(&data, Some("bad\n\"quote\\slash".to_string()));
+        let (level, line) = RECORDS.lock().unwrap().last().unwrap().clone();
+        assert_eq!(level, log::Level::Error);
+        assert!(line.contains("|ERROR|"));
+        assert!(line.ends_with(r#" bad\x0a\"quote\\slash"#), "{line}");
+    }
+
+    #[test]
+    fn data_falls_back_on_invalid_uri_and_non_utf8_header() {
+        let logger: HttpLogger = "$request_uri|$http_x_custom".parse().unwrap();
+        let req = hyper::Request::builder()
+            .uri("/%FF")
+            .header(
+                "x-custom",
+                hyper::header::HeaderValue::from_bytes(b"x\xFF").unwrap(),
+            )
+            .body(())
+            .unwrap();
+        let data = logger.data(&req, None);
+        assert_eq!(data.get("request_uri").map(String::as_str), Some("/%FF"));
+        assert!(!data.contains_key("x-custom"));
     }
 }
