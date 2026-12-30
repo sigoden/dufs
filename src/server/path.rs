@@ -25,37 +25,67 @@ pub(crate) enum RootGuardMode {
     FinalSymlinkEntry,
 }
 
-fn find_exact_name<I>(entries: I, target: &OsStr) -> Option<std::ffi::OsString>
+fn find_exact_name_checked<I>(entries: I, target: &OsStr) -> Result<Option<std::ffi::OsString>, ()>
 where
     I: Iterator<Item = std::io::Result<std::ffi::OsString>>,
 {
     for entry in entries {
         let Ok(name) = entry else {
-            break;
+            return Err(());
         };
         if name.as_os_str() == target {
-            return Some(name);
+            return Ok(Some(name));
         }
     }
-    None
+    Ok(None)
 }
 
-fn find_exact_entry(dir: &Path, target: &str) -> Option<std::ffi::OsString> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    find_exact_name(
+#[cfg(test)]
+fn find_exact_name<I>(entries: I, target: &OsStr) -> Option<std::ffi::OsString>
+where
+    I: Iterator<Item = std::io::Result<std::ffi::OsString>>,
+{
+    find_exact_name_checked(entries, target).ok().flatten()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ExactEntryScan {
+    Found(std::ffi::OsString),
+    Missing,
+    Error,
+}
+
+fn scan_exact_entry(dir: &Path, target: &str) -> ExactEntryScan {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return ExactEntryScan::Error,
+    };
+    match find_exact_name_checked(
         entries
             .into_iter()
             .map(|entry| entry.map(|entry| entry.file_name())),
         OsStr::new(target),
-    )
+    ) {
+        Ok(Some(name)) => ExactEntryScan::Found(name),
+        Ok(None) => ExactEntryScan::Missing,
+        Err(()) => ExactEntryScan::Error,
+    }
 }
 
-async fn find_exact_entry_async(dir: &Path, target: &str) -> Option<std::ffi::OsString> {
+#[cfg(test)]
+fn find_exact_entry(dir: &Path, target: &str) -> Option<std::ffi::OsString> {
+    match scan_exact_entry(dir, target) {
+        ExactEntryScan::Found(name) => Some(name),
+        ExactEntryScan::Missing | ExactEntryScan::Error => None,
+    }
+}
+
+async fn scan_exact_entry_async(dir: &Path, target: &str) -> ExactEntryScan {
     let lookup_path = dir.to_path_buf();
     let lookup_name = target.to_string();
-    tokio::task::spawn_blocking(move || find_exact_entry(&lookup_path, &lookup_name))
+    tokio::task::spawn_blocking(move || scan_exact_entry(&lookup_path, &lookup_name))
         .await
-        .unwrap_or(None)
+        .unwrap_or(ExactEntryScan::Error)
 }
 
 impl Server {
@@ -277,26 +307,33 @@ impl Server {
             if part.is_empty() {
                 continue;
             }
-            let exact_name = find_exact_entry_async(&path, part).await;
-            if let Some(name) = exact_name {
-                path.push(name);
-                continue;
-            }
-            if !is_valid_new_component(part) {
-                return FsPathResolution::Invalid;
-            }
-            let candidate = path.join(part);
-            if fs::symlink_metadata(&candidate).await.is_ok() {
-                // A concurrent request may have created this entry after the
-                // first scan. Confirm by scanning the parent once more before
-                // treating the name as a filesystem alias.
-                if let Some(name) = find_exact_entry_async(&path, part).await {
-                    path.push(name);
-                    continue;
+            // Retry bounded times so transient scan errors or an entry
+            // appearing/disappearing between the scan and stat is not
+            // mistaken for a filesystem alias.
+            const MAX_RECHECKS: usize = 4;
+            let mut rechecks = 0;
+            loop {
+                match scan_exact_entry_async(&path, part).await {
+                    ExactEntryScan::Found(name) => {
+                        path.push(name);
+                        break;
+                    }
+                    ExactEntryScan::Missing | ExactEntryScan::Error => {}
                 }
-                return FsPathResolution::Alias;
+                if !is_valid_new_component(part) {
+                    return FsPathResolution::Invalid;
+                }
+                let candidate = path.join(part);
+                if fs::symlink_metadata(&candidate).await.is_ok() {
+                    if rechecks < MAX_RECHECKS {
+                        rechecks += 1;
+                        continue;
+                    }
+                    return FsPathResolution::Alias;
+                }
+                path.push(part);
+                break;
             }
-            path.push(part);
         }
         FsPathResolution::Found(path)
     }
@@ -698,6 +735,24 @@ mod exact_name_tests {
         );
         assert_eq!(find_exact_entry(dir.path(), "missing.txt"), None);
         assert_eq!(find_exact_entry(&dir.path().join("not-a-dir"), "x"), None);
+    }
+
+    #[test]
+    fn scan_exact_entry_distinguishes_found_missing_and_error() {
+        let dir = assert_fs::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("target.txt"), b"").unwrap();
+        assert_eq!(
+            scan_exact_entry(dir.path(), "target.txt"),
+            ExactEntryScan::Found("target.txt".into())
+        );
+        assert_eq!(
+            scan_exact_entry(dir.path(), "missing.txt"),
+            ExactEntryScan::Missing
+        );
+        assert_eq!(
+            scan_exact_entry(&dir.path().join("not-a-directory"), "target.txt"),
+            ExactEntryScan::Error
+        );
     }
 
     #[cfg(unix)]
