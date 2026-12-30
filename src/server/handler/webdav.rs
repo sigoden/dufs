@@ -538,7 +538,20 @@ impl Server {
             DufsErrorCode::Conflict.respond(res);
             return Ok(());
         }
-        match fs::create_dir_all(path).await {
+        if let Some(parent) = path.parent() {
+            if let Err(err) = fs::create_dir_all(parent).await {
+                match err.kind() {
+                    io::ErrorKind::AlreadyExists
+                    | io::ErrorKind::NotFound
+                    | io::ErrorKind::NotADirectory => {
+                        DufsErrorCode::Conflict.respond(res);
+                        return Ok(());
+                    }
+                    _ => return Err(err.into()),
+                }
+            }
+        }
+        match fs::create_dir(path).await {
             Ok(()) => {
                 *res.status_mut() = StatusCode::CREATED;
             }
@@ -550,7 +563,12 @@ impl Server {
                     DufsErrorCode::Conflict.respond(res);
                 }
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
                 DufsErrorCode::Conflict.respond(res);
             }
             Err(err) => return Err(err.into()),
