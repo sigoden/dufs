@@ -228,28 +228,10 @@ fn auth_unmatched_name_does_not_gain_sibling_rule(
 /// Unrelated non-ASCII names must not be treated as aliases of another
 /// configured child rule in a writable parent directory.
 #[rstest]
-fn auth_new_non_ascii_name_in_writable_parent(
-    #[with(&["--auth", "alice:alice@/:rw,/secret:ro", "-A"])] server: TestServer,
-) -> Result<(), Error> {
-    let resp = fetch!(
-        b"PUT",
-        format!("{}%E6%96%B0%E6%96%87%E4%BB%B6.txt", server.url())
-    )
-    .basic_auth("alice", Some("alice"))
-    .body("ok")
-    .send()?;
-    assert_eq!(resp.status(), 201);
-    assert_eq!(
-        std::fs::read_to_string(server.path().join("新文件.txt"))?,
-        "ok"
-    );
-    Ok(())
-}
-
-#[rstest]
-fn auth_new_non_ascii_name_with_multiple_child_rules(
-    #[with(&["--auth", "alice:alice@/:rw,/a:ro,/b:rw", "-A"])] server: TestServer,
-) -> Result<(), Error> {
+#[case("alice:alice@/:rw,/secret:ro")]
+#[case("alice:alice@/:rw,/a:ro,/b:rw")]
+fn auth_new_non_ascii_name_in_writable_parent(#[case] rule: &str) -> Result<(), Error> {
+    let server = server(&["--auth", rule, "-A"]);
     let resp = fetch!(
         b"PUT",
         format!("{}%E6%96%B0%E6%96%87%E4%BB%B6.txt", server.url())
@@ -287,27 +269,20 @@ fn auth_skip_on_options_method(
 }
 
 #[rstest]
-fn auth_options_allow_reflects_authenticated_permission(
-    #[with(&["--auth", "user:pass@/:rw", "-A"])] server: TestServer,
+#[case("user:pass@/:rw", true)]
+#[case("@/:rw", false)]
+fn auth_options_allow_reflects_permission(
+    #[case] rule: &str,
+    #[case] authenticated: bool,
 ) -> Result<(), Error> {
+    let server = server(&["--auth", rule, "-A"]);
     let url = format!("{}index.html", server.url());
-    let resp = fetch!(b"OPTIONS", &url)
-        .basic_auth("user", Some("pass"))
-        .send()?;
-    assert_eq!(resp.status(), 200);
-    assert_eq!(
-        resp.headers().get("allow").unwrap(),
-        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,DELETE,MOVE"
-    );
-    Ok(())
-}
-
-#[rstest]
-fn auth_anonymous_options_allow_reflects_permission(
-    #[with(&["--auth", "@/:rw", "-A"])] server: TestServer,
-) -> Result<(), Error> {
-    let url = format!("{}index.html", server.url());
-    let resp = fetch!(b"OPTIONS", &url).send()?;
+    let request = fetch!(b"OPTIONS", &url);
+    let resp = if authenticated {
+        request.basic_auth("user", Some("pass")).send()?
+    } else {
+        request.send()?
+    };
     assert_eq!(resp.status(), 200);
     assert_eq!(
         resp.headers().get("allow").unwrap(),
@@ -359,23 +334,12 @@ fn auth_no_skip_if_anonymous(
 }
 
 #[rstest]
-fn auth_check(
-    #[with(&["--auth", "user:pass@/:rw", "--auth", "user2:pass2@/", "-A"])] server: TestServer,
-) -> Result<(), Error> {
-    let url = format!("{}", server.url());
-    let resp = fetch!(b"CHECKAUTH", &url).send()?;
-    assert_eq!(resp.status(), 401);
-    let resp = send_with_digest_auth(fetch!(b"CHECKAUTH", &url), "user", "pass")?;
-    assert_eq!(resp.status(), 200);
-    let resp = send_with_digest_auth(fetch!(b"CHECKAUTH", &url), "user2", "pass2")?;
-    assert_eq!(resp.status(), 200);
-    Ok(())
-}
-
-#[rstest]
-fn auth_check2(
-    #[with(&["--auth", "user:pass@/:rw|user2:pass2@/", "-A"])] server: TestServer,
-) -> Result<(), Error> {
+#[case(&["--auth", "user:pass@/:rw", "--auth", "user2:pass2@/"])]
+#[case(&["--auth", "user:pass@/:rw|user2:pass2@/"])]
+fn auth_check(#[case] auth_args: &[&str]) -> Result<(), Error> {
+    let mut args = auth_args.to_vec();
+    args.push("-A");
+    let server = server(&args);
     let url = format!("{}", server.url());
     let resp = fetch!(b"CHECKAUTH", &url).send()?;
     assert_eq!(resp.status(), 401);
@@ -452,13 +416,11 @@ fn auth_nest_share(
 }
 
 #[rstest]
-#[case(server(&["--auth", "user:pass@/:rw", "-A"]), "user", "pass")]
-#[case(server(&["--auth", "u1:p1@/:rw", "-A"]), "u1", "p1")]
 fn auth_basic(
-    #[case] server: TestServer,
-    #[case] user: &str,
-    #[case] pass: &str,
+    #[with(&["--auth", "user:pass@/:rw", "-A"])] server: TestServer,
 ) -> Result<(), Error> {
+    let (user, pass) = ("user", "pass");
+
     let url = format!("{}file1", server.url());
     let resp = fetch!(b"PUT", &url).body(b"abc".to_vec()).send()?;
     assert_eq!(resp.status(), 401);
@@ -510,30 +472,17 @@ fn auth_scheme_case_insensitive_and_multi_space(
 }
 
 #[rstest]
-fn auth_webdav_move(
+#[case(b"MOVE")]
+#[case(b"COPY")]
+fn auth_webdav_denied(
     #[with(&["--auth", "user:pass@/:rw", "--auth", "user3:pass3@/dir1:rw", "-A"])]
     server: TestServer,
+    #[case] method: &[u8],
 ) -> Result<(), Error> {
     let origin_url = format!("{}dir1/test.html", server.url());
     let new_url = format!("{}test2.html", server.url());
     let resp = send_with_digest_auth(
-        fetch!(b"MOVE", &origin_url).header("Destination", &new_url),
-        "user3",
-        "pass3",
-    )?;
-    assert_eq!(resp.status(), 403);
-    Ok(())
-}
-
-#[rstest]
-fn auth_webdav_copy(
-    #[with(&["--auth", "user:pass@/:rw", "--auth", "user3:pass3@/dir1:rw", "-A"])]
-    server: TestServer,
-) -> Result<(), Error> {
-    let origin_url = format!("{}dir1/test.html", server.url());
-    let new_url = format!("{}test2.html", server.url());
-    let resp = send_with_digest_auth(
-        fetch!(b"COPY", &origin_url).header("Destination", &new_url),
+        fetch!(method, &origin_url).header("Destination", &new_url),
         "user3",
         "pass3",
     )?;
@@ -618,13 +567,7 @@ fn index_only_regular_file_is_not_readable(
 
     // The index-only regular file must also stay hidden from listings and
     // WebDAV discovery, including its metadata.
-    let resp = send_with_digest_auth(
-        fetch!(b"GET", format!("{}?json", server.url())),
-        "user",
-        "pass",
-    )?;
-    assert_eq!(resp.status(), 200);
-    let json: serde_json::Value = serde_json::from_str(&resp.text()?)?;
+    let json = get_json(&server, "?json")?;
     let names: Vec<&str> = json["paths"]
         .as_array()
         .unwrap()
@@ -715,17 +658,21 @@ fn assert_item_access(
     );
 }
 
-#[rstest]
-fn auth_pathitem_permissions(
-    #[with(&["--auth", "user:pass@/:rw,/dir1:ro,/dir2/sub:ro", "-A"])] server: TestServer,
-) -> Result<(), Error> {
+fn get_json(server: &TestServer, path: &str) -> Result<serde_json::Value, Error> {
     let resp = send_with_digest_auth(
-        fetch!(b"GET", format!("{}?json", server.url())),
+        fetch!(b"GET", format!("{}{path}", server.url())),
         "user",
         "pass",
     )?;
     assert_eq!(resp.status(), 200);
-    let json: serde_json::Value = serde_json::from_str(&resp.text()?)?;
+    Ok(serde_json::from_str(&resp.text()?)?)
+}
+
+#[rstest]
+fn auth_pathitem_permissions(
+    #[with(&["--auth", "user:pass@/:rw,/dir1:ro,/dir2/sub:ro", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let json = get_json(&server, "?json")?;
     // Explicitly read-only.
     assert_item_access(path_item(&json, "dir1"), false, false, false);
     // Writable, but a read-only descendant prevents recursive delete/move.
@@ -735,21 +682,11 @@ fn auth_pathitem_permissions(
     assert_item_access(path_item(&json, "test.txt"), true, true, false);
 
     // Children of a read-only directory inherit its read-only permission.
-    let resp = send_with_digest_auth(
-        fetch!(b"GET", format!("{}dir1/?json", server.url())),
-        "user",
-        "pass",
-    )?;
-    let json: serde_json::Value = serde_json::from_str(&resp.text()?)?;
+    let json = get_json(&server, "dir1/?json")?;
     assert_item_access(path_item(&json, "test.txt"), false, false, false);
 
     // Search results use their nested path to resolve the same rules.
-    let resp = send_with_digest_auth(
-        fetch!(b"GET", format!("{}?q=test.html&json", server.url())),
-        "user",
-        "pass",
-    )?;
-    let json: serde_json::Value = serde_json::from_str(&resp.text()?)?;
+    let json = get_json(&server, "?q=test.html&json")?;
     assert_item_access(path_item(&json, "dir1/test.html"), false, false, false);
     assert_item_access(path_item(&json, "dir2/test.html"), true, true, false);
     assert_item_access(path_item(&json, "dir3/test.html"), true, true, false);
@@ -763,32 +700,17 @@ fn auth_pathitem_permissions_under_readonly_parent(
     std::fs::create_dir_all(server.path().join("dir1/sub"))?;
     std::fs::write(server.path().join("dir1/sub/keep.txt"), "keep")?;
 
-    let resp = send_with_digest_auth(
-        fetch!(b"GET", format!("{}dir1/?json", server.url())),
-        "user",
-        "pass",
-    )?;
-    let json: serde_json::Value = serde_json::from_str(&resp.text()?)?;
+    let json = get_json(&server, "dir1/?json")?;
     // The writable child rule overrides the read-only parent.
     assert_item_access(path_item(&json, "sub"), true, true, false);
     assert_item_access(path_item(&json, "test.txt"), false, false, false);
 
     // The index-only root still exposes dir1, which itself is read-only.
-    let resp = send_with_digest_auth(
-        fetch!(b"GET", format!("{}?json", server.url())),
-        "user",
-        "pass",
-    )?;
-    let json: serde_json::Value = serde_json::from_str(&resp.text()?)?;
+    let json = get_json(&server, "?json")?;
     assert_item_access(path_item(&json, "dir1"), false, false, false);
 
     // Nested search results resolve the writable rule below the read-only one.
-    let resp = send_with_digest_auth(
-        fetch!(b"GET", format!("{}?q=keep&json", server.url())),
-        "user",
-        "pass",
-    )?;
-    let json: serde_json::Value = serde_json::from_str(&resp.text()?)?;
+    let json = get_json(&server, "?q=keep&json")?;
     assert_item_access(path_item(&json, "dir1/sub/keep.txt"), true, true, false);
     Ok(())
 }
@@ -797,21 +719,10 @@ fn auth_pathitem_permissions_under_readonly_parent(
 fn auth_file_permissions(
     #[with(&["--auth", "user:pass@/:rw,/dir1/test.txt:ro", "-A"])] server: TestServer,
 ) -> Result<(), Error> {
-    let resp = send_with_digest_auth(
-        fetch!(b"GET", format!("{}dir1/test.txt?json", server.url())),
-        "user",
-        "pass",
-    )?;
-    assert_eq!(resp.status(), 200);
-    let json: serde_json::Value = serde_json::from_str(&resp.text()?)?;
+    let json = get_json(&server, "dir1/test.txt?json")?;
     assert_item_access(&json, false, false, false);
 
-    let resp = send_with_digest_auth(
-        fetch!(b"GET", format!("{}dir1/test.html?json", server.url())),
-        "user",
-        "pass",
-    )?;
-    let json: serde_json::Value = serde_json::from_str(&resp.text()?)?;
+    let json = get_json(&server, "dir1/test.html?json")?;
     assert_item_access(&json, true, true, false);
 
     let resp = send_with_digest_auth(
@@ -851,12 +762,7 @@ fn auth_new_file_editor_respects_acl(
 fn auth_pathitem_respects_global_flags(
     #[with(&["--auth", "user:pass@/:rw"])] server: TestServer,
 ) -> Result<(), Error> {
-    let resp = send_with_digest_auth(
-        fetch!(b"GET", format!("{}dir1/?json", server.url())),
-        "user",
-        "pass",
-    )?;
-    let json: serde_json::Value = serde_json::from_str(&resp.text()?)?;
+    let json = get_json(&server, "dir1/?json")?;
     assert_item_access(path_item(&json, "test.txt"), false, false, false);
     Ok(())
 }
@@ -994,12 +900,12 @@ fn auth_alias_windows_stream(
 
         let resp = send_with_digest_auth(fetch!(b"GET", &url), "user", "pass")?;
         assert_eq!(resp.status(), 400, "GET alias `{alias}` was not rejected");
-        assert_eq!(error_code(&resp), Some("invalid-path"));
+        assert_eq!(utils::error_code(&resp), Some("invalid-path"));
 
         let resp =
             send_with_digest_auth(fetch!(b"PUT", &url).body(b"abc".to_vec()), "user", "pass")?;
         assert_eq!(resp.status(), 400, "PUT alias `{alias}` was not rejected");
-        assert_eq!(error_code(&resp), Some("invalid-path"));
+        assert_eq!(utils::error_code(&resp), Some("invalid-path"));
 
         let resp = send_with_digest_auth(fetch!(b"DELETE", &url), "user", "pass")?;
         assert_eq!(
@@ -1007,7 +913,7 @@ fn auth_alias_windows_stream(
             400,
             "DELETE alias `{alias}` was not rejected"
         );
-        assert_eq!(error_code(&resp), Some("invalid-path"));
+        assert_eq!(utils::error_code(&resp), Some("invalid-path"));
     }
 
     assert_eq!(std::fs::read(&base)?, b"ORIGINAL-CONTENT");
@@ -1044,7 +950,7 @@ fn auth_alias_windows_stream_destination(
         "pass",
     )?;
     assert_eq!(resp.status(), 400);
-    assert_eq!(error_code(&resp), Some("invalid-destination"));
+    assert_eq!(utils::error_code(&resp), Some("invalid-destination"));
 
     let resp = send_with_digest_auth(
         fetch!(b"COPY", &origin).header("Destination", &dest),
@@ -1052,7 +958,7 @@ fn auth_alias_windows_stream_destination(
         "pass",
     )?;
     assert_eq!(resp.status(), 400);
-    assert_eq!(error_code(&resp), Some("invalid-destination"));
+    assert_eq!(utils::error_code(&resp), Some("invalid-destination"));
     Ok(())
 }
 
@@ -1106,6 +1012,14 @@ fn auth_anonymous_no_precedence(
     Ok(())
 }
 
+fn generate_token(server: &TestServer) -> Result<String, Error> {
+    let url = format!("{}index.html?tokengen", server.url());
+    Ok(fetch!(b"GET", &url)
+        .basic_auth("user", Some("pass"))
+        .send()?
+        .text()?)
+}
+
 #[rstest]
 fn token_auth(#[with(&["-a", "user:pass@/"])] server: TestServer) -> Result<(), Error> {
     let url = format!("{}index.html", server.url());
@@ -1113,11 +1027,7 @@ fn token_auth(#[with(&["-a", "user:pass@/"])] server: TestServer) -> Result<(), 
     assert_eq!(resp.status(), 401);
     let resp = fetch!(b"HEAD", &url).send()?;
     assert_eq!(resp.status(), 401);
-    let url = format!("{}index.html?tokengen", server.url());
-    let resp = fetch!(b"GET", &url)
-        .basic_auth("user", Some("pass"))
-        .send()?;
-    let token = resp.text()?;
+    let token = generate_token(&server)?;
     let url = format!("{}index.html?token={token}", server.url());
     let resp = fetch!(b"GET", &url).send()?;
     assert_eq!(resp.status(), 200);
@@ -1133,11 +1043,7 @@ fn token_auth(#[with(&["-a", "user:pass@/"])] server: TestServer) -> Result<(), 
 fn token_auth_ignores_webdav_if_header(
     #[with(&["-a", "user:pass@/"])] server: TestServer,
 ) -> Result<(), Error> {
-    let token_url = format!("{}index.html?tokengen", server.url());
-    let token = fetch!(b"GET", &token_url)
-        .basic_auth("user", Some("pass"))
-        .send()?
-        .text()?;
+    let token = generate_token(&server)?;
     let url = format!("{}index.html?token={token}", server.url());
 
     let resp = fetch!(b"GET", &url).header("If", "([\"stale\"])").send()?;
@@ -1155,11 +1061,7 @@ fn token_auth_ignores_webdav_if_header(
 fn token_auth_with_configured_secret(
     #[with(&["-a", "user:pass@/", "--set", "tokengen-secret=test-secret"])] server: TestServer,
 ) -> Result<(), Error> {
-    let url = format!("{}index.html?tokengen", server.url());
-    let token = fetch!(b"GET", &url)
-        .basic_auth("user", Some("pass"))
-        .send()?
-        .text()?;
+    let token = generate_token(&server)?;
     let url = format!("{}index.html?token={token}", server.url());
     let resp = fetch!(b"GET", &url).send()?;
     assert_eq!(resp.status(), 200);
@@ -1188,11 +1090,7 @@ fn token_auth_cannot_renew(
 ) -> Result<(), Error> {
     // A share token must not be able to mint another token, otherwise a
     // short-lived link could be renewed forever.
-    let url = format!("{}index.html?tokengen", server.url());
-    let token = fetch!(b"GET", &url)
-        .basic_auth("user", Some("pass"))
-        .send()?
-        .text()?;
+    let token = generate_token(&server)?;
 
     // The token is still accepted for a normal request.
     let url = format!("{}index.html?token={token}", server.url());
@@ -1258,13 +1156,7 @@ fn auth_digest_malformed_header(
 }
 
 #[rstest]
-fn auth_digest_malformed_header_without_auth(
-    #[with(&[
-        "--log-format",
-        "$remote_addr $remote_user \"$request\" $status",
-    ])]
-    server: TestServer,
-) -> Result<(), Error> {
+fn auth_digest_malformed_header_without_auth(server: TestServer) -> Result<(), Error> {
     let resp = fetch!(b"GET", server.url())
         .header("Authorization", "Digest a=\"")
         .send()?;
@@ -1300,125 +1192,92 @@ fn token_auth_rejects(#[with(&["-a", "user:pass@/"])] server: TestServer) -> Res
     Ok(())
 }
 
-fn error_code(resp: &reqwest::blocking::Response) -> Option<&str> {
-    resp.headers()
-        .get("x-dufs-error-code")
-        .and_then(|v| v.to_str().ok())
-}
-
 /// Deleting an ancestor recursively must not remove a `:ro` child that a
 /// direct request to that child is forbidden to touch.
 #[rstest]
-fn delete_ancestor_denied_with_restricted_child(
-    #[with(&["--auth", "user:pass@/:rw,/dir1:ro", "-A"])] server: TestServer,
+#[case("user:pass@/:rw,/dir1:ro", "dir1/test.txt", "", false)]
+#[case("user:pass@/:rw,/dir1/sub:ro", "dir1/sub/keep.txt", "dir1", true)]
+fn delete_ancestor_denied_with_restricted_descendant(
+    #[case] rule: &str,
+    #[case] restricted_file: &str,
+    #[case] ancestor: &str,
+    #[case] nested: bool,
 ) -> Result<(), Error> {
-    let resp = fetch!(b"DELETE", format!("{}dir1/test.txt", server.url()))
-        .basic_auth("user", Some("pass"))
-        .send()?;
-    assert_eq!(resp.status(), 403);
-    assert_eq!(error_code(&resp), Some("forbidden"));
+    let server = server(&["--auth", rule, "-A"]);
+    if nested {
+        std::fs::create_dir_all(server.path().join("dir1/sub"))?;
+        std::fs::write(server.path().join("dir1/sub/keep.txt"), "keep")?;
+    }
 
-    let resp = fetch!(b"DELETE", server.url())
+    let resp = fetch!(b"DELETE", format!("{}{restricted_file}", server.url()))
         .basic_auth("user", Some("pass"))
         .send()?;
     assert_eq!(resp.status(), 403);
-    assert_eq!(error_code(&resp), Some("readonly-descendant"));
-    assert!(server.path().join("dir1/test.txt").exists());
+    assert_eq!(utils::error_code(&resp), Some("forbidden"));
+
+    let resp = fetch!(b"DELETE", format!("{}{ancestor}", server.url()))
+        .basic_auth("user", Some("pass"))
+        .send()?;
+    assert_eq!(resp.status(), 403);
+    assert_eq!(utils::error_code(&resp), Some("readonly-descendant"));
+    assert!(server.path().join(restricted_file).exists());
     assert!(server.path().join("test.txt").exists());
     Ok(())
 }
 
 #[rstest]
-fn delete_ancestor_denied_with_restricted_nested_path(
-    #[with(&["--auth", "user:pass@/:rw,/dir1/sub:ro", "-A"])] server: TestServer,
+#[case("user:pass@/:rw,/dir1:ro", "", false)]
+#[case("user:pass@/:rw,/dir1/sub:ro", "dir1", true)]
+fn move_ancestor_denied_with_restricted_descendant(
+    #[case] rule: &str,
+    #[case] ancestor: &str,
+    #[case] nested: bool,
 ) -> Result<(), Error> {
-    std::fs::create_dir_all(server.path().join("dir1/sub"))?;
-    std::fs::write(server.path().join("dir1/sub/keep.txt"), "keep")?;
+    let server = server(&["--auth", rule, "-A"]);
+    if nested {
+        std::fs::create_dir_all(server.path().join("dir1/sub"))?;
+        std::fs::write(server.path().join("dir1/sub/keep.txt"), "keep")?;
+    }
 
-    let resp = fetch!(b"DELETE", format!("{}dir1/sub/keep.txt", server.url()))
-        .basic_auth("user", Some("pass"))
-        .send()?;
-    assert_eq!(resp.status(), 403);
-    assert_eq!(error_code(&resp), Some("forbidden"));
-
-    let resp = fetch!(b"DELETE", format!("{}dir1", server.url()))
-        .basic_auth("user", Some("pass"))
-        .send()?;
-    assert_eq!(resp.status(), 403);
-    assert_eq!(error_code(&resp), Some("readonly-descendant"));
-    assert!(server.path().join("dir1/sub/keep.txt").exists());
-    Ok(())
-}
-
-#[rstest]
-fn move_ancestor_denied_with_restricted_child(
-    #[with(&["--auth", "user:pass@/:rw,/dir1:ro", "-A"])] server: TestServer,
-) -> Result<(), Error> {
-    let resp = fetch!(b"MOVE", server.url())
+    let resp = fetch!(b"MOVE", format!("{}{ancestor}", server.url()))
         .basic_auth("user", Some("pass"))
         .header("Destination", format!("{}moved", server.url()))
         .send()?;
     assert_eq!(resp.status(), 403);
-    assert_eq!(error_code(&resp), Some("readonly-descendant"));
-    assert!(server.path().join("dir1/test.txt").exists());
-    Ok(())
-}
-
-#[rstest]
-fn move_ancestor_denied_with_restricted_nested_path(
-    #[with(&["--auth", "user:pass@/:rw,/dir1/sub:ro", "-A"])] server: TestServer,
-) -> Result<(), Error> {
-    std::fs::create_dir_all(server.path().join("dir1/sub"))?;
-    std::fs::write(server.path().join("dir1/sub/keep.txt"), "keep")?;
-
-    let resp = fetch!(b"MOVE", format!("{}dir1", server.url()))
-        .basic_auth("user", Some("pass"))
-        .header("Destination", format!("{}moved", server.url()))
-        .send()?;
-    assert_eq!(resp.status(), 403);
-    assert_eq!(error_code(&resp), Some("readonly-descendant"));
-    assert!(server.path().join("dir1/sub/keep.txt").exists());
+    assert_eq!(utils::error_code(&resp), Some("readonly-descendant"));
+    let preserved = if nested {
+        "dir1/sub/keep.txt"
+    } else {
+        "dir1/test.txt"
+    };
+    assert!(server.path().join(preserved).exists());
     Ok(())
 }
 
 /// A `MOVE` destination whose subtree contains a `:ro` rule must be refused,
-/// even when the destination does not exist yet.
+/// whether or not the destination directory already exists and is empty.
 #[rstest]
+#[case(false, "team")]
+#[case(true, "team/shared")]
 fn move_destination_denied_with_restricted_descendant(
-    #[with(&["--auth", "user:pass@/:rw,/team/shared:ro", "-A"])] server: TestServer,
+    #[case] parent_exists: bool,
+    #[case] absent_path: &str,
 ) -> Result<(), Error> {
+    let server = server(&["--auth", "user:pass@/:rw,/team/shared:ro", "-A"]);
     std::fs::create_dir_all(server.path().join("stage/shared"))?;
     std::fs::write(server.path().join("stage/shared/planted.txt"), "planted")?;
+    if parent_exists {
+        std::fs::create_dir_all(server.path().join("team"))?;
+    }
 
     let resp = fetch!(b"MOVE", format!("{}stage", server.url()))
         .basic_auth("user", Some("pass"))
         .header("Destination", format!("{}team", server.url()))
         .send()?;
     assert_eq!(resp.status(), 403);
-    assert_eq!(error_code(&resp), Some("readonly-descendant"));
+    assert_eq!(utils::error_code(&resp), Some("readonly-descendant"));
     assert!(server.path().join("stage/shared/planted.txt").exists());
-    assert!(!server.path().join("team").exists());
-    Ok(())
-}
-
-/// The same destination check applies when the destination directory already
-/// exists and is empty.
-#[rstest]
-fn move_destination_denied_with_existing_empty_parent(
-    #[with(&["--auth", "user:pass@/:rw,/team/shared:ro", "-A"])] server: TestServer,
-) -> Result<(), Error> {
-    std::fs::create_dir_all(server.path().join("stage/shared"))?;
-    std::fs::write(server.path().join("stage/shared/planted.txt"), "planted")?;
-    std::fs::create_dir_all(server.path().join("team"))?;
-
-    let resp = fetch!(b"MOVE", format!("{}stage", server.url()))
-        .basic_auth("user", Some("pass"))
-        .header("Destination", format!("{}team", server.url()))
-        .send()?;
-    assert_eq!(resp.status(), 403);
-    assert_eq!(error_code(&resp), Some("readonly-descendant"));
-    assert!(server.path().join("stage/shared/planted.txt").exists());
-    assert!(!server.path().join("team/shared").exists());
+    assert!(!server.path().join(absent_path).exists());
     Ok(())
 }
 

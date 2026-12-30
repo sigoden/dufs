@@ -9,28 +9,53 @@ use fixtures::{port, tmpdir, wait_for_port, CommandSpawn, Error, Port};
 use assert_fs::fixture::{PathChild, TempDir};
 use rstest::rstest;
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
-#[rstest]
-#[case(&["-a", "user:pass@/:rw", "--log-format", "$remote_user"], false)]
-#[case(&["-a", "user:pass@/:rw", "--log-format", "$remote_user"], true)]
-fn log_remote_user(
-    tmpdir: TempDir,
-    port: Port,
-    #[case] args: &[&str],
-    #[case] is_basic: bool,
-) -> Result<(), Error> {
-    let mut child = Command::new(assert_cmd::cargo::cargo_bin!())
+fn spawn_with_stdout(
+    tmpdir: &TempDir,
+    port: &Port,
+    args: &[&str],
+    stdout: Stdio,
+) -> Result<Child, Error> {
+    let child = Command::new(assert_cmd::cargo::cargo_bin!())
         .arg(tmpdir.path())
         .arg("-p")
         .arg(port.to_string())
         .args(args)
-        .stdout(Stdio::piped())
+        .stdout(stdout)
         .spawn_locked()?;
+    wait_for_port(port);
+    Ok(child)
+}
 
-    wait_for_port(&port);
+/// Server whose logs are read from stdout; only use when the test actually
+/// drains stdout, otherwise an unread pipe could fill up and hang the server.
+fn spawn_server_with_stdout(tmpdir: &TempDir, port: &Port, args: &[&str]) -> Result<Child, Error> {
+    spawn_with_stdout(tmpdir, port, args, Stdio::piped())
+}
 
+/// Server used with `--log-file` or when stdout is not inspected.
+fn spawn_server(tmpdir: &TempDir, port: &Port, args: &[&str]) -> Result<Child, Error> {
+    spawn_with_stdout(tmpdir, port, args, Stdio::null())
+}
+
+fn last_stdout_line(child: &mut Child) -> Result<String, Error> {
     let stdout = child.stdout.as_mut().expect("Failed to get stdout");
+    let mut buf = [0; 2048];
+    let buf_len = stdout.read(&mut buf)?;
+    let output = std::str::from_utf8(&buf[0..buf_len])?;
+    Ok(output.lines().last().unwrap().to_owned())
+}
+
+#[rstest]
+#[case(false)]
+#[case(true)]
+fn log_remote_user(tmpdir: TempDir, port: Port, #[case] is_basic: bool) -> Result<(), Error> {
+    let mut child = spawn_server_with_stdout(
+        &tmpdir,
+        &port,
+        &["-a", "user:pass@/:rw", "--log-format", "$remote_user"],
+    )?;
 
     let req_builder = fetch!(b"GET", &format!("http://localhost:{port}"));
 
@@ -41,12 +66,7 @@ fn log_remote_user(
     };
 
     assert_eq!(resp.status(), 200);
-
-    let mut buf = [0; 2048];
-    let buf_len = stdout.read(&mut buf)?;
-    let output = std::str::from_utf8(&buf[0..buf_len])?;
-
-    assert!(output.lines().last().unwrap().ends_with("user"));
+    assert!(last_stdout_line(&mut child)?.ends_with("user"));
 
     child.kill()?;
     Ok(())
@@ -54,17 +74,11 @@ fn log_remote_user(
 
 #[rstest]
 fn log_remote_user_escapes_control_chars(tmpdir: TempDir, port: Port) -> Result<(), Error> {
-    let mut child = Command::new(assert_cmd::cargo::cargo_bin!())
-        .arg(tmpdir.path())
-        .arg("-p")
-        .arg(port.to_string())
-        .args(["-a", "user:pass@/:rw", "--log-format", "$remote_user"])
-        .stdout(Stdio::piped())
-        .spawn_locked()?;
-
-    wait_for_port(&port);
-
-    let stdout = child.stdout.as_mut().expect("Failed to get stdout");
+    let mut child = spawn_server_with_stdout(
+        &tmpdir,
+        &port,
+        &["-a", "user:pass@/:rw", "--log-format", "$remote_user"],
+    )?;
 
     let username = "nobody\n10.13.37.1 admin \"DELETE /private/secret.txt\" 204\nx";
     let credentials = STANDARD.encode(format!("{username}:pw"));
@@ -73,14 +87,7 @@ fn log_remote_user_escapes_control_chars(tmpdir: TempDir, port: Port) -> Result<
         .send()?;
     assert_eq!(resp.status(), 401);
 
-    let mut buf = [0; 2048];
-    let buf_len = stdout.read(&mut buf)?;
-    let output = std::str::from_utf8(&buf[0..buf_len])?;
-
-    assert!(output
-        .lines()
-        .last()
-        .unwrap()
+    assert!(last_stdout_line(&mut child)?
         .ends_with(r#"nobody\x0a10.13.37.1 admin \"DELETE /private/secret.txt\" 204\x0ax"#));
 
     child.kill()?;
@@ -88,28 +95,13 @@ fn log_remote_user_escapes_control_chars(tmpdir: TempDir, port: Port) -> Result<
 }
 
 #[rstest]
-#[case(&["--log-format", ""])]
-fn no_log(tmpdir: TempDir, port: Port, #[case] args: &[&str]) -> Result<(), Error> {
-    let mut child = Command::new(assert_cmd::cargo::cargo_bin!())
-        .arg(tmpdir.path())
-        .arg("-p")
-        .arg(port.to_string())
-        .args(args)
-        .stdout(Stdio::piped())
-        .spawn_locked()?;
-
-    wait_for_port(&port);
-
-    let stdout = child.stdout.as_mut().expect("Failed to get stdout");
+fn no_log(tmpdir: TempDir, port: Port) -> Result<(), Error> {
+    let mut child = spawn_server_with_stdout(&tmpdir, &port, &["--log-format", ""])?;
 
     let resp = fetch!(b"GET", &format!("http://localhost:{port}")).send()?;
     assert_eq!(resp.status(), 200);
 
-    let mut buf = [0; 2048];
-    let buf_len = stdout.read(&mut buf)?;
-    let output = std::str::from_utf8(&buf[0..buf_len])?;
-
-    assert_eq!(output.lines().last().unwrap(), "");
+    assert_eq!(last_stdout_line(&mut child)?, "");
 
     child.kill()?;
     Ok(())
@@ -117,20 +109,16 @@ fn no_log(tmpdir: TempDir, port: Port, #[case] args: &[&str]) -> Result<(), Erro
 
 #[rstest]
 fn log_all_supported_variables_and_lazy_fields(tmpdir: TempDir, port: Port) -> Result<(), Error> {
-    let mut child = Command::new(assert_cmd::cargo::cargo_bin!())
-        .arg(tmpdir.path())
-        .arg("-p")
-        .arg(port.to_string())
-        .args([
+    let mut child = spawn_server_with_stdout(
+        &tmpdir,
+        &port,
+        &[
             "-a",
             "user:pass@/:rw",
             "--log-format",
             "$request_method|$request_uri|$http_user_agent|$remote_user|$log_level",
-        ])
-        .stdout(Stdio::piped())
-        .spawn_locked()?;
-    wait_for_port(&port);
-    let stdout = child.stdout.as_mut().expect("Failed to get stdout");
+        ],
+    )?;
 
     let resp = fetch!(
         b"GET",
@@ -141,11 +129,8 @@ fn log_all_supported_variables_and_lazy_fields(tmpdir: TempDir, port: Port) -> R
     .send()?;
     assert_eq!(resp.status(), 200);
 
-    let mut buf = [0; 2048];
-    let buf_len = stdout.read(&mut buf)?;
-    let output = std::str::from_utf8(&buf[0..buf_len])?;
     assert_eq!(
-        output.lines().last().unwrap(),
+        last_stdout_line(&mut child)?,
         "GET|/dir1/?x=hello world|agent/1|user|INFO"
     );
 
@@ -175,14 +160,7 @@ fn skip_internal_log(
     ];
     args.extend_from_slice(extra_args);
 
-    let mut child = Command::new(assert_cmd::cargo::cargo_bin!())
-        .arg(tmpdir.path())
-        .arg("-p")
-        .arg(port.to_string())
-        .args(&args)
-        .spawn_locked()?;
-
-    wait_for_port(&port);
+    let mut child = spawn_server(&tmpdir, &port, &args)?;
 
     let base = format!("http://localhost:{port}/{prefix}");
     let version = env!("CARGO_PKG_VERSION");
@@ -233,19 +211,16 @@ fn skip_internal_log(
 fn default_logs_internal_requests(tmpdir: TempDir, port: Port) -> Result<(), Error> {
     let log_path = tmpdir.child("access.log").path().display().to_string();
 
-    let mut child = Command::new(assert_cmd::cargo::cargo_bin!())
-        .arg(tmpdir.path())
-        .arg("-p")
-        .arg(port.to_string())
-        .args([
+    let mut child = spawn_server(
+        &tmpdir,
+        &port,
+        &[
             "--log-format",
             "$request_method|$request_uri|$status",
             "--log-file",
             &log_path,
-        ])
-        .spawn_locked()?;
-
-    wait_for_port(&port);
+        ],
+    )?;
 
     let version = env!("CARGO_PKG_VERSION");
     assert_eq!(

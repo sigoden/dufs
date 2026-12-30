@@ -1,5 +1,4 @@
 mod fixtures;
-mod utils;
 
 use fixtures::{server, Error, TestServer};
 use rstest::rstest;

@@ -5,38 +5,22 @@ use fixtures::{server, Error, TestServer};
 use rstest::rstest;
 
 #[rstest]
-#[case(server(&[] as &[&str]), true)]
-#[case(server(&["--hidden", ".git,index.html"]), false)]
-fn hidden_get_dir(#[case] server: TestServer, #[case] exist: bool) -> Result<(), Error> {
+#[case::default(&[] as &[&str], |_: &str| false)]
+#[case::literal(
+    &["--hidden", ".git,index.html"],
+    |path: &str| path == ".git/" || path == "index.html"
+)]
+#[case::glob(&["--hidden", "*.html"], |path: &str| path.ends_with(".html"))]
+#[case::invalid_pattern(&["--hidden", "["], |_: &str| false)]
+fn hidden_get_dir(#[case] args: &[&str], #[case] excluded: fn(&str) -> bool) -> Result<(), Error> {
+    let server = server(args);
     let resp = reqwest::blocking::get(server.url())?;
-    assert_eq!(resp.status(), 200);
-    let mut paths = utils::retrieve_index_paths(&resp.text()?);
-    paths.sort();
-    let mut expected: Vec<String> = fixtures::root_entries()
+    let expected: Vec<String> = fixtures::root_entries()
         .into_iter()
-        .filter(|path| exist || (*path != ".git/" && *path != "index.html"))
+        .filter(|path| !excluded(path))
         .map(str::to_owned)
         .collect();
-    expected.sort();
-    assert_eq!(paths, expected);
-    Ok(())
-}
-
-#[rstest]
-#[case(server(&[] as &[&str]), true)]
-#[case(server(&["--hidden", "*.html"]), false)]
-fn hidden_get_dir2(#[case] server: TestServer, #[case] exist: bool) -> Result<(), Error> {
-    let resp = reqwest::blocking::get(server.url())?;
-    assert_eq!(resp.status(), 200);
-    let mut paths = utils::retrieve_index_paths(&resp.text()?);
-    paths.sort();
-    let mut expected: Vec<String> = fixtures::root_entries()
-        .into_iter()
-        .filter(|path| exist || !path.ends_with(".html"))
-        .map(str::to_owned)
-        .collect();
-    expected.sort();
-    assert_eq!(paths, expected);
+    assert_resp_paths!(resp, expected);
     Ok(())
 }
 
@@ -87,23 +71,6 @@ fn hidden_dir_only(
     assert_eq!(resp.status(), 200);
     let paths = utils::retrieve_index_paths(&resp.text()?);
     assert_eq!(paths.len(), count);
-    Ok(())
-}
-
-#[rstest]
-fn hidden_invalid_pattern_is_ignored(
-    #[with(&["--hidden", "["])] server: TestServer,
-) -> Result<(), Error> {
-    let resp = reqwest::blocking::get(server.url())?;
-    assert_eq!(resp.status(), 200);
-    let mut paths = utils::retrieve_index_paths(&resp.text()?);
-    paths.sort();
-    let mut expected: Vec<String> = fixtures::root_entries()
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    expected.sort();
-    assert_eq!(paths, expected);
     Ok(())
 }
 

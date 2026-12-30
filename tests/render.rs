@@ -5,10 +5,13 @@ use fixtures::{server, Error, TestServer, BIN_FILE, DIR_NO_FOUND, DIR_NO_INDEX, 
 use rstest::rstest;
 
 #[rstest]
-fn render_index(#[with(&["--render-index"])] server: TestServer) -> Result<(), Error> {
+#[case(&["--render-index"])]
+#[case(&["--render-try-index"])]
+#[case(&["--render-spa"])]
+fn render_root_index(#[case] args: &[&str]) -> Result<(), Error> {
+    let server = server(args);
     let resp = reqwest::blocking::get(server.url())?;
-    let text = resp.text()?;
-    assert_eq!(text, "This is index.html");
+    assert_eq!(resp.text()?, "This is index.html");
     Ok(())
 }
 
@@ -16,14 +19,6 @@ fn render_index(#[with(&["--render-index"])] server: TestServer) -> Result<(), E
 fn render_index2(#[with(&["--render-index"])] server: TestServer) -> Result<(), Error> {
     let resp = reqwest::blocking::get(format!("{}{}", server.url(), DIR_NO_INDEX))?;
     assert_eq!(resp.status(), 404);
-    Ok(())
-}
-
-#[rstest]
-fn render_try_index(#[with(&["--render-try-index"])] server: TestServer) -> Result<(), Error> {
-    let resp = reqwest::blocking::get(server.url())?;
-    let text = resp.text()?;
-    assert_eq!(text, "This is index.html");
     Ok(())
 }
 
@@ -90,14 +85,6 @@ fn render_try_index4(#[case] server: TestServer, #[case] searched: bool) -> Resu
 }
 
 #[rstest]
-fn render_spa(#[with(&["--render-spa"])] server: TestServer) -> Result<(), Error> {
-    let resp = reqwest::blocking::get(server.url())?;
-    let text = resp.text()?;
-    assert_eq!(text, "This is index.html");
-    Ok(())
-}
-
-#[rstest]
 fn render_spa2(#[with(&["--render-spa"])] server: TestServer) -> Result<(), Error> {
     let resp = reqwest::blocking::get(format!("{}{}", server.url(), DIR_NO_FOUND))?;
     let text = resp.text()?;
@@ -123,20 +110,33 @@ fn render_spa_dangling_index_falls_back_to_not_found(
 }
 
 #[rstest]
-#[case(&["--render-index"], 404)]
-#[case(&["--render-try-index"], 200)]
-#[case(&["--render-spa"], 404)]
-fn render_index_scope(#[case] render_args: &[&str], #[case] root_status: u16) -> Result<(), Error> {
-    let mut args = vec!["--auth", "guest:pass@/dir1"];
+#[case("guest:pass@/dir1", false, &["--render-index"], 404)]
+#[case("guest:pass@/dir1", false, &["--render-try-index"], 200)]
+#[case("guest:pass@/dir1", false, &["--render-spa"], 404)]
+#[case("@/dir1", true, &["--render-index"], 404)]
+#[case("@/dir1", true, &["--render-try-index"], 200)]
+#[case("@/dir1", true, &["--render-spa"], 404)]
+fn render_index_scope(
+    #[case] auth: &str,
+    #[case] anonymous: bool,
+    #[case] render_args: &[&str],
+    #[case] root_status: u16,
+) -> Result<(), Error> {
+    let mut args = vec!["--auth", auth];
     args.extend_from_slice(render_args);
     let server = server(&args);
     let client = reqwest::blocking::Client::new();
 
+    let send = |request: reqwest::blocking::RequestBuilder| -> Result<_, Error> {
+        if anonymous {
+            Ok(request.send()?)
+        } else {
+            Ok(request.basic_auth("guest", Some("pass")).send()?)
+        }
+    };
+
     // `dir1` is allowed, but the root index.html is not.
-    let resp = client
-        .get(server.url())
-        .basic_auth("guest", Some("pass"))
-        .send()?;
+    let resp = send(client.get(server.url()))?;
     assert_eq!(resp.status(), root_status);
     let text = resp.text()?;
     assert!(!text.contains("This is index.html"));
@@ -145,36 +145,7 @@ fn render_index_scope(#[case] render_args: &[&str], #[case] root_status: u16) ->
     }
 
     // The index inside the allowed directory is still rendered.
-    let resp = client
-        .get(format!("{}dir1/", server.url()))
-        .basic_auth("guest", Some("pass"))
-        .send()?;
-    assert_eq!(resp.status(), 200);
-    assert_eq!(resp.text()?, "This is dir1/index.html");
-    Ok(())
-}
-
-#[rstest]
-#[case(&["--render-index"], 404)]
-#[case(&["--render-try-index"], 200)]
-#[case(&["--render-spa"], 404)]
-fn render_index_scope_anonymous(
-    #[case] render_args: &[&str],
-    #[case] root_status: u16,
-) -> Result<(), Error> {
-    let mut args = vec!["--auth", "@/dir1"];
-    args.extend_from_slice(render_args);
-    let server = server(&args);
-
-    let resp = reqwest::blocking::get(server.url())?;
-    assert_eq!(resp.status(), root_status);
-    let text = resp.text()?;
-    assert!(!text.contains("This is index.html"));
-    if root_status == 200 {
-        assert!(utils::retrieve_index_paths(&text).contains(&"dir1/".to_string()));
-    }
-
-    let resp = reqwest::blocking::get(format!("{}dir1/", server.url()))?;
+    let resp = send(client.get(format!("{}dir1/", server.url())))?;
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.text()?, "This is dir1/index.html");
     Ok(())

@@ -29,8 +29,7 @@ pub fn digest_authorization(
     username: &str,
     password: &str,
 ) -> Result<String> {
-    let answer = get_answer(&request_builder, challenge.headers(), username, password)?
-        .ok_or_else(|| anyhow!("No digest challenge"))?;
+    let answer = calculate_answer(&request_builder, challenge.headers(), username, password)?;
     Ok(answer.to_header_string())
 }
 
@@ -40,37 +39,21 @@ fn try_digest_auth(
     username: &str,
     password: &str,
 ) -> Result<Response> {
-    if let Some(answer) = get_answer(
+    let answer = calculate_answer(
         &request_builder,
         first_response.headers(),
         username,
         password,
-    )? {
-        return Ok(request_builder
-            .header(AUTHORIZATION, answer.to_header_string())
-            .send()?);
-    };
-
-    Ok(first_response)
+    )?;
+    Ok(request_builder
+        .header(AUTHORIZATION, answer.to_header_string())
+        .send()?)
 }
 
 fn try_clone_request_builder(request_builder: &RequestBuilder) -> Result<RequestBuilder> {
     request_builder
         .try_clone()
         .ok_or_else(|| anyhow!("Request body must not be a stream"))
-}
-
-fn get_answer(
-    request_builder: &RequestBuilder,
-    first_response: &HeaderMap,
-    username: &str,
-    password: &str,
-) -> Result<Option<AuthorizationHeader>> {
-    let answer = calculate_answer(request_builder, first_response, username, password);
-    match answer {
-        Ok(answer) => Ok(Some(answer)),
-        Err(error) => Err(error),
-    }
 }
 
 fn calculate_answer(
