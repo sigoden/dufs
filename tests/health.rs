@@ -8,17 +8,11 @@ const HEALTH_CHECK_PATH: &str = "__dufs__/health";
 const HEALTH_CHECK_RESPONSE: &str = r#"{"status":"OK"}"#;
 
 #[rstest]
-fn normal_health(server: TestServer) -> Result<(), Error> {
-    let resp = reqwest::blocking::get(format!("{}{HEALTH_CHECK_PATH}", server.url()))?;
-    assert_eq!(resp.text()?, HEALTH_CHECK_RESPONSE);
-    Ok(())
-}
-
-#[rstest]
-fn auth_health(
-    #[with(&["--auth", "user:pass@/:rw", "-A"])] server: TestServer,
-) -> Result<(), Error> {
-    let resp = reqwest::blocking::get(format!("{}{HEALTH_CHECK_PATH}", server.url()))?;
+#[case::normal(server(&[] as &[&str]), "")]
+#[case::auth(server(&["--auth", "user:pass@/:rw", "-A"]), "")]
+#[case::path_prefix(server(&["--path-prefix", "xyz"]), "xyz/")]
+fn health(#[case] server: TestServer, #[case] prefix: &str) -> Result<(), Error> {
+    let resp = reqwest::blocking::get(format!("{}{prefix}{HEALTH_CHECK_PATH}", server.url()))?;
     assert_eq!(resp.text()?, HEALTH_CHECK_RESPONSE);
     Ok(())
 }
@@ -40,12 +34,5 @@ fn head_health(server: TestServer) -> Result<(), Error> {
         HEALTH_CHECK_RESPONSE.len()
     );
     assert_eq!(resp.text()?, "");
-    Ok(())
-}
-
-#[rstest]
-fn path_prefix_health(#[with(&["--path-prefix", "xyz"])] server: TestServer) -> Result<(), Error> {
-    let resp = reqwest::blocking::get(format!("{}xyz/{HEALTH_CHECK_PATH}", server.url()))?;
-    assert_eq!(resp.text()?, HEALTH_CHECK_RESPONSE);
     Ok(())
 }

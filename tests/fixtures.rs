@@ -89,16 +89,14 @@ pub static DIR_NO_FOUND: &str = "dir-no-found/";
 pub static DIR_NO_INDEX: &str = "dir-no-index/";
 
 /// Directory names for testing hidden
-#[allow(dead_code)]
-pub static DIR_GIT: &str = ".git/";
+const DIR_GIT: &str = ".git/";
 
 /// Directory names for testings assets override
 #[allow(dead_code)]
 pub static DIR_ASSETS: &str = "dir-assets/";
 
 /// Directory names for testing purpose
-#[allow(dead_code)]
-pub static DIRECTORIES: &[&str] = &["dir1/", "dir2/", "dir3/", DIR_NO_INDEX, DIR_GIT, DIR_ASSETS];
+const DIRECTORIES: &[&str] = &["dir1/", "dir2/", "dir3/", DIR_NO_INDEX, DIR_GIT, DIR_ASSETS];
 
 /// Every entry the default fixture exposes at the repository root.
 #[allow(dead_code)]

@@ -10,6 +10,12 @@ use reqwest::header::{
 use reqwest::{Method, StatusCode};
 use rstest::rstest;
 
+fn head_validator(url: &str, header: HeaderName) -> Result<String, Error> {
+    let resp = fetch!(b"HEAD", url).send()?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    Ok(resp.headers()[header].to_str()?.to_owned())
+}
+
 #[rstest]
 #[case(IF_UNMODIFIED_SINCE, 1, StatusCode::OK)]
 #[case(IF_UNMODIFIED_SINCE, 0, StatusCode::OK)]
@@ -23,14 +29,11 @@ fn get_file_with_if_modified_since_condition(
     #[case] expected_code: StatusCode,
     server: TestServer,
 ) -> Result<(), Error> {
-    let resp = fetch!(b"HEAD", format!("{}index.html", server.url())).send()?;
-
-    let last_modified = resp
-        .headers()
-        .get(LAST_MODIFIED)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|s| rfc2822::parse(s).ok())
-        .expect("Received no valid last modified header");
+    let last_modified = rfc2822::parse(&head_validator(
+        &format!("{}index.html", server.url()),
+        LAST_MODIFIED,
+    )?)
+    .expect("Received no valid last modified header");
 
     let req_modified_time = last_modified
         .checked_add(Span::new().days(duration_after_file_modified))?
@@ -64,16 +67,10 @@ fn get_file_with_etag_match(
     #[case] expected_code: StatusCode,
     server: TestServer,
 ) -> Result<(), Error> {
-    let resp = fetch!(b"HEAD", format!("{}index.html", server.url())).send()?;
-
-    let etag = resp
-        .headers()
-        .get(ETAG)
-        .and_then(|h| h.to_str().ok())
-        .expect("Received no valid etag header");
+    let etag = head_validator(&format!("{}index.html", server.url()), ETAG)?;
 
     let resp = fetch!(b"GET", format!("{}index.html", server.url()))
-        .header(header_condition, etag_modifier(etag))
+        .header(header_condition, etag_modifier(&etag))
         .send()?;
 
     assert_eq!(resp.status(), expected_code);
@@ -120,12 +117,8 @@ fn validators_are_file_specific_and_change_on_write(server: TestServer) -> Resul
     let url_a = format!("{}test.txt", server.url());
     let url_b = format!("{}index.html", server.url());
 
-    let head_a = fetch!(b"HEAD", &url_a).send()?;
-    assert_eq!(head_a.status(), StatusCode::OK);
-    let etag_a = head_a.headers()[ETAG].to_str()?.to_owned();
-    let head_b = fetch!(b"HEAD", &url_b).send()?;
-    assert_eq!(head_b.status(), StatusCode::OK);
-    let etag_b = head_b.headers()[ETAG].to_str()?.to_owned();
+    let etag_a = head_validator(&url_a, ETAG)?;
+    let etag_b = head_validator(&url_b, ETAG)?;
     assert_ne!(etag_a, etag_b, "distinct files must have distinct ETags");
 
     // A validator from another file must not turn a full response into 304.
@@ -137,9 +130,7 @@ fn validators_are_file_specific_and_change_on_write(server: TestServer) -> Resul
 
     let old_etag = etag_a.clone();
     std::fs::write(server.path().join("test.txt"), "updated content")?;
-    let head_a = fetch!(b"HEAD", &url_a).send()?;
-    assert_eq!(head_a.status(), StatusCode::OK);
-    let new_etag = head_a.headers()[ETAG].to_str()?.to_owned();
+    let new_etag = head_validator(&url_a, ETAG)?;
     assert_ne!(
         new_etag, old_etag,
         "ETag must change after writing the file"

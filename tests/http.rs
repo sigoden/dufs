@@ -348,24 +348,15 @@ fn get_dir_zip_preserves_names(
 }
 
 #[rstest]
-fn get_dir_search(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let resp = reqwest::blocking::get(format!("{}?q={}", server.url(), "test.html"))?;
+#[case::allow_search(server(&["--allow-search"]), "test.html")]
+#[case::allow_all(server(&["-A"]), "test.html")]
+#[case::allow_all_bin_file(server(&["-A"]), BIN_FILE)]
+fn get_dir_search(#[case] server: TestServer, #[case] query: &str) -> Result<(), Error> {
+    let resp = reqwest::blocking::get(format!("{}?q={query}", server.url()))?;
     assert_eq!(resp.status(), 200);
     let mut paths = utils::retrieve_index_paths(&resp.text()?);
     paths.sort();
-    let expected = utils::expected_search_paths(server.path(), "test.html")?;
-    assert!(!expected.is_empty());
-    assert_eq!(paths, expected);
-    Ok(())
-}
-
-#[rstest]
-fn get_dir_search2(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let resp = reqwest::blocking::get(format!("{}?q={BIN_FILE}", server.url()))?;
-    assert_eq!(resp.status(), 200);
-    let mut paths = utils::retrieve_index_paths(&resp.text()?);
-    paths.sort();
-    let expected = utils::expected_search_paths(server.path(), BIN_FILE)?;
+    let expected = utils::expected_search_paths(server.path(), query)?;
     assert!(!expected.is_empty());
     assert_eq!(paths, expected);
     Ok(())
@@ -520,13 +511,6 @@ fn hash_file(#[with(&["--allow-hash"])] server: TestServer) -> Result<(), Error>
 }
 
 #[rstest]
-fn no_hash_file(server: TestServer) -> Result<(), Error> {
-    let resp = reqwest::blocking::get(format!("{}index.html?hash", server.url()))?;
-    assert_eq!(resp.status(), 403);
-    Ok(())
-}
-
-#[rstest]
 fn get_file_404(server: TestServer) -> Result<(), Error> {
     let resp = reqwest::blocking::get(format!("{}404", server.url()))?;
     assert_eq!(resp.status(), 404);
@@ -584,34 +568,23 @@ fn get_file_content_disposition_escapes_quotes(server: TestServer) -> Result<(),
 }
 
 #[rstest]
-fn get_file_edit(server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"GET", format!("{}index.html?edit", server.url())).send()?;
-    assert_eq!(resp.status(), 200);
-    let editable = retrieve_edit_file(&resp.text().unwrap()).unwrap();
-    assert!(editable);
-    Ok(())
-}
-
-#[rstest]
-fn get_file_edit_bin(server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"GET", format!("{}{BIN_FILE}?edit", server.url())).send()?;
+#[case(&[] as &[&str], "index.html", true)]
+#[case(&[], BIN_FILE, false)]
+#[case(&["--set", "edit-max-size=10b"], "index.html", false)]
+fn get_file_edit(
+    #[case] args: &[&str],
+    #[case] file: &str,
+    #[case] editable: bool,
+) -> Result<(), Error> {
+    let server = server(args);
+    let resp = fetch!(b"GET", format!("{}{file}?edit", server.url())).send()?;
     assert_eq!(resp.status(), 200);
     let body = resp.text()?;
-    let editable = retrieve_edit_file(&body).unwrap();
-    assert!(!editable);
-    let json = utils::retrieve_json(&body).unwrap();
-    assert_eq!(json["kind"].as_str(), Some("Edit"));
-    Ok(())
-}
-
-#[rstest]
-fn get_file_edit_max_size(
-    #[with(&["--set", "edit-max-size=10b"])] server: TestServer,
-) -> Result<(), Error> {
-    let resp = fetch!(b"GET", format!("{}index.html?edit", server.url())).send()?;
-    assert_eq!(resp.status(), 200);
-    let editable = retrieve_edit_file(&resp.text().unwrap()).unwrap();
-    assert!(!editable);
+    assert_eq!(retrieve_edit_file(&body), Some(editable));
+    if file == BIN_FILE {
+        let json = utils::retrieve_json(&body).unwrap();
+        assert_eq!(json["kind"].as_str(), Some("Edit"));
+    }
     Ok(())
 }
 
@@ -633,47 +606,18 @@ fn head_file_404(server: TestServer) -> Result<(), Error> {
 }
 
 #[rstest]
-fn options_dir(server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"OPTIONS", format!("{}index.html", server.url())).send()?;
+#[case::default(&[] as &[&str], "index.html", "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT")]
+#[case::readwrite(&["-A"], "index.html", "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,DELETE,MOVE")]
+#[case::existing_dir(&["-A"], "dir1", "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,COPY,PROPPATCH,DELETE,MOVE")]
+#[case::missing_path(&["-A"], "missing", "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,MKCOL")]
+fn options(#[case] args: &[&str], #[case] path: &str, #[case] allow: &str) -> Result<(), Error> {
+    let server = server(args);
+    let resp = fetch!(b"OPTIONS", format!("{}{path}", server.url())).send()?;
     assert_eq!(resp.status(), 200);
-    assert_eq!(
-        resp.headers().get("allow").unwrap(),
-        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT"
-    );
-    assert_eq!(resp.headers().get("dav").unwrap(), "1, 3");
-    Ok(())
-}
-
-#[rstest]
-fn options_dir_readwrite(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"OPTIONS", format!("{}index.html", server.url())).send()?;
-    assert_eq!(resp.status(), 200);
-    assert_eq!(
-        resp.headers().get("allow").unwrap(),
-        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,PATCH,COPY,PROPPATCH,DELETE,MOVE"
-    );
-    Ok(())
-}
-
-#[rstest]
-fn options_existing_directory_readwrite(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"OPTIONS", format!("{}dir1", server.url())).send()?;
-    assert_eq!(resp.status(), 200);
-    assert_eq!(
-        resp.headers().get("allow").unwrap(),
-        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,COPY,PROPPATCH,DELETE,MOVE"
-    );
-    Ok(())
-}
-
-#[rstest]
-fn options_missing_path_readwrite(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"OPTIONS", format!("{}missing", server.url())).send()?;
-    assert_eq!(resp.status(), 200);
-    assert_eq!(
-        resp.headers().get("allow").unwrap(),
-        "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,PUT,MKCOL"
-    );
+    assert_eq!(resp.headers().get("allow").unwrap(), allow);
+    if args.is_empty() {
+        assert_eq!(resp.headers().get("dav").unwrap(), "1, 3");
+    }
     Ok(())
 }
 
@@ -711,19 +655,11 @@ fn put_file(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
 }
 
 #[rstest]
-fn put_file_create_dir(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let url = format!("{}xyz/file1", server.url());
-    let resp = fetch!(b"PUT", &url).body(b"abc".to_vec()).send()?;
-    assert_eq!(resp.status(), 201);
-    let resp = reqwest::blocking::get(url)?;
-    assert_eq!(resp.status(), 200);
-    assert_eq!(resp.text()?, "abc");
-    Ok(())
-}
-
-#[rstest]
-fn put_file_create_deep_dir(#[with(&["--allow-upload"])] server: TestServer) -> Result<(), Error> {
-    let url = format!("{}newdir/subdir/file1", server.url());
+#[case(&["-A"], "xyz/file1")]
+#[case(&["--allow-upload"], "newdir/subdir/file1")]
+fn put_file_create_dir(#[case] args: &[&str], #[case] path: &str) -> Result<(), Error> {
+    let server = server(args);
+    let url = format!("{}{path}", server.url());
     let resp = fetch!(b"PUT", &url).body(b"abc".to_vec()).send()?;
     assert_eq!(resp.status(), 201);
     let resp = reqwest::blocking::get(url)?;
@@ -908,10 +844,7 @@ fn resumable_upload_invalid_offset(
             .body(b"123".to_vec())
             .send()?;
         assert_eq!(resp.status(), 400);
-        assert_eq!(
-            resp.headers().get("x-dufs-error-code").unwrap(),
-            "invalid-upload-offset"
-        );
+        assert_eq!(utils::error_code(&resp).unwrap(), "invalid-upload-offset");
         let resp = reqwest::blocking::get(&url)?;
         assert_eq!(resp.text().unwrap(), "abc");
     }

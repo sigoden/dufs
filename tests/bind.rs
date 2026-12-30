@@ -130,10 +130,32 @@ where
 }
 
 #[cfg(unix)]
+fn wait_for_unix_socket<T>(
+    mut connect: impl FnMut() -> std::io::Result<T>,
+    desc: &str,
+    child: &mut std::process::Child,
+) -> Result<T, Error> {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match connect() {
+            Ok(stream) => return Ok(stream),
+            Err(_) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                child.kill()?;
+                return Err(format!("failed to connect to {desc}: {err}").into());
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
 #[rstest]
 fn bind_unix_socket(tmpdir: TempDir, port: Port) -> Result<(), Error> {
     use std::os::unix::net::UnixStream;
-    use std::time::{Duration, Instant};
 
     let sock_path = tmpdir.path().join("dufs.sock");
     let mut child = Command::new(assert_cmd::cargo::cargo_bin!())
@@ -145,19 +167,11 @@ fn bind_unix_socket(tmpdir: TempDir, port: Port) -> Result<(), Error> {
         .stdout(Stdio::piped())
         .spawn_locked()?;
 
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let mut stream = loop {
-        match UnixStream::connect(&sock_path) {
-            Ok(stream) => break stream,
-            Err(_) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(err) => {
-                child.kill()?;
-                return Err(format!("failed to connect to {}: {err}", sock_path.display()).into());
-            }
-        }
-    };
+    let mut stream = wait_for_unix_socket(
+        || UnixStream::connect(&sock_path),
+        &sock_path.display().to_string(),
+        &mut child,
+    )?;
     assert_eq!(raw_http_status_line(&mut stream)?, "HTTP/1.1 200 OK");
 
     child.kill()?;
@@ -172,7 +186,6 @@ fn bind_unix_socket(tmpdir: TempDir, port: Port) -> Result<(), Error> {
 fn bind_abstract_unix_socket(tmpdir: TempDir, port: Port) -> Result<(), Error> {
     use std::os::linux::net::SocketAddrExt;
     use std::os::unix::net::{SocketAddr, UnixStream};
-    use std::time::{Duration, Instant};
 
     let name = format!("dufs-test-{}-{port}", std::process::id());
     let addr = SocketAddr::from_abstract_name(name.as_bytes())?;
@@ -187,21 +200,11 @@ fn bind_abstract_unix_socket(tmpdir: TempDir, port: Port) -> Result<(), Error> {
         .stderr(Stdio::piped())
         .spawn_locked()?;
 
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let mut stream = loop {
-        match UnixStream::connect_addr(&addr) {
-            Ok(stream) => break stream,
-            Err(_) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(err) => {
-                child.kill()?;
-                return Err(
-                    format!("failed to connect to abstract socket `@{name}`: {err}").into(),
-                );
-            }
-        }
-    };
+    let mut stream = wait_for_unix_socket(
+        || UnixStream::connect_addr(&addr),
+        &format!("abstract socket `@{name}`"),
+        &mut child,
+    )?;
     assert_eq!(raw_http_status_line(&mut stream)?, "HTTP/1.1 200 OK");
 
     child.kill()?;

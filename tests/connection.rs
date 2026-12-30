@@ -93,14 +93,19 @@ fn unread_body_unauth_split_packet_preserves_keep_alive(
 }
 
 #[rstest]
-fn rejected_large_put_sets_connection_close(
-    #[with(&["-a", "user:pass@/:rw", "-A"])] server: TestServer,
+#[case::denied_put(&["-a", "user:pass@/:rw", "-A"], "PUT /denied.bin", 401)]
+#[case::rejected_dav_body(&["-A"], "DELETE /test.txt", 415)]
+fn rejected_large_body_sets_connection_close(
+    #[case] args: &[&str],
+    #[case] request_line: &str,
+    #[case] expected_status: u16,
 ) -> Result<(), Error> {
+    let server = server(args);
     let (mut stream, mut reader) = connect_raw(&server)?;
 
     let body = vec![b'x'; 128 * 1024];
     let head = format!(
-        "PUT /denied.bin HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: {}\r\n\r\n",
+        "{request_line} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: {}\r\n\r\n",
         server.port(),
         body.len()
     );
@@ -109,8 +114,9 @@ fn rejected_large_put_sets_connection_close(
     stream.flush()?;
 
     let (status, headers) = utils::read_http_response_head(&mut reader)?;
-    assert_eq!(status, 401);
+    assert_eq!(status, expected_status);
     assert_connection_close(&headers);
+    assert!(server.path().join("test.txt").exists());
     Ok(())
 }
 
@@ -228,11 +234,15 @@ fn case_insensitive_100_continue_is_accepted(
     Ok(())
 }
 
-#[rstest]
-fn idle_connection_closes_after_header_read_timeout(
-    #[with(&["--set", "header-read-timeout=100ms"])] server: TestServer,
+fn assert_server_closes_connection(
+    stream: &mut TcpStream,
+    prefix: &[u8],
+    context: &str,
 ) -> Result<(), Error> {
-    let (mut stream, _reader) = connect_raw(&server)?;
+    if !prefix.is_empty() {
+        stream.write_all(prefix)?;
+        stream.flush()?;
+    }
     let mut buf = [0u8; 1];
     match stream.read(&mut buf) {
         Ok(0) => {}
@@ -241,9 +251,17 @@ fn idle_connection_closes_after_header_read_timeout(
                 err.kind(),
                 std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::UnexpectedEof
             ) => {}
-        other => panic!("expected server to close idle connection, got {other:?}"),
+        other => panic!("expected server to close {context}, got {other:?}"),
     }
     Ok(())
+}
+
+#[rstest]
+fn idle_connection_closes_after_header_read_timeout(
+    #[with(&["--set", "header-read-timeout=100ms"])] server: TestServer,
+) -> Result<(), Error> {
+    let (mut stream, _reader) = connect_raw(&server)?;
+    assert_server_closes_connection(&mut stream, b"", "idle connection")
 }
 
 #[rstest]
@@ -253,19 +271,7 @@ fn stalled_h2_preface_times_out(
     let (mut stream, _reader) = connect_raw(&server)?;
     // A matching prefix of the HTTP/2 client preface stalls auto protocol
     // detection before hyper's HTTP/1 header timeout starts.
-    stream.write_all(b"P")?;
-    stream.flush()?;
-    let mut buf = [0u8; 1];
-    match stream.read(&mut buf) {
-        Ok(0) => {}
-        Err(err)
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::UnexpectedEof
-            ) => {}
-        other => panic!("expected server to close stalled preface, got {other:?}"),
-    }
-    Ok(())
+    assert_server_closes_connection(&mut stream, b"P", "stalled preface")
 }
 
 #[rstest]
@@ -393,27 +399,5 @@ fn rejected_dav_body_omits_100_continue(#[with(&["-A"])] server: TestServer) -> 
     assert!(!server.path().join("body-dir").exists());
     assert!(!server.path().join("copied.txt").exists());
     assert!(!server.path().join("moved.txt").exists());
-    Ok(())
-}
-
-#[rstest]
-fn rejected_dav_body_sets_connection_close(
-    #[with(&["-A"])] server: TestServer,
-) -> Result<(), Error> {
-    let (mut stream, mut reader) = connect_raw(&server)?;
-    let body = vec![b'x'; 128 * 1024];
-    let head = format!(
-        "DELETE /test.txt HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: {}\r\n\r\n",
-        server.port(),
-        body.len()
-    );
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(&body)?;
-    stream.flush()?;
-
-    let (status, headers) = utils::read_http_response_head(&mut reader)?;
-    assert_eq!(status, 415);
-    assert_connection_close(&headers);
-    assert!(server.path().join("test.txt").exists());
     Ok(())
 }

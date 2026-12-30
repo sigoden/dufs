@@ -26,29 +26,75 @@ fn assert_unique<T: std::hash::Hash + Eq + Clone + std::fmt::Debug>(items: &[T])
     assert_eq!(unique.len(), items.len(), "duplicate result in {items:?}");
 }
 
-fn json_path_names(body: &str) -> Result<Vec<String>, Error> {
-    let json: Value = serde_json::from_str(body)?;
-    Ok(json["paths"]
+fn json_path_names_from_value(json: &Value) -> Vec<String> {
+    json["paths"]
         .as_array()
         .unwrap()
         .iter()
         .map(|path| path["name"].as_str().unwrap().to_owned())
-        .collect())
+        .collect()
+}
+
+fn assert_truncated_search(
+    resp: reqwest::blocking::Response,
+    reason: &str,
+    allowed: &[String],
+    max_len: Option<usize>,
+) -> Result<(), Error> {
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-dufs-search-truncated").unwrap(),
+        reason
+    );
+    let text = resp.text()?;
+    let json: Value = serde_json::from_str(&text)?;
+    assert_eq!(json["search_truncated"], true);
+    assert_eq!(json["search_truncated_reason"], reason);
+    let names = json_path_names_from_value(&json);
+    if let Some(max_len) = max_len {
+        assert!(names.len() <= max_len, "{names:?}");
+    }
+    assert_unique(&names);
+    assert!(names.iter().all(|name| allowed.contains(name)));
+    Ok(())
 }
 
 #[rstest]
-fn search_default_is_unlimited(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let mut expected = write_matching_files(&server, 1005, "match-")?;
+#[case::default_unlimited(&["-A"], 1005, None)]
+#[case::exact_limit(&["-A", "--set", "search-max-results=10"], 10, Some("max_results"))]
+#[case::below_limit(&["-A", "--set", "search-max-results=10"], 9, None)]
+fn search_completeness(
+    #[case] args: &[&str],
+    #[case] count: usize,
+    #[case] truncated: Option<&str>,
+) -> Result<(), Error> {
+    let server = server(args);
+    let mut expected = write_matching_files(&server, count, "match-")?;
     expected.sort();
+
     let resp = reqwest::blocking::get(format!("{}?q=match-&json", server.url()))?;
     assert_eq!(resp.status(), 200);
-    assert!(resp.headers().get("x-dufs-search-truncated").is_none());
+    match truncated {
+        Some(reason) => assert_eq!(
+            resp.headers().get("x-dufs-search-truncated").unwrap(),
+            reason
+        ),
+        None => assert!(resp.headers().get("x-dufs-search-truncated").is_none()),
+    }
     let text = resp.text()?;
     let json: Value = serde_json::from_str(&text)?;
-    assert_eq!(json["paths"].as_array().unwrap().len(), 1005);
-    assert!(json.get("search_truncated").is_none());
-    assert!(json.get("search_truncated_reason").is_none());
-    let mut actual = json_path_names(&text)?;
+    assert_eq!(json["paths"].as_array().unwrap().len(), count);
+    match truncated {
+        Some(reason) => {
+            assert_eq!(json["search_truncated"], true);
+            assert_eq!(json["search_truncated_reason"], reason);
+        }
+        None => {
+            assert!(json.get("search_truncated").is_none());
+            assert!(json.get("search_truncated_reason").is_none());
+        }
+    }
+    let mut actual = json_path_names_from_value(&json);
     actual.sort();
     assert_eq!(actual, expected);
     Ok(())
@@ -61,19 +107,7 @@ fn search_max_results_truncates_and_reports(
     let generated = write_matching_files(&server, 12, "match-")?;
 
     let resp = reqwest::blocking::get(format!("{}?q=match-&json", server.url()))?;
-    assert_eq!(resp.status(), 200);
-    assert_eq!(
-        resp.headers().get("x-dufs-search-truncated").unwrap(),
-        "max_results"
-    );
-    let text = resp.text()?;
-    let json: Value = serde_json::from_str(&text)?;
-    assert_eq!(json["paths"].as_array().unwrap().len(), 10);
-    assert_eq!(json["search_truncated"], true);
-    assert_eq!(json["search_truncated_reason"], "max_results");
-    let names = json_path_names(&text)?;
-    assert_unique(&names);
-    assert!(names.iter().all(|name| generated.contains(name)));
+    assert_truncated_search(resp, "max_results", &generated, Some(10))?;
 
     let resp = reqwest::blocking::get(format!("{}?q=match-", server.url()))?;
     assert_eq!(resp.status(), 200);
@@ -85,12 +119,7 @@ fn search_max_results_truncates_and_reports(
     let json = utils::retrieve_json(&body).unwrap();
     assert_eq!(json["search_truncated"], true);
     assert_eq!(json["search_truncated_reason"], "max_results");
-    let names: Vec<String> = json["paths"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|path| path["name"].as_str().unwrap().to_owned())
-        .collect();
+    let names = json_path_names_from_value(&json);
     assert_unique(&names);
     assert!(names.iter().all(|name| generated.contains(name)));
 
@@ -131,20 +160,7 @@ fn search_max_entries_truncates_and_reports(
 ) -> Result<(), Error> {
     let expected = utils::expected_search_paths(server.path(), "test")?;
     let resp = reqwest::blocking::get(format!("{}?q=test&json", server.url()))?;
-    assert_eq!(resp.status(), 200);
-    assert_eq!(
-        resp.headers().get("x-dufs-search-truncated").unwrap(),
-        "max_entries"
-    );
-    let text = resp.text()?;
-    let json: Value = serde_json::from_str(&text)?;
-    assert_eq!(json["search_truncated"], true);
-    assert_eq!(json["search_truncated_reason"], "max_entries");
-    let names = json_path_names(&text)?;
-    assert!(names.len() <= 1, "{names:?}");
-    assert_unique(&names);
-    assert!(names.iter().all(|name| expected.contains(name)));
-    Ok(())
+    assert_truncated_search(resp, "max_entries", &expected, Some(1))
 }
 
 #[rstest]
@@ -153,63 +169,5 @@ fn search_timeout_truncates_and_reports(
 ) -> Result<(), Error> {
     let generated = write_matching_files(&server, 400, "hit-")?;
     let resp = reqwest::blocking::get(format!("{}?q=hit-&json", server.url()))?;
-    assert_eq!(resp.status(), 200);
-    assert_eq!(
-        resp.headers().get("x-dufs-search-truncated").unwrap(),
-        "timeout"
-    );
-    let text = resp.text()?;
-    let json: Value = serde_json::from_str(&text)?;
-    assert_eq!(json["search_truncated"], true);
-    assert_eq!(json["search_truncated_reason"], "timeout");
-    let names = json_path_names(&text)?;
-    assert!(names.len() <= 400);
-    assert_unique(&names);
-    assert!(names.iter().all(|name| generated.contains(name)));
-    Ok(())
-}
-
-#[rstest]
-fn search_max_results_exact_match_is_conservatively_reported(
-    #[with(&["-A", "--set", "search-max-results=10"])] server: TestServer,
-) -> Result<(), Error> {
-    let mut expected = write_matching_files(&server, 10, "match-")?;
-    expected.sort();
-
-    let resp = reqwest::blocking::get(format!("{}?q=match-&json", server.url()))?;
-    assert_eq!(resp.status(), 200);
-    assert_eq!(
-        resp.headers().get("x-dufs-search-truncated").unwrap(),
-        "max_results"
-    );
-    let text = resp.text()?;
-    let json: Value = serde_json::from_str(&text)?;
-    assert_eq!(json["paths"].as_array().unwrap().len(), 10);
-    assert_eq!(json["search_truncated"], true);
-    assert_eq!(json["search_truncated_reason"], "max_results");
-    let mut actual = json_path_names(&text)?;
-    actual.sort();
-    assert_eq!(actual, expected);
-    Ok(())
-}
-
-#[rstest]
-fn search_max_results_below_limit_is_complete(
-    #[with(&["-A", "--set", "search-max-results=10"])] server: TestServer,
-) -> Result<(), Error> {
-    let mut expected = write_matching_files(&server, 9, "match-")?;
-    expected.sort();
-
-    let resp = reqwest::blocking::get(format!("{}?q=match-&json", server.url()))?;
-    assert_eq!(resp.status(), 200);
-    assert!(resp.headers().get("x-dufs-search-truncated").is_none());
-    let text = resp.text()?;
-    let json: Value = serde_json::from_str(&text)?;
-    assert_eq!(json["paths"].as_array().unwrap().len(), 9);
-    assert!(json.get("search_truncated").is_none());
-    assert!(json.get("search_truncated_reason").is_none());
-    let mut actual = json_path_names(&text)?;
-    actual.sort();
-    assert_eq!(actual, expected);
-    Ok(())
+    assert_truncated_search(resp, "timeout", &generated, Some(400))
 }

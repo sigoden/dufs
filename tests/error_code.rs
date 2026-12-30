@@ -4,17 +4,11 @@ mod utils;
 use fixtures::{server, Error, TestServer};
 use rstest::rstest;
 
-fn error_code(resp: &reqwest::blocking::Response) -> Option<&str> {
-    resp.headers()
-        .get("x-dufs-error-code")
-        .and_then(|v| v.to_str().ok())
-}
-
 #[rstest]
 fn invalid_path(#[with(&["--path-prefix", "/foo"])] server: TestServer) -> Result<(), Error> {
     let resp = fetch!(b"GET", format!("{}bar", server.url())).send()?;
     assert_eq!(resp.status(), 400);
-    assert_eq!(error_code(&resp), Some("invalid-path"));
+    assert_eq!(utils::error_code(&resp), Some("invalid-path"));
     Ok(())
 }
 
@@ -22,7 +16,7 @@ fn invalid_path(#[with(&["--path-prefix", "/foo"])] server: TestServer) -> Resul
 fn invalid_destination(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     let resp = fetch!(b"MOVE", format!("{}test.txt", server.url())).send()?;
     assert_eq!(resp.status(), 400);
-    assert_eq!(error_code(&resp), Some("invalid-destination"));
+    assert_eq!(utils::error_code(&resp), Some("invalid-destination"));
     Ok(())
 }
 
@@ -32,7 +26,8 @@ fn invalid_depth(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
         .header("Depth", "2")
         .send()?;
     assert_eq!(resp.status(), 400);
-    assert_eq!(error_code(&resp), Some("invalid-depth"));
+    assert_eq!(utils::error_code(&resp), Some("invalid-depth"));
+    assert_eq!(resp.text()?, "Invalid depth: expected 0, 1, or infinity.");
     Ok(())
 }
 
@@ -44,7 +39,7 @@ fn invalid_upload_offset(#[with(&["-A"])] server: TestServer) -> Result<(), Erro
         .body("abc")
         .send()?;
     assert_eq!(resp.status(), 400);
-    assert_eq!(error_code(&resp), Some("invalid-upload-offset"));
+    assert_eq!(utils::error_code(&resp), Some("invalid-upload-offset"));
     assert_eq!(
         resp.headers().get("content-type").unwrap(),
         "text/plain; charset=utf-8"
@@ -52,7 +47,7 @@ fn invalid_upload_offset(#[with(&["-A"])] server: TestServer) -> Result<(), Erro
 
     let resp = fetch!(b"PATCH", &url).body("abc").send()?;
     assert_eq!(resp.status(), 400);
-    assert_eq!(error_code(&resp), Some("missing-upload-offset"));
+    assert_eq!(utils::error_code(&resp), Some("missing-upload-offset"));
     Ok(())
 }
 
@@ -64,7 +59,7 @@ fn partial_put_not_supported(#[with(&["-A"])] server: TestServer) -> Result<(), 
         .body("123")
         .send()?;
     assert_eq!(resp.status(), 400);
-    assert_eq!(error_code(&resp), Some("partial-put-not-supported"));
+    assert_eq!(utils::error_code(&resp), Some("partial-put-not-supported"));
     let resp = reqwest::blocking::get(&url)?;
     assert_eq!(resp.text()?, "This is test.txt");
 
@@ -74,35 +69,30 @@ fn partial_put_not_supported(#[with(&["-A"])] server: TestServer) -> Result<(), 
         .body("abc")
         .send()?;
     assert_eq!(resp.status(), 400);
-    assert_eq!(error_code(&resp), Some("partial-put-not-supported"));
+    assert_eq!(utils::error_code(&resp), Some("partial-put-not-supported"));
     let resp = fetch!(b"GET", &url).send()?;
     assert_eq!(resp.status(), 404);
     Ok(())
 }
 
 #[rstest]
-fn upload_disabled(server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"PUT", format!("{}new.txt", server.url()))
-        .body("abc")
-        .send()?;
+#[case(b"PUT", "new.txt", Some("abc"), "upload-disabled")]
+#[case(b"DELETE", "test.txt", None, "delete-disabled")]
+#[case(b"GET", "test.txt?hash", None, "hash-disabled")]
+fn permission_disabled(
+    server: TestServer,
+    #[case] method: &[u8],
+    #[case] path: &str,
+    #[case] body: Option<&str>,
+    #[case] code: &str,
+) -> Result<(), Error> {
+    let mut request = fetch!(method, format!("{}{path}", server.url()));
+    if let Some(body) = body {
+        request = request.body(body.to_owned());
+    }
+    let resp = request.send()?;
     assert_eq!(resp.status(), 403);
-    assert_eq!(error_code(&resp), Some("upload-disabled"));
-    Ok(())
-}
-
-#[rstest]
-fn delete_disabled(server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"DELETE", format!("{}test.txt", server.url())).send()?;
-    assert_eq!(resp.status(), 403);
-    assert_eq!(error_code(&resp), Some("delete-disabled"));
-    Ok(())
-}
-
-#[rstest]
-fn hash_disabled(server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"GET", format!("{}test.txt?hash", server.url())).send()?;
-    assert_eq!(resp.status(), 403);
-    assert_eq!(error_code(&resp), Some("hash-disabled"));
+    assert_eq!(utils::error_code(&resp), Some(code));
     Ok(())
 }
 
@@ -112,7 +102,7 @@ fn put_directory(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
         .body("abc")
         .send()?;
     assert_eq!(resp.status(), 403);
-    assert_eq!(error_code(&resp), Some("is-a-directory"));
+    assert_eq!(utils::error_code(&resp), Some("is-a-directory"));
     Ok(())
 }
 
@@ -131,10 +121,15 @@ fn copy_directory(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
 }
 
 #[rstest]
-fn mkcol_already_exists(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"MKCOL", format!("{}dir1/", server.url())).send()?;
+#[case("dir1")]
+#[case("dir1/")]
+fn mkcol_already_exists(
+    #[with(&["-A"])] server: TestServer,
+    #[case] dir: &str,
+) -> Result<(), Error> {
+    let resp = fetch!(b"MKCOL", format!("{}{dir}", server.url())).send()?;
     assert_eq!(resp.status(), 405);
-    assert_eq!(error_code(&resp), Some("already-exists"));
+    assert_eq!(utils::error_code(&resp), Some("already-exists"));
     assert_eq!(
         resp.headers().get("allow").unwrap(),
         "GET,HEAD,PROPFIND,OPTIONS,CHECKAUTH,LOGOUT,COPY,PROPPATCH,DELETE,MOVE"
@@ -147,7 +142,7 @@ fn method_not_implemented(server: TestServer) -> Result<(), Error> {
     // RFC 9110 §15.6.2: unrecognized methods return 501, not 405.
     let resp = fetch!(b"FOO", server.url()).send()?;
     assert_eq!(resp.status(), 501);
-    assert_eq!(error_code(&resp), Some("not-implemented"));
+    assert_eq!(utils::error_code(&resp), Some("not-implemented"));
     Ok(())
 }
 
@@ -157,77 +152,53 @@ fn precondition_failed(server: TestServer) -> Result<(), Error> {
         .header("If-Match", "\"bogus\"")
         .send()?;
     assert_eq!(resp.status(), 412);
-    assert_eq!(error_code(&resp), Some("precondition-failed"));
+    assert_eq!(utils::error_code(&resp), Some("precondition-failed"));
     Ok(())
 }
 
 #[rstest]
-fn copy_destination_exists(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"COPY", format!("{}test.txt", server.url()))
-        .header("Destination", format!("{}index.html", server.url()))
-        .header("Overwrite", "F")
+#[case(b"COPY", "index.html", "F", (412, "destination-exists"), None, false)]
+#[case(b"COPY", "index.html", "false", (400, "invalid-overwrite"), None, false)]
+#[case(
+    b"MOVE",
+    "index.html",
+    "F",
+    (412, "destination-exists"),
+    Some("false"),
+    false
+)]
+#[case(b"MOVE", "dir1/", "F", (412, "destination-exists"), Some("true"), true)]
+fn copy_move_overwrite_error(
+    #[with(&["-A"])] server: TestServer,
+    #[case] method: &[u8],
+    #[case] destination: &str,
+    #[case] overwrite: &str,
+    #[case] expected_error: (u16, &str),
+    #[case] dir_flags: Option<&str>,
+    #[case] check_side_effects: bool,
+) -> Result<(), Error> {
+    let resp = fetch!(method, format!("{}test.txt", server.url()))
+        .header("Destination", format!("{}{destination}", server.url()))
+        .header("Overwrite", overwrite)
         .send()?;
-    assert_eq!(resp.status(), 412);
-    assert_eq!(error_code(&resp), Some("destination-exists"));
-    Ok(())
-}
-
-#[rstest]
-fn copy_invalid_overwrite(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"COPY", format!("{}test.txt", server.url()))
-        .header("Destination", format!("{}index.html", server.url()))
-        .header("Overwrite", "false")
-        .send()?;
-    assert_eq!(resp.status(), 400);
-    assert_eq!(error_code(&resp), Some("invalid-overwrite"));
-    Ok(())
-}
-
-#[rstest]
-fn move_destination_exists(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"MOVE", format!("{}test.txt", server.url()))
-        .header("Destination", format!("{}index.html", server.url()))
-        .header("Overwrite", "F")
-        .send()?;
-    assert_eq!(resp.status(), 412);
-    assert_eq!(error_code(&resp), Some("destination-exists"));
+    assert_eq!(resp.status(), expected_error.0);
+    assert_eq!(utils::error_code(&resp), Some(expected_error.1));
     assert_eq!(
         resp.headers()
             .get("x-dufs-destination-is-dir")
             .and_then(|v| v.to_str().ok()),
-        Some("false")
+        dir_flags
     );
     assert_eq!(
         resp.headers()
             .get("x-dufs-destination-entry-is-dir")
             .and_then(|v| v.to_str().ok()),
-        Some("false")
+        dir_flags
     );
-    Ok(())
-}
-
-#[rstest]
-fn move_destination_exists_directory(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"MOVE", format!("{}test.txt", server.url()))
-        .header("Destination", format!("{}dir1/", server.url()))
-        .header("Overwrite", "F")
-        .send()?;
-    assert_eq!(resp.status(), 412);
-    assert_eq!(error_code(&resp), Some("destination-exists"));
-    assert_eq!(
-        resp.headers()
-            .get("x-dufs-destination-is-dir")
-            .and_then(|v| v.to_str().ok()),
-        Some("true")
-    );
-    assert_eq!(
-        resp.headers()
-            .get("x-dufs-destination-entry-is-dir")
-            .and_then(|v| v.to_str().ok()),
-        Some("true")
-    );
-    assert!(server.path().join("test.txt").is_file());
-    assert!(server.path().join("dir1/index.html").is_file());
+    if check_side_effects {
+        assert!(server.path().join("test.txt").is_file());
+        assert!(server.path().join("dir1/index.html").is_file());
+    }
     Ok(())
 }
 
@@ -296,7 +267,7 @@ fn copy_directory_symlink_source(#[with(&["-A"])] server: TestServer) -> Result<
         .header("Overwrite", "T")
         .send()?;
     assert_eq!(resp.status(), 403);
-    assert_eq!(error_code(&resp), Some("is-a-directory"));
+    assert_eq!(utils::error_code(&resp), Some("is-a-directory"));
     assert!(!server.path().join("copied").exists());
     Ok(())
 }
@@ -308,7 +279,7 @@ fn move_directory_into_itself(#[with(&["-A"])] server: TestServer) -> Result<(),
         .header("Overwrite", "F")
         .send()?;
     assert_eq!(resp.status(), 409);
-    assert_eq!(error_code(&resp), Some("conflict"));
+    assert_eq!(utils::error_code(&resp), Some("conflict"));
     assert!(server.path().join("dir1/index.html").is_file());
     assert!(!server.path().join("dir1/nested").exists());
 
@@ -317,7 +288,7 @@ fn move_directory_into_itself(#[with(&["-A"])] server: TestServer) -> Result<(),
         .header("Overwrite", "T")
         .send()?;
     assert_eq!(resp.status(), 409);
-    assert_eq!(error_code(&resp), Some("conflict"));
+    assert_eq!(utils::error_code(&resp), Some("conflict"));
     assert!(server.path().join("dir1/index.html").is_file());
     assert!(!server.path().join("dir1/new").exists());
     Ok(())
@@ -337,7 +308,7 @@ fn move_directory_into_itself_via_symlink_alias(
         .header("Overwrite", "T")
         .send()?;
     assert_eq!(resp.status(), 409);
-    assert_eq!(error_code(&resp), Some("conflict"));
+    assert_eq!(utils::error_code(&resp), Some("conflict"));
     assert!(!server.path().join("realdir/newdir").exists());
     assert_eq!(
         std::fs::read_to_string(server.path().join("realdir/keep.txt"))?,
@@ -389,7 +360,7 @@ fn move_directory_onto_unreadable_empty_directory(
         .header("Overwrite", "F")
         .send()?;
     assert_eq!(resp.status(), 412);
-    assert_eq!(error_code(&resp), Some("destination-exists"));
+    assert_eq!(utils::error_code(&resp), Some("destination-exists"));
     assert_eq!(
         resp.headers()
             .get("x-dufs-destination-is-dir")
@@ -410,7 +381,7 @@ fn move_directory_onto_unreadable_empty_directory(
 fn archive_disabled(server: TestServer) -> Result<(), Error> {
     let resp = fetch!(b"GET", format!("{}?zip", server.url())).send()?;
     assert_eq!(resp.status(), 404);
-    assert_eq!(error_code(&resp), Some("archive-disabled"));
+    assert_eq!(utils::error_code(&resp), Some("archive-disabled"));
     Ok(())
 }
 
@@ -430,7 +401,7 @@ fn internal_error_on_unreadable_dir(#[with(&["-A"])] server: TestServer) -> Resu
 
     let resp = fetch!(b"GET", format!("{}unreadable/", server.url())).send()?;
     assert_eq!(resp.status(), 500);
-    assert_eq!(error_code(&resp), Some("internal-error"));
+    assert_eq!(utils::error_code(&resp), Some("internal-error"));
 
     let resp = fetch!(b"PROPFIND", format!("{}unreadable/", server.url()))
         .header("Depth", "1")

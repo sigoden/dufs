@@ -22,7 +22,7 @@ macro_rules! assert_resp_paths {
 
 #[macro_export]
 macro_rules! fetch {
-    ($method:literal, $url:expr) => {
+    ($method:expr, $url:expr) => {
         reqwest::blocking::Client::new().request(reqwest::Method::from_bytes($method)?, $url)
     };
 }
@@ -118,6 +118,13 @@ pub fn read_zip_entries(
         );
     }
     Ok(entries)
+}
+
+#[allow(dead_code)]
+pub fn error_code(resp: &reqwest::blocking::Response) -> Option<&str> {
+    resp.headers()
+        .get("x-dufs-error-code")
+        .and_then(|v| v.to_str().ok())
 }
 
 #[allow(dead_code)]

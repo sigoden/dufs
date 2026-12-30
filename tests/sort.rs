@@ -16,31 +16,14 @@ fn assert_dirs_first_and_reversed_within_groups(paths_asc: &[String], paths_desc
 }
 
 #[rstest]
-fn ls_dir_sort_by_name(server: TestServer) -> Result<(), Error> {
+#[case("")]
+#[case("q=test.html&")]
+fn dir_sort_by_name(server: TestServer, #[case] query: &str) -> Result<(), Error> {
     let url = server.url();
-    let resp = reqwest::blocking::get(format!("{url}?sort=name&order=asc"))?;
-    let paths1: Vec<String> = self::utils::retrieve_index_paths(&resp.text()?)
-        .into_iter()
-        .collect();
-    let resp = reqwest::blocking::get(format!("{url}?sort=name&order=desc"))?;
-    let paths2: Vec<String> = self::utils::retrieve_index_paths(&resp.text()?)
-        .into_iter()
-        .collect();
-    assert_dirs_first_and_reversed_within_groups(&paths1, &paths2);
-    Ok(())
-}
-
-#[rstest]
-fn search_dir_sort_by_name(server: TestServer) -> Result<(), Error> {
-    let url = server.url();
-    let resp = reqwest::blocking::get(format!("{url}?q=test.html&sort=name&order=asc"))?;
-    let paths1: Vec<String> = self::utils::retrieve_index_paths(&resp.text()?)
-        .into_iter()
-        .collect();
-    let resp = reqwest::blocking::get(format!("{url}?q=test.html&sort=name&order=desc"))?;
-    let paths2: Vec<String> = self::utils::retrieve_index_paths(&resp.text()?)
-        .into_iter()
-        .collect();
+    let resp = reqwest::blocking::get(format!("{url}?{query}sort=name&order=asc"))?;
+    let paths1 = self::utils::retrieve_index_paths(&resp.text()?);
+    let resp = reqwest::blocking::get(format!("{url}?{query}sort=name&order=desc"))?;
+    let paths2 = self::utils::retrieve_index_paths(&resp.text()?);
     assert_dirs_first_and_reversed_within_groups(&paths1, &paths2);
     Ok(())
 }
@@ -84,30 +67,25 @@ fn ls_dir_sort_by_name_exact_case_order(server: TestServer) -> Result<(), Error>
         std::fs::create_dir(dir.join(name))?;
     }
     let url = format!("{}sortcase/?json", server.url());
-    let resp = reqwest::blocking::get(format!("{url}&sort=name&order=asc"))?;
-    let json: serde_json::Value = serde_json::from_str(&resp.text()?)?;
-    let names: Vec<&str> = json["paths"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|item| item["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        names,
-        ["dir1", "dir2", "Dir10", "alpha", "Beta", "file2", "file10"]
-    );
-
-    let resp = reqwest::blocking::get(format!("{url}&sort=name&order=desc"))?;
-    let json: serde_json::Value = serde_json::from_str(&resp.text()?)?;
-    let names: Vec<&str> = json["paths"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|item| item["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        names,
-        ["Dir10", "dir2", "dir1", "file10", "file2", "Beta", "alpha"]
-    );
+    for (order, expected) in [
+        (
+            "asc",
+            vec!["dir1", "dir2", "Dir10", "alpha", "Beta", "file2", "file10"],
+        ),
+        (
+            "desc",
+            vec!["Dir10", "dir2", "dir1", "file10", "file2", "Beta", "alpha"],
+        ),
+    ] {
+        let resp = reqwest::blocking::get(format!("{url}&sort=name&order={order}"))?;
+        let json: serde_json::Value = serde_json::from_str(&resp.text()?)?;
+        let names: Vec<&str> = json["paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, expected);
+    }
     Ok(())
 }

@@ -22,19 +22,13 @@ fn path_prefix_file(#[with(&["--path-prefix", "xyz"])] server: TestServer) -> Re
 }
 
 #[rstest]
-fn path_prefix_reject_same_component(
+#[case("xyzpublic.txt")]
+#[case("xyzevil/public.txt")]
+fn path_prefix_rejects_mismatched_component(
     #[with(&["--path-prefix", "xyz"])] server: TestServer,
+    #[case] path: &str,
 ) -> Result<(), Error> {
-    let resp = reqwest::blocking::get(format!("{}xyzpublic.txt", server.url()))?;
-    assert_eq!(resp.status(), 400);
-    Ok(())
-}
-
-#[rstest]
-fn path_prefix_reject_extra_component_text(
-    #[with(&["--path-prefix", "xyz"])] server: TestServer,
-) -> Result<(), Error> {
-    let resp = reqwest::blocking::get(format!("{}xyzevil/public.txt", server.url()))?;
+    let resp = reqwest::blocking::get(format!("{}{path}", server.url()))?;
     assert_eq!(resp.status(), 400);
     Ok(())
 }

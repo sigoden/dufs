@@ -28,10 +28,7 @@ fn move_file_to_directory_symlink_reports_destination_is_dir(
         .header("Overwrite", "F")
         .send()?;
     assert_eq!(resp.status(), 412);
-    assert_eq!(
-        resp.headers().get("x-dufs-error-code").unwrap(),
-        "destination-exists"
-    );
+    assert_eq!(utils::error_code(&resp).unwrap(), "destination-exists");
     assert_eq!(
         resp.headers()
             .get("x-dufs-destination-is-dir")
@@ -67,10 +64,7 @@ fn move_directory_symlink_onto_directory_symlink_replaces_entry(
         .header("Overwrite", "F")
         .send()?;
     assert_eq!(resp.status(), 412);
-    assert_eq!(
-        resp.headers().get("x-dufs-error-code").unwrap(),
-        "destination-exists"
-    );
+    assert_eq!(utils::error_code(&resp).unwrap(), "destination-exists");
     assert_eq!(
         resp.headers()
             .get("x-dufs-destination-is-dir")
@@ -145,35 +139,27 @@ fn move_directory_onto_directory_symlink_rejected(
 }
 
 #[rstest]
-fn default_denies_external_symlinks(server: TestServer, tmpdir: TempDir) -> Result<(), Error> {
+#[case::default(&[] as &[&str], 404, false)]
+#[case::allow_all(&["-A"], 404, false)]
+#[case::external_symlinks(&["--external-symlinks"], 200, true)]
+fn external_symlink_dir(
+    #[case] args: &[&str],
+    #[case] expected_status: u16,
+    #[case] listed: bool,
+    tmpdir: TempDir,
+) -> Result<(), Error> {
+    let server = server(args);
     // Create symlink directory "foo" to point outside the root
     let dir = "foo";
     symlink_dir(tmpdir.path(), server.path().join(dir)).expect("Couldn't create symlink");
     let resp = reqwest::blocking::get(format!("{}{}", server.url(), dir))?;
-    assert_eq!(resp.status(), 404);
+    assert_eq!(resp.status(), expected_status);
     let resp = reqwest::blocking::get(format!("{}{}/index.html", server.url(), dir))?;
-    assert_eq!(resp.status(), 404);
+    assert_eq!(resp.status(), expected_status);
     let resp = reqwest::blocking::get(server.url())?;
     let paths = utils::retrieve_index_paths(&resp.text()?);
     assert!(!paths.is_empty());
-    assert!(!paths.contains(&format!("{dir}/")));
-    Ok(())
-}
-
-#[rstest]
-fn allow_all_does_not_follow_external_symlinks(
-    #[with(&["-A"])] server: TestServer,
-    tmpdir: TempDir,
-) -> Result<(), Error> {
-    let dir = "foo";
-    symlink_dir(tmpdir.path(), server.path().join(dir)).expect("Couldn't create symlink");
-    let resp = reqwest::blocking::get(format!("{}{}", server.url(), dir))?;
-    assert_eq!(resp.status(), 404);
-    let resp = reqwest::blocking::get(format!("{}{}/index.html", server.url(), dir))?;
-    assert_eq!(resp.status(), 404);
-    let resp = reqwest::blocking::get(server.url())?;
-    let paths = utils::retrieve_index_paths(&resp.text()?);
-    assert!(!paths.contains(&format!("{dir}/")));
+    assert_eq!(paths.contains(&format!("{dir}/")), listed);
     Ok(())
 }
 
@@ -191,10 +177,7 @@ fn copy_overwrite_false_still_enforces_root_containment(
             .header("Overwrite", "F")
             .send()?;
         assert_eq!(resp.status(), 400);
-        assert_eq!(
-            resp.headers().get("x-dufs-error-code").unwrap(),
-            "invalid-destination"
-        );
+        assert_eq!(utils::error_code(&resp).unwrap(), "invalid-destination");
     }
     assert_eq!(
         std::fs::read_to_string(tmpdir.path().join("secret.txt"))?,
@@ -235,25 +218,6 @@ fn copy_dangling_symlink_overwrite_false_reports_missing_source(
             .send()?;
         assert_eq!(resp.status(), 404);
     }
-    Ok(())
-}
-
-#[rstest]
-fn external_symlinks(
-    #[with(&["--external-symlinks"])] server: TestServer,
-    tmpdir: TempDir,
-) -> Result<(), Error> {
-    // Create symlink directory "foo" to point outside the root
-    let dir = "foo";
-    symlink_dir(tmpdir.path(), server.path().join(dir)).expect("Couldn't create symlink");
-    let resp = reqwest::blocking::get(format!("{}{}", server.url(), dir))?;
-    assert_eq!(resp.status(), 200);
-    let resp = reqwest::blocking::get(format!("{}{}/index.html", server.url(), dir))?;
-    assert_eq!(resp.status(), 200);
-    let resp = reqwest::blocking::get(server.url())?;
-    let paths = utils::retrieve_index_paths(&resp.text()?);
-    assert!(!paths.is_empty());
-    assert!(paths.contains(&format!("{dir}/")));
     Ok(())
 }
 
@@ -1083,13 +1047,16 @@ fn move_dir_symlink_through_alias_enforces_canonical_link_descendant(
     Ok(())
 }
 
-/// Overwriting a final symlink destination through a symlink alias must honor
-/// a read-only rule on the canonical destination link entry.
+/// Overwriting a final symlink destination through a symlink alias with MOVE or
+/// COPY must honor a read-only rule on the canonical destination link entry.
 #[cfg(unix)]
 #[rstest]
-fn move_onto_symlink_destination_through_alias_enforces_canonical_link_rule(
+#[case::move_op(b"MOVE")]
+#[case::copy(b"COPY")]
+fn onto_symlink_destination_through_alias_enforces_canonical_link_rule(
     #[with(&["--auth", "alice:alice@/public:rw,/private:rw,/private/dest:ro", "-A"])]
     server: TestServer,
+    #[case] method: &[u8],
 ) -> Result<(), Error> {
     std::fs::create_dir_all(server.path().join("public"))?;
     std::fs::create_dir_all(server.path().join("private"))?;
@@ -1099,46 +1066,7 @@ fn move_onto_symlink_destination_through_alias_enforces_canonical_link_rule(
     symlink_file("../private", server.path().join("public/alias"))?;
 
     for dest in ["public/alias/dest", "private/dest"] {
-        let resp = fetch!(b"MOVE", format!("{}public/src.txt", server.url()))
-            .basic_auth("alice", Some("alice"))
-            .header("Destination", format!("{}{}", server.url(), dest))
-            .header("Overwrite", "T")
-            .send()?;
-        assert_eq!(resp.status(), 403, "{dest}");
-    }
-    assert!(server.path().join("private/dest").is_symlink());
-    assert_eq!(
-        std::fs::read_link(server.path().join("private/dest"))?,
-        std::path::PathBuf::from("target.txt")
-    );
-    assert_eq!(
-        std::fs::read_to_string(server.path().join("public/src.txt"))?,
-        "SOURCE"
-    );
-    assert_eq!(
-        std::fs::read_to_string(server.path().join("private/target.txt"))?,
-        "TARGET"
-    );
-    Ok(())
-}
-
-/// Overwriting a final symlink destination with COPY through a symlink alias
-/// must honor a read-only rule on the canonical destination link entry.
-#[cfg(unix)]
-#[rstest]
-fn copy_onto_symlink_destination_through_alias_enforces_canonical_link_rule(
-    #[with(&["--auth", "alice:alice@/public:rw,/private:rw,/private/dest:ro", "-A"])]
-    server: TestServer,
-) -> Result<(), Error> {
-    std::fs::create_dir_all(server.path().join("public"))?;
-    std::fs::create_dir_all(server.path().join("private"))?;
-    std::fs::write(server.path().join("public/src.txt"), "SOURCE")?;
-    std::fs::write(server.path().join("private/target.txt"), "TARGET")?;
-    symlink_file("target.txt", server.path().join("private/dest"))?;
-    symlink_file("../private", server.path().join("public/alias"))?;
-
-    for dest in ["public/alias/dest", "private/dest"] {
-        let resp = fetch!(b"COPY", format!("{}public/src.txt", server.url()))
+        let resp = fetch!(method, format!("{}public/src.txt", server.url()))
             .basic_auth("alice", Some("alice"))
             .header("Destination", format!("{}{}", server.url(), dest))
             .header("Overwrite", "T")
@@ -1735,12 +1663,15 @@ fn copy_overwrite_external_symlink_replaces_entry(
     Ok(())
 }
 
-/// COPY overwrite replaces the final link entry without modifying its target,
-/// so a read-only target rule must not block replacing a writable link.
+/// COPY/MOVE overwrite replaces the final link entry without modifying its
+/// target, so a read-only target rule must not block replacing a writable link.
 #[cfg(unix)]
 #[rstest]
-fn copy_overwrite_symlink_to_readonly_target_allowed(
+#[case::copy(b"COPY")]
+#[case::move_op(b"MOVE")]
+fn overwrite_symlink_to_readonly_target_allowed(
     #[with(&["--auth", "alice:alice@/public:rw,/private:ro", "-A"])] server: TestServer,
+    #[case] method: &[u8],
 ) -> Result<(), Error> {
     std::fs::create_dir_all(server.path().join("public"))?;
     std::fs::create_dir_all(server.path().join("private"))?;
@@ -1748,44 +1679,15 @@ fn copy_overwrite_symlink_to_readonly_target_allowed(
     std::fs::write(server.path().join("private/target.txt"), "TARGET")?;
     symlink_file("../private/target.txt", server.path().join("public/link"))?;
 
-    let resp = fetch!(b"COPY", format!("{}public/src.txt", server.url()))
+    let resp = fetch!(method, format!("{}public/src.txt", server.url()))
         .basic_auth("alice", Some("alice"))
         .header("Destination", format!("{}public/link", server.url()))
         .header("Overwrite", "T")
         .send()?;
     assert_eq!(resp.status(), 204);
-    assert!(!std::fs::symlink_metadata(server.path().join("public/link"))?.is_symlink());
-    assert_eq!(
-        std::fs::read_to_string(server.path().join("public/link"))?,
-        "SOURCE"
-    );
-    assert_eq!(
-        std::fs::read_to_string(server.path().join("private/target.txt"))?,
-        "TARGET"
-    );
-    Ok(())
-}
-
-/// MOVE overwrite replaces the final link entry without modifying its target,
-/// so a read-only target rule must not block moving a file onto a writable link.
-#[cfg(unix)]
-#[rstest]
-fn move_over_file_onto_symlink_to_readonly_target_allowed(
-    #[with(&["--auth", "alice:alice@/public:rw,/private:ro", "-A"])] server: TestServer,
-) -> Result<(), Error> {
-    std::fs::create_dir_all(server.path().join("public"))?;
-    std::fs::create_dir_all(server.path().join("private"))?;
-    std::fs::write(server.path().join("public/src.txt"), "SOURCE")?;
-    std::fs::write(server.path().join("private/target.txt"), "TARGET")?;
-    symlink_file("../private/target.txt", server.path().join("public/link"))?;
-
-    let resp = fetch!(b"MOVE", format!("{}public/src.txt", server.url()))
-        .basic_auth("alice", Some("alice"))
-        .header("Destination", format!("{}public/link", server.url()))
-        .header("Overwrite", "T")
-        .send()?;
-    assert_eq!(resp.status(), 204);
-    assert!(std::fs::symlink_metadata(server.path().join("public/src.txt")).is_err());
+    if method == b"MOVE" {
+        assert!(std::fs::symlink_metadata(server.path().join("public/src.txt")).is_err());
+    }
     assert!(!std::fs::symlink_metadata(server.path().join("public/link"))?.is_symlink());
     assert_eq!(
         std::fs::read_to_string(server.path().join("public/link"))?,
@@ -1863,33 +1765,22 @@ fn put_dangling_symlink_outside_root_rejected(
     Ok(())
 }
 
-/// A symlink loop is still an existing directory entry; MKCOL must reject it
-/// as already existing instead of failing inside `create_dir_all`.
+/// A symlink loop or dangling symlink is still an existing directory entry;
+/// MKCOL must reject it as already existing instead of dereferencing it.
 #[cfg(unix)]
 #[rstest]
-fn mkcol_on_symlink_loop_rejected(
+#[case::loop_link("loop", "loop")]
+#[case::dangling("missing", "broken")]
+fn mkcol_on_symlink_rejected(
     #[with(&["--allow-upload"])] server: TestServer,
+    #[case] target: &str,
+    #[case] link: &str,
 ) -> Result<(), Error> {
-    symlink_file("loop", server.path().join("loop"))?;
+    symlink_file(target, server.path().join(link))?;
 
-    let resp = fetch!(b"MKCOL", format!("{}loop", server.url())).send()?;
+    let resp = fetch!(b"MKCOL", format!("{}{link}", server.url())).send()?;
     assert_eq!(resp.status(), 405);
-    assert!(std::fs::symlink_metadata(server.path().join("loop"))?.is_symlink());
-    Ok(())
-}
-
-/// A dangling symlink is still an existing final entry in the default
-/// configuration; MKCOL must not dereference it into a missing path.
-#[cfg(unix)]
-#[rstest]
-fn mkcol_on_dangling_symlink_rejected(
-    #[with(&["--allow-upload"])] server: TestServer,
-) -> Result<(), Error> {
-    symlink_file("missing", server.path().join("broken"))?;
-
-    let resp = fetch!(b"MKCOL", format!("{}broken", server.url())).send()?;
-    assert_eq!(resp.status(), 405);
-    assert!(std::fs::symlink_metadata(server.path().join("broken"))?.is_symlink());
+    assert!(std::fs::symlink_metadata(server.path().join(link))?.is_symlink());
     Ok(())
 }
 
@@ -1956,7 +1847,7 @@ fn new_file_editor_rejects_dangling_symlink_paths(
 
     let resp = fetch!(b"GET", format!("{}broken/child?edit&new", server.url())).send()?;
     assert_eq!(resp.status(), 409);
-    assert_eq!(resp.headers().get("x-dufs-error-code").unwrap(), "conflict");
+    assert_eq!(utils::error_code(&resp).unwrap(), "conflict");
 
     let resp = fetch!(b"HEAD", format!("{}broken?edit&new", server.url())).send()?;
     assert_eq!(resp.status(), 404);

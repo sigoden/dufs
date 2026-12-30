@@ -8,15 +8,45 @@ use fixtures::{
 use rstest::rstest;
 use std::process::{Command, Stdio};
 
+fn spawn_with_assets(
+    tmpdir: &TempDir,
+    port: &Port,
+    extra_args: &[&str],
+    cwd: Option<&std::path::Path>,
+) -> Result<std::process::Child, Error> {
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin!());
+    command
+        .arg(tmpdir.path())
+        .arg("-p")
+        .arg(port.to_string())
+        .arg("--assets")
+        .arg(tmpdir.join(DIR_ASSETS))
+        .args(extra_args)
+        .stdout(Stdio::piped());
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    let child = command.spawn_locked()?;
+    wait_for_port(port);
+    Ok(child)
+}
+
 #[rstest]
-fn assets(server: TestServer) -> Result<(), Error> {
+#[case("")]
+#[case("xyz/")]
+fn assets(#[case] prefix: &str) -> Result<(), Error> {
+    let args: &[&str] = if prefix.is_empty() {
+        &[]
+    } else {
+        &["--path-prefix", "xyz"]
+    };
+    let server = server(args);
     let ver = env!("CARGO_PKG_VERSION");
-    let resp = reqwest::blocking::get(server.url())?;
-    let index_js = format!("/__dufs_v{ver}__/index.js");
-    let index_css = format!("/__dufs_v{ver}__/index.css");
-    let favicon_ico = format!("/__dufs_v{ver}__/favicon.ico");
+    let resp = reqwest::blocking::get(format!("{}{prefix}", server.url()))?;
+    let index_js = format!("/{prefix}__dufs_v{ver}__/index.js");
+    let index_css = format!("/{prefix}__dufs_v{ver}__/index.css");
+    let favicon_ico = format!("/{prefix}__dufs_v{ver}__/favicon.ico");
     let text = resp.text()?;
-    println!("{text}");
     assert!(text.contains(&format!(r#"href="{index_css}""#)));
     assert!(text.contains(&format!(r#"href="{favicon_ico}""#)));
     assert!(text.contains(&format!(r#"src="{index_js}""#)));
@@ -24,113 +54,47 @@ fn assets(server: TestServer) -> Result<(), Error> {
 }
 
 #[rstest]
-fn asset_js(server: TestServer) -> Result<(), Error> {
+#[case("", "index.js", "application/javascript; charset=UTF-8")]
+#[case("", "index.css", "text/css; charset=UTF-8")]
+#[case("", "favicon.ico", "image/x-icon")]
+#[case("xyz/", "index.js", "application/javascript; charset=UTF-8")]
+fn asset(
+    #[case] prefix: &str,
+    #[case] name: &str,
+    #[case] content_type: &str,
+) -> Result<(), Error> {
+    let args: &[&str] = if prefix.is_empty() {
+        &[]
+    } else {
+        &["--path-prefix", "xyz"]
+    };
+    let server = server(args);
     let url = format!(
-        "{}__dufs_v{}__/index.js",
+        "{}{prefix}__dufs_v{}__/{name}",
         server.url(),
         env!("CARGO_PKG_VERSION")
     );
     let resp = reqwest::blocking::get(url)?;
     assert_eq!(resp.status(), 200);
-    assert_eq!(
-        resp.headers().get("content-type").unwrap(),
-        "application/javascript; charset=UTF-8"
-    );
+    assert_eq!(resp.headers().get("content-type").unwrap(), content_type);
     Ok(())
 }
 
 #[rstest]
-fn asset_css(server: TestServer) -> Result<(), Error> {
+#[case("index.js", "application/javascript; charset=UTF-8")]
+#[case("index.css", "text/css; charset=UTF-8")]
+#[case("favicon.ico", "image/x-icon")]
+fn head_asset(#[case] name: &str, #[case] content_type: &str) -> Result<(), Error> {
+    let server = server(&[] as &[&str]);
     let url = format!(
-        "{}__dufs_v{}__/index.css",
-        server.url(),
-        env!("CARGO_PKG_VERSION")
-    );
-    let resp = reqwest::blocking::get(url)?;
-    assert_eq!(resp.status(), 200);
-    assert_eq!(
-        resp.headers().get("content-type").unwrap(),
-        "text/css; charset=UTF-8"
-    );
-    Ok(())
-}
-
-#[rstest]
-fn asset_ico(server: TestServer) -> Result<(), Error> {
-    let url = format!(
-        "{}__dufs_v{}__/favicon.ico",
-        server.url(),
-        env!("CARGO_PKG_VERSION")
-    );
-    let resp = reqwest::blocking::get(url)?;
-    assert_eq!(resp.status(), 200);
-    assert_eq!(resp.headers().get("content-type").unwrap(), "image/x-icon");
-    Ok(())
-}
-
-#[rstest]
-fn head_asset_js(server: TestServer) -> Result<(), Error> {
-    let url = format!(
-        "{}__dufs_v{}__/index.js",
-        server.url(),
-        env!("CARGO_PKG_VERSION")
-    );
-    let len = reqwest::blocking::get(&url)?.text()?.len();
-    let resp = fetch!(b"HEAD", &url).send()?;
-    assert_eq!(resp.status(), 200);
-    assert_eq!(
-        resp.headers().get("content-type").unwrap(),
-        "application/javascript; charset=UTF-8"
-    );
-    assert_eq!(
-        resp.headers()
-            .get("content-length")
-            .unwrap()
-            .to_str()?
-            .parse::<usize>()?,
-        len
-    );
-    assert_eq!(resp.text()?, "");
-    Ok(())
-}
-
-#[rstest]
-fn head_asset_css(server: TestServer) -> Result<(), Error> {
-    let url = format!(
-        "{}__dufs_v{}__/index.css",
-        server.url(),
-        env!("CARGO_PKG_VERSION")
-    );
-    let len = reqwest::blocking::get(&url)?.text()?.len();
-    let resp = fetch!(b"HEAD", &url).send()?;
-    assert_eq!(resp.status(), 200);
-    assert_eq!(
-        resp.headers().get("content-type").unwrap(),
-        "text/css; charset=UTF-8"
-    );
-    assert_eq!(
-        resp.headers()
-            .get("content-length")
-            .unwrap()
-            .to_str()?
-            .parse::<usize>()?,
-        len
-    );
-    assert_eq!(resp.text()?, "");
-    Ok(())
-}
-
-#[rstest]
-fn head_asset_ico(server: TestServer) -> Result<(), Error> {
-    let url = format!(
-        "{}__dufs_v{}__/favicon.ico",
+        "{}__dufs_v{}__/{name}",
         server.url(),
         env!("CARGO_PKG_VERSION")
     );
     let len = reqwest::blocking::get(&url)?.bytes()?.len();
     let resp = fetch!(b"HEAD", &url).send()?;
     assert_eq!(resp.status(), 200);
-    assert_eq!(resp.headers().get("content-type").unwrap(), "image/x-icon");
+    assert_eq!(resp.headers().get("content-type").unwrap(), content_type);
     assert_eq!(
         resp.headers()
             .get("content-length")
@@ -163,16 +127,7 @@ fn head_asset_override(tmpdir: TempDir, port: Port) -> Result<(), Error> {
         "console.log(1)",
     )?;
 
-    let mut child = Command::new(assert_cmd::cargo::cargo_bin!())
-        .arg(tmpdir.path())
-        .arg("-p")
-        .arg(port.to_string())
-        .arg("--assets")
-        .arg(tmpdir.join(DIR_ASSETS))
-        .stdout(Stdio::piped())
-        .spawn_locked()?;
-
-    wait_for_port(&port);
+    let mut child = spawn_with_assets(&tmpdir, &port, &[], None)?;
 
     let url = format!(
         "http://localhost:{port}/__dufs_v{}__/index.js",
@@ -188,49 +143,8 @@ fn head_asset_override(tmpdir: TempDir, port: Port) -> Result<(), Error> {
 }
 
 #[rstest]
-fn assets_with_prefix(#[with(&["--path-prefix", "xyz"])] server: TestServer) -> Result<(), Error> {
-    let ver = env!("CARGO_PKG_VERSION");
-    let resp = reqwest::blocking::get(format!("{}xyz/", server.url()))?;
-    let index_js = format!("/xyz/__dufs_v{ver}__/index.js");
-    let index_css = format!("/xyz/__dufs_v{ver}__/index.css");
-    let favicon_ico = format!("/xyz/__dufs_v{ver}__/favicon.ico");
-    let text = resp.text()?;
-    assert!(text.contains(&format!(r#"href="{index_css}""#)));
-    assert!(text.contains(&format!(r#"href="{favicon_ico}""#)));
-    assert!(text.contains(&format!(r#"src="{index_js}""#)));
-    Ok(())
-}
-
-#[rstest]
-fn asset_js_with_prefix(
-    #[with(&["--path-prefix", "xyz"])] server: TestServer,
-) -> Result<(), Error> {
-    let url = format!(
-        "{}xyz/__dufs_v{}__/index.js",
-        server.url(),
-        env!("CARGO_PKG_VERSION")
-    );
-    let resp = reqwest::blocking::get(url)?;
-    assert_eq!(resp.status(), 200);
-    assert_eq!(
-        resp.headers().get("content-type").unwrap(),
-        "application/javascript; charset=UTF-8"
-    );
-    Ok(())
-}
-
-#[rstest]
 fn assets_override(tmpdir: TempDir, port: Port) -> Result<(), Error> {
-    let mut child = Command::new(assert_cmd::cargo::cargo_bin!())
-        .arg(tmpdir.path())
-        .arg("-p")
-        .arg(port.to_string())
-        .arg("--assets")
-        .arg(tmpdir.join(DIR_ASSETS))
-        .stdout(Stdio::piped())
-        .spawn_locked()?;
-
-    wait_for_port(&port);
+    let mut child = spawn_with_assets(&tmpdir, &port, &[], None)?;
 
     let url = format!("http://localhost:{port}");
     let resp = reqwest::blocking::get(&url)?;
@@ -253,16 +167,7 @@ fn assets_override_not_found_page(tmpdir: TempDir, port: Port) -> Result<(), Err
         not_found_html,
     )?;
 
-    let mut child = Command::new(assert_cmd::cargo::cargo_bin!())
-        .arg(tmpdir.path())
-        .arg("-p")
-        .arg(port.to_string())
-        .arg("--assets")
-        .arg(tmpdir.join(DIR_ASSETS))
-        .stdout(Stdio::piped())
-        .spawn_locked()?;
-
-    wait_for_port(&port);
+    let mut child = spawn_with_assets(&tmpdir, &port, &[], None)?;
 
     let url = format!("http://localhost:{port}/missing-path");
     let resp = reqwest::blocking::get(&url)?;
@@ -286,18 +191,7 @@ fn assets_override_not_found_page_with_prefix(tmpdir: TempDir, port: Port) -> Re
         r#"<link href="__ASSETS_PREFIX__logo.svg"><a href="__PATH_PREFIX__">home</a>"#,
     )?;
 
-    let mut child = Command::new(assert_cmd::cargo::cargo_bin!())
-        .arg(tmpdir.path())
-        .arg("-p")
-        .arg(port.to_string())
-        .arg("--assets")
-        .arg(tmpdir.join(DIR_ASSETS))
-        .arg("--path-prefix")
-        .arg("xyz")
-        .stdout(Stdio::piped())
-        .spawn_locked()?;
-
-    wait_for_port(&port);
+    let mut child = spawn_with_assets(&tmpdir, &port, &["--path-prefix", "xyz"], None)?;
 
     let url = format!("http://localhost:{port}/xyz/missing-path");
     let resp = reqwest::blocking::get(&url)?;
@@ -323,17 +217,7 @@ fn asset_drive_relative_path_is_not_served(tmpdir: TempDir, port: Port) -> Resul
     let cwd = assert_fs::TempDir::new()?;
     std::fs::write(cwd.join("canary.txt"), "canary-secret")?;
 
-    let mut child = Command::new(assert_cmd::cargo::cargo_bin!())
-        .arg(tmpdir.path())
-        .arg("-p")
-        .arg(port.to_string())
-        .arg("--assets")
-        .arg(tmpdir.join(DIR_ASSETS))
-        .current_dir(cwd.path())
-        .stdout(Stdio::piped())
-        .spawn_locked()?;
-
-    wait_for_port(&port);
+    let mut child = spawn_with_assets(&tmpdir, &port, &[], Some(cwd.path()))?;
 
     let drive = match cwd.path().components().next() {
         Some(Component::Prefix(prefix)) => prefix.as_os_str().to_string_lossy().into_owned(),
@@ -368,17 +252,7 @@ fn assets_override_template_placeholders_and_dynamic_data(
         "<img src=\"__ASSETS_PREFIX__b.png\">"
     );
     std::fs::write(tmpdir.join(format!("{}index.html", DIR_ASSETS)), index)?;
-    let mut child = Command::new(assert_cmd::cargo::cargo_bin!())
-        .arg(tmpdir.path())
-        .arg("-p")
-        .arg(port.to_string())
-        .arg("--assets")
-        .arg(tmpdir.join(DIR_ASSETS))
-        .arg("--path-prefix")
-        .arg("xyz")
-        .stdout(Stdio::piped())
-        .spawn_locked()?;
-    wait_for_port(&port);
+    let mut child = spawn_with_assets(&tmpdir, &port, &["--path-prefix", "xyz"], None)?;
 
     let base = format!("http://localhost:{port}/xyz");
     let prefix = format!("/xyz/__dufs_v{ver}__/");
