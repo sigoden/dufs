@@ -173,61 +173,84 @@ impl Server {
                 )
             }
             Some(_) => {
-                let append_requested =
-                    headers.get("x-update-range").and_then(|v| v.to_str().ok()) == Some("append");
-                let opened = if append_requested {
-                    fs::OpenOptions::new().append(true).open(path).await
-                } else {
-                    fs::OpenOptions::new().write(true).open(path).await
-                };
-                let mut file = match opened {
-                    Ok(file) => file,
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                        status_not_found(res);
+                let mut opened = None;
+                for attempt in 0..MAX_UPLOAD_OPEN_ATTEMPTS {
+                    let mut file = match fs::OpenOptions::new().write(true).open(path).await {
+                        Ok(file) => file,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            status_not_found(res);
+                            return Ok(());
+                        }
+                        Err(err) => return Err(err.into()),
+                    };
+                    let meta = file.metadata().await?;
+                    let current_size = meta.len();
+                    let offset = match parse_upload_offset(headers, current_size) {
+                        Ok(Some(offset)) => offset,
+                        Ok(None) => {
+                            DufsErrorCode::MissingUploadOffset.respond(res);
+                            return Ok(());
+                        }
+                        Err(err) => {
+                            DufsErrorCode::InvalidUploadOffset
+                                .respond_with(&mut *res, &err.to_string());
+                            return Ok(());
+                        }
+                    };
+                    if offset < current_size && !self.args.allow_delete {
+                        DufsErrorCode::DeleteDisabled.respond(res);
                         return Ok(());
                     }
-                    Err(err) => return Err(err.into()),
-                };
-                let meta = file.metadata().await?;
-                let current_size = meta.len();
-                let offset = match parse_upload_offset(headers, current_size) {
-                    Ok(Some(offset)) => offset,
-                    Ok(None) => {
-                        DufsErrorCode::MissingUploadOffset.respond(res);
+                    if !self
+                        .check_dav_preconditions(
+                            headers,
+                            PreconditionTarget {
+                                meta: Some(&meta),
+                                exists: true,
+                            },
+                            user,
+                            res,
+                        )
+                        .await
+                    {
                         return Ok(());
                     }
-                    Err(err) => {
-                        DufsErrorCode::InvalidUploadOffset
-                            .respond_with(&mut *res, &err.to_string());
-                        return Ok(());
+                    if offset == current_size {
+                        let append_file = match fs::OpenOptions::new().append(true).open(path).await
+                        {
+                            Ok(file) => file,
+                            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                                if attempt + 1 < MAX_UPLOAD_OPEN_ATTEMPTS {
+                                    continue;
+                                }
+                                status_not_found(res);
+                                return Ok(());
+                            }
+                            Err(err) => return Err(err.into()),
+                        };
+                        let original_id = file_identity(&file).await;
+                        let append_id = file_identity(&append_file).await;
+                        if let (Some(original_id), Some(append_id)) = (&original_id, &append_id) {
+                            if original_id != append_id {
+                                if attempt + 1 < MAX_UPLOAD_OPEN_ATTEMPTS {
+                                    continue;
+                                }
+                                DufsErrorCode::Conflict.respond(res);
+                                return Ok(());
+                            }
+                        }
+                        opened = Some((append_file, StatusCode::NO_CONTENT));
+                    } else {
+                        file.seek(SeekFrom::Start(offset)).await?;
+                        opened = Some((file, StatusCode::NO_CONTENT));
                     }
-                };
-                if offset < current_size && !self.args.allow_delete {
-                    DufsErrorCode::DeleteDisabled.respond(res);
+                    break;
+                }
+                let Some(opened) = opened else {
+                    DufsErrorCode::Conflict.respond(res);
                     return Ok(());
-                }
-                if !self
-                    .check_dav_preconditions(
-                        headers,
-                        PreconditionTarget {
-                            meta: Some(&meta),
-                            exists: true,
-                        },
-                        user,
-                        res,
-                    )
-                    .await
-                {
-                    return Ok(());
-                }
-                if offset == current_size {
-                    if !append_requested {
-                        file.seek(SeekFrom::End(0)).await?;
-                    }
-                } else {
-                    file.seek(SeekFrom::Start(offset)).await?;
-                }
-                (file, StatusCode::NO_CONTENT)
+                };
+                opened
             }
         };
         let opened_identity = if upload_offset.is_none() {
