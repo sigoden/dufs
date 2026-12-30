@@ -715,6 +715,55 @@ fn put_file_concurrent_create_dir(#[with(&["-A"])] server: TestServer) -> Result
 }
 
 #[rstest]
+fn put_if_none_match_concurrent_create(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    let client = reqwest::blocking::Client::new();
+    let base_url = server.url();
+    for round in 0..20 {
+        let url = format!("{base_url}conditional-{round}");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let statuses = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|index| {
+                    let client = client.clone();
+                    let url = url.clone();
+                    let barrier = barrier.clone();
+                    scope.spawn(move || {
+                        let body = format!("writer-{index}");
+                        barrier.wait();
+                        let resp = client
+                            .put(&url)
+                            .header("If-None-Match", "*")
+                            .body(body)
+                            .send()?;
+                        Ok::<_, reqwest::Error>((resp.status(), index))
+                    })
+                })
+                .collect();
+            let mut results = vec![];
+            for handle in handles {
+                results.push(handle.join().unwrap()?);
+            }
+            Ok::<_, Error>(results)
+        })?;
+        let created: Vec<_> = statuses
+            .iter()
+            .filter(|(status, _)| *status == 201)
+            .collect();
+        assert_eq!(created.len(), 1, "{statuses:?}");
+        for (status, _) in &statuses {
+            assert!(
+                *status == 201 || *status == 412,
+                "unexpected status {status}"
+            );
+        }
+        let winner = created[0].1;
+        let content = std::fs::read_to_string(server.path().join(format!("conditional-{round}")))?;
+        assert_eq!(content, format!("writer-{winner}"));
+    }
+    Ok(())
+}
+
+#[rstest]
 fn put_file_conflict_dir(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     let url = format!("{}dir1", server.url());
     let resp = fetch!(b"PUT", &url).body(b"abc".to_vec()).send()?;

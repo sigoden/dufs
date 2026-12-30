@@ -648,10 +648,8 @@ impl Server {
                     )
                     .await
                 {
-                    let body = body
-                        .take()
-                        .ok_or_else(|| anyhow!("request body already consumed"))?;
-                    self.handle_upload(path, None, size, body, &mut res).await?;
+                    self.handle_upload(path, None, headers, ctx.user(), body, &mut res)
+                        .await?;
                 }
             }
             &Method::PATCH => {
@@ -688,11 +686,15 @@ impl Server {
                             {
                                 return Ok(res);
                             }
-                            let body = body
-                                .take()
-                                .ok_or_else(|| anyhow!("request body already consumed"))?;
-                            self.handle_upload(path, Some(offset), size, body, &mut res)
-                                .await?;
+                            self.handle_upload(
+                                path,
+                                Some(offset),
+                                headers,
+                                ctx.user(),
+                                body,
+                                &mut res,
+                            )
+                            .await?;
                         }
                         None => {
                             DufsErrorCode::MissingUploadOffset.respond(&mut res);

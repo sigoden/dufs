@@ -5,8 +5,30 @@ impl Server {
         &self,
         path: &Path,
         upload_offset: Option<u64>,
-        size: u64,
-        body: Incoming,
+        headers: &HeaderMap<HeaderValue>,
+        user: Option<&str>,
+        body: &mut Option<Incoming>,
+        res: &mut Response,
+    ) -> Result<()> {
+        let result = self
+            .handle_upload_inner(path, upload_offset, headers, user, body, res)
+            .await;
+        if result.is_err() {
+            // Preserve the previous connection handling: an upload that fails
+            // inside the handler has already taken responsibility for the
+            // request body, so the connection must not be reused.
+            body.take();
+        }
+        result
+    }
+
+    async fn handle_upload_inner(
+        &self,
+        path: &Path,
+        upload_offset: Option<u64>,
+        headers: &HeaderMap<HeaderValue>,
+        user: Option<&str>,
+        body: &mut Option<Incoming>,
         res: &mut Response,
     ) -> Result<()> {
         ensure_path_parent(path).await?;
@@ -15,46 +37,147 @@ impl Server {
                 // RFC 9110 §9.3.4: 201 only when creating a new resource;
                 // overwriting an existing representation is 204. Follow
                 // symlinks like File::create does so creating the target of a
-                // dangling symlink still counts as creating a resource.
-                let existed = fs::metadata(path).await.is_ok();
-                let file = if self.args.allow_delete {
-                    fs::File::create(path).await
-                } else {
-                    fs::OpenOptions::new()
+                // dangling symlink still counts as creating a resource, but
+                // defer truncation until after preconditions are rechecked on
+                // the opened handle.
+                let (mut file, existed) = if self.args.allow_delete {
+                    match fs::OpenOptions::new()
                         .write(true)
                         .create_new(true)
                         .open(path)
                         .await
-                };
-                match file {
-                    Ok(file) => (
-                        file,
-                        if existed {
-                            StatusCode::NO_CONTENT
-                        } else {
-                            StatusCode::CREATED
-                        },
-                    ),
-                    Err(err)
-                        if !self.args.allow_delete
-                            && err.kind() == io::ErrorKind::AlreadyExists =>
                     {
-                        DufsErrorCode::DeleteDisabled.respond(res);
+                        Ok(file) => (file, false),
+                        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                            match fs::OpenOptions::new().write(true).open(path).await {
+                                Ok(file) => (file, true),
+                                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                                    let file = fs::OpenOptions::new()
+                                        .write(true)
+                                        .create(true)
+                                        .truncate(false)
+                                        .open(path)
+                                        .await?;
+                                    (file, false)
+                                }
+                                Err(err) => return Err(err.into()),
+                            }
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                } else {
+                    match fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(path)
+                        .await
+                    {
+                        Ok(file) => (file, false),
+                        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                            let meta = fs::metadata(path).await.ok();
+                            let exists = meta.is_some();
+                            if !self
+                                .check_dav_preconditions(
+                                    headers,
+                                    PreconditionTarget {
+                                        meta: meta.as_ref(),
+                                        exists,
+                                    },
+                                    user,
+                                    res,
+                                )
+                                .await
+                            {
+                                return Ok(());
+                            }
+                            DufsErrorCode::DeleteDisabled.respond(res);
+                            return Ok(());
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                };
+                let meta = file.metadata().await?;
+                let condition_meta = existed.then_some(&meta);
+                if !self
+                    .check_dav_preconditions(
+                        headers,
+                        PreconditionTarget {
+                            meta: condition_meta,
+                            exists: existed,
+                        },
+                        user,
+                        res,
+                    )
+                    .await
+                {
+                    return Ok(());
+                }
+                if existed {
+                    file.set_len(0).await?;
+                    file.seek(SeekFrom::Start(0)).await?;
+                }
+                (
+                    file,
+                    if existed {
+                        StatusCode::NO_CONTENT
+                    } else {
+                        StatusCode::CREATED
+                    },
+                )
+            }
+            Some(_) => {
+                let append_requested =
+                    headers.get("x-update-range").and_then(|v| v.to_str().ok()) == Some("append");
+                let mut file = if append_requested {
+                    fs::OpenOptions::new().append(true).open(path).await?
+                } else {
+                    fs::OpenOptions::new().write(true).open(path).await?
+                };
+                let meta = file.metadata().await?;
+                let current_size = meta.len();
+                let offset = match parse_upload_offset(headers, current_size) {
+                    Ok(Some(offset)) => offset,
+                    Ok(None) => {
+                        DufsErrorCode::MissingUploadOffset.respond(res);
                         return Ok(());
                     }
-                    Err(err) => return Err(err.into()),
+                    Err(err) => {
+                        DufsErrorCode::InvalidUploadOffset
+                            .respond_with(&mut *res, &err.to_string());
+                        return Ok(());
+                    }
+                };
+                if offset < current_size && !self.args.allow_delete {
+                    DufsErrorCode::DeleteDisabled.respond(res);
+                    return Ok(());
                 }
-            }
-            Some(offset) if offset == size => (
-                fs::OpenOptions::new().append(true).open(path).await?,
-                StatusCode::NO_CONTENT,
-            ),
-            Some(offset) => {
-                let mut file = fs::OpenOptions::new().write(true).open(path).await?;
-                file.seek(SeekFrom::Start(offset)).await?;
+                if !self
+                    .check_dav_preconditions(
+                        headers,
+                        PreconditionTarget {
+                            meta: Some(&meta),
+                            exists: true,
+                        },
+                        user,
+                        res,
+                    )
+                    .await
+                {
+                    return Ok(());
+                }
+                if offset == current_size {
+                    if !append_requested {
+                        file.seek(SeekFrom::End(0)).await?;
+                    }
+                } else {
+                    file.seek(SeekFrom::Start(offset)).await?;
+                }
                 (file, StatusCode::NO_CONTENT)
             }
         };
+        let body = body
+            .take()
+            .ok_or_else(|| anyhow!("request body already consumed"))?;
         let stream = IncomingStream::new(body);
 
         let body_with_io_error = stream.map_err(io::Error::other);
