@@ -1160,6 +1160,21 @@ async fn copy_directory_contents(
 }
 
 async fn remove_fs_entry(path: &Path) -> io::Result<()> {
+    let result = remove_fs_entry_inner(path).await;
+    if let Err(err) = result {
+        // A concurrent delete can make the platform report a different error
+        // (for example ERROR_ACCESS_DENIED on Windows) after the entry is
+        // already gone. Report the operation as not found so callers return
+        // 404/Conflict instead of 500.
+        if err.kind() != io::ErrorKind::NotFound && entry_missing(path).await {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+async fn remove_fs_entry_inner(path: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(path).await?;
     #[cfg(windows)]
     {
