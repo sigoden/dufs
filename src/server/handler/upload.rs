@@ -243,6 +243,13 @@ impl Server {
             Err(err) => return Err(err.into()),
         };
         let meta = file.metadata().await?;
+        if !append && offset > meta.len() {
+            // The file shrank or was replaced after the router planned the
+            // overwrite offset. Seeking past EOF would create a sparse hole, so
+            // reject the request instead of writing at the stale offset.
+            DufsErrorCode::Conflict.respond(res);
+            return Ok(None);
+        }
         if !self
             .check_dav_preconditions(
                 headers,
@@ -445,6 +452,31 @@ mod tests {
         file.write_all(b"YY").unwrap();
         drop(file);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "abYYXXXXZZ");
+    }
+
+    #[tokio::test]
+    async fn open_patch_target_rejects_offset_past_shrunk_file() {
+        let dir = assert_fs::TempDir::new().unwrap();
+        let root = tokio::fs::canonicalize(dir.path()).await.unwrap();
+        let path = root.join("upload.bin");
+        std::fs::write(&path, b"abc").unwrap();
+        let server = Server::init(
+            Args {
+                serve_path: root,
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(true)),
+        )
+        .unwrap();
+
+        let mut res = Response::default();
+        let file = server
+            .open_patch_target(&path, 10, false, &HeaderMap::new(), None, &mut res)
+            .await
+            .unwrap();
+        assert!(file.is_none());
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "abc");
     }
 
     #[tokio::test]
