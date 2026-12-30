@@ -1,5 +1,7 @@
 use super::*;
-use crate::fs::{entry_identity, file_identity, EntryIdentity};
+use crate::fs::{entry_identity, file_identity, resolve_dangling_symlink_target, EntryIdentity};
+
+const MAX_UPLOAD_OPEN_ATTEMPTS: usize = 4;
 
 impl Server {
     pub(crate) async fn handle_upload(
@@ -42,30 +44,74 @@ impl Server {
                 // defer truncation until after preconditions are rechecked on
                 // the opened handle.
                 let (mut file, existed) = if self.args.allow_delete {
-                    match fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(path)
-                        .await
-                    {
-                        Ok(file) => (file, false),
-                        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                            match fs::OpenOptions::new().write(true).open(path).await {
-                                Ok(file) => (file, true),
-                                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                                    let file = fs::OpenOptions::new()
-                                        .write(true)
-                                        .create(true)
-                                        .truncate(false)
-                                        .open(path)
-                                        .await?;
-                                    (file, false)
-                                }
-                                Err(err) => return Err(err.into()),
+                    let mut opened = None;
+                    for attempt in 0..MAX_UPLOAD_OPEN_ATTEMPTS {
+                        match fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(path)
+                            .await
+                        {
+                            Ok(file) => {
+                                opened = Some((file, false));
+                                break;
                             }
+                            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                                match fs::OpenOptions::new().write(true).open(path).await {
+                                    Ok(file) => {
+                                        opened = Some((file, true));
+                                        break;
+                                    }
+                                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                                        let target = {
+                                            let path = path.to_path_buf();
+                                            tokio::task::spawn_blocking(move || {
+                                                resolve_dangling_symlink_target(&path)
+                                            })
+                                            .await
+                                            .ok()
+                                            .flatten()
+                                        };
+                                        let Some(target) = target else {
+                                            if attempt + 1 < MAX_UPLOAD_OPEN_ATTEMPTS {
+                                                continue;
+                                            }
+                                            DufsErrorCode::Conflict.respond(res);
+                                            return Ok(());
+                                        };
+                                        match fs::OpenOptions::new()
+                                            .write(true)
+                                            .create_new(true)
+                                            .open(&target)
+                                            .await
+                                        {
+                                            Ok(file) => {
+                                                opened = Some((file, false));
+                                                break;
+                                            }
+                                            Err(err)
+                                                if err.kind() == io::ErrorKind::AlreadyExists =>
+                                            {
+                                                if attempt + 1 < MAX_UPLOAD_OPEN_ATTEMPTS {
+                                                    continue;
+                                                }
+                                                DufsErrorCode::Conflict.respond(res);
+                                                return Ok(());
+                                            }
+                                            Err(err) => return Err(err.into()),
+                                        }
+                                    }
+                                    Err(err) => return Err(err.into()),
+                                }
+                            }
+                            Err(err) => return Err(err.into()),
                         }
-                        Err(err) => return Err(err.into()),
                     }
+                    let Some(opened) = opened else {
+                        DufsErrorCode::Conflict.respond(res);
+                        return Ok(());
+                    };
+                    opened
                 } else {
                     match fs::OpenOptions::new()
                         .write(true)

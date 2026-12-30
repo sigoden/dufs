@@ -142,6 +142,58 @@ pub(crate) fn path_to_rel(path: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
+const MAX_TARGET_SYMLINK_EXPANSIONS: usize = 40;
+
+/// Resolve a path that is known not to exist to an absolute path where an
+/// exclusive create should happen.
+///
+/// Follows a dangling symlink chain when `path` itself is a symbolic link, and
+/// canonicalizes the nearest existing ancestor before appending missing
+/// components. Returns `None` if a non-final component cannot be resolved or
+/// the symlink chain does not terminate.
+pub(crate) fn resolve_dangling_symlink_target(path: &Path) -> Option<PathBuf> {
+    let mut current = path.to_path_buf();
+    for _ in 0..MAX_TARGET_SYMLINK_EXPANSIONS {
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = std::fs::read_link(&current).ok()?;
+                current = if target.is_absolute() {
+                    target
+                } else {
+                    current.parent()?.join(target)
+                };
+            }
+            Ok(_) => return None,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return resolve_missing_absolute_path(&current);
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn resolve_missing_absolute_path(path: &Path) -> Option<PathBuf> {
+    let mut ancestor = path.to_path_buf();
+    let mut missing = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(&ancestor) {
+            Ok(_) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let name = ancestor.file_name()?.to_os_string();
+                missing.push(name);
+                ancestor = ancestor.parent()?.to_path_buf();
+            }
+            Err(_) => return None,
+        }
+    }
+    let mut resolved = std::fs::canonicalize(&ancestor).ok()?;
+    for name in missing.into_iter().rev() {
+        resolved.push(name);
+    }
+    Some(resolved)
+}
+
 /// Whether the nearest existing ancestor of `path` cannot act as a directory:
 /// it is a non-directory entry or an existing link whose target cannot be
 /// followed (dangling symlink or symlink loop). Missing ancestors are skipped
@@ -294,6 +346,48 @@ mod tests {
             resolve_missing_rel(&escaped, &root).await,
             ResolvedTarget::Outside
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_dangling_symlink_target_follows_relative_and_nested_links() {
+        use std::os::unix::fs::symlink;
+
+        let dir = assert_fs::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        symlink("missing/target.txt", root.join("missing-link")).unwrap();
+        symlink("sub/target.txt", root.join("target-link")).unwrap();
+        symlink("sub", root.join("alias")).unwrap();
+        symlink("alias/target.txt", root.join("nested-link")).unwrap();
+
+        assert_eq!(
+            resolve_dangling_symlink_target(&root.join("missing-link")).unwrap(),
+            root.join("missing/target.txt")
+        );
+        assert_eq!(
+            resolve_dangling_symlink_target(&root.join("target-link")).unwrap(),
+            root.join("sub/target.txt")
+        );
+        assert_eq!(
+            resolve_dangling_symlink_target(&root.join("nested-link")).unwrap(),
+            root.join("sub/target.txt")
+        );
+        assert_eq!(
+            resolve_dangling_symlink_target(&root.join("plain-missing.txt")).unwrap(),
+            root.join("plain-missing.txt")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_dangling_symlink_target_rejects_loops() {
+        use std::os::unix::fs::symlink;
+
+        let dir = assert_fs::TempDir::new().unwrap();
+        symlink("b", dir.path().join("a")).unwrap();
+        symlink("a", dir.path().join("b")).unwrap();
+        assert!(resolve_dangling_symlink_target(&dir.path().join("a")).is_none());
     }
 
     #[cfg(unix)]
