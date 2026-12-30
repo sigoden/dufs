@@ -282,6 +282,32 @@ mod tests {
             args.set.tls_handshake_timeout,
             DEFAULT_TLS_HANDSHAKE_TIMEOUT
         );
+        assert!(!args.set.skip_internal_log);
+    }
+
+    #[test]
+    fn test_skip_internal_log_setting() {
+        let matches = build_cli()
+            .try_get_matches_from(vec!["", "--set", "skip-internal-log=true"])
+            .unwrap();
+        let args = Args::parse(matches).unwrap();
+        assert!(args.set.skip_internal_log);
+
+        let matches = build_cli()
+            .try_get_matches_from(vec!["", "--set", "skip-internal-log=maybe"])
+            .unwrap();
+        assert!(Args::parse(matches).is_err());
+
+        let tmpdir = assert_fs::TempDir::new().unwrap();
+        let config_file = tmpdir.child("config.yaml");
+        config_file
+            .write_str("set:\n  skip-internal-log: true\n")
+            .unwrap();
+        let matches = build_cli()
+            .try_get_matches_from(vec!["", "-c", &config_file.to_string_lossy()])
+            .unwrap();
+        let args = Args::parse(matches).unwrap();
+        assert!(args.set.skip_internal_log);
     }
 
     #[test]

@@ -278,6 +278,7 @@ Available settings:
   max-connections=<n>                 Max simultaneous connections across all listeners; 0 for unlimited [default: 1024]
   header-read-timeout=<duration>      Max duration to detect protocol and read HTTP/1 request headers; 0 to disable [default: 30s]
   tls-handshake-timeout=<duration>    Max duration of TLS handshake; 0 to disable [default: 10s]
+  skip-internal-log=<bool>            Skip access logs for successful internal requests (health check, built-in assets) [default: false]
 
 Durations use units ms/s/m/h/d and may be combined, e.g. 3d, 8h, 5m30s.
 Sizes use units b/k/m/g/t (1024-based), e.g. 4m, 20m, 1g.

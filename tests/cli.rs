@@ -56,6 +56,7 @@ fn print_settings_help() -> Result<(), Error> {
         "max-connections",
         "header-read-timeout",
         "tls-handshake-timeout",
+        "skip-internal-log",
     ] {
         assert!(text.contains(key), "missing setting `{key}` in help");
     }

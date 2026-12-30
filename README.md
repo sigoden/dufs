@@ -355,6 +355,11 @@ Disable http log
 dufs --log-format=''
 ```
 
+Skip access logs for successful internal requests (`/__dufs__/health` and built-in assets `/__dufs_v<version>__/*`), useful when a load balancer probes the health endpoint frequently:
+```
+dufs --set skip-internal-log=true
+```
+
 Log user-agent
 ```
 dufs --log-format '$remote_addr "$request" $status $http_user_agent'
@@ -485,6 +490,7 @@ dufs --set help  # list all advanced settings
 | `max-connections` | `1024` | Max simultaneous connections across all listeners; `0` for unlimited |
 | `header-read-timeout` | `30s` | Max duration to detect protocol and read HTTP/1 request headers; `0` to disable |
 | `tls-handshake-timeout` | `10s` | Max duration of TLS handshake; `0` to disable |
+| `skip-internal-log` | `false` | Skip access logs for successful internal requests (health check, built-in assets) |
 
 Durations use units `ms`/`s`/`m`/`h`/`d` and may be combined, e.g. `3d`, `8h`, `5m30s`.
 Sizes use units `b`/`k`/`m`/`g`/`t` (1024-based), e.g. `4m`, `20m`, `1g`.

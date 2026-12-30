@@ -270,7 +270,9 @@ impl Server {
         req: Request,
         addr: Option<SocketAddr>,
     ) -> Result<CallOutcome, hyper::Error> {
-        let skip_access_log = req.uri().path().starts_with(&self.assets_prefix);
+        let skip_internal_log =
+            self.args.set.skip_internal_log && self.is_internal_path(req.uri().path());
+        let should_log = |status: StatusCode| !skip_internal_log || !status.is_success();
         let req_version = req.version();
         let (expect_continue, unsupported_expectation) = parse_expect(req.headers());
         let enable_cors = self.args.enable_cors;
@@ -287,7 +289,7 @@ impl Server {
             let mut res = Response::default();
             DufsErrorCode::ExpectationFailed.respond(&mut res);
             http_log_data.insert("status".to_string(), res.status().as_u16().to_string());
-            if !skip_access_log {
+            if should_log(res.status()) {
                 self.args.http_logger.log(&http_log_data, None);
             }
             res
@@ -295,7 +297,7 @@ impl Server {
             match self.handle(head_req, &mut body, expect_continue).await {
                 Ok(res) => {
                     http_log_data.insert("status".to_string(), res.status().as_u16().to_string());
-                    if !skip_access_log {
+                    if should_log(res.status()) {
                         self.args.http_logger.log(&http_log_data, None);
                     }
                     res
@@ -343,6 +345,12 @@ impl Server {
         Ok(CallOutcome {
             response: res,
             linger_needed,
+        })
+    }
+
+    fn is_internal_path(&self, path: &str) -> bool {
+        self.resolve_path(path).is_some_and(|relative_path| {
+            relative_path == HEALTH_CHECK_PATH || relative_path.starts_with(&self.assets_prefix)
         })
     }
 
