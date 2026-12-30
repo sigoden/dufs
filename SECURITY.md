@@ -18,13 +18,19 @@ report seriously. You don't need to create a PoC or a patch if that would slow d
 You don't need an elaborate write-up. A short, informal note about the issue is good. We can always
 communicate later to fill in any details we need after that first note is shared with us.
 
+Confirmed security issues will be fixed in a subsequent release. However, *dufs* does not maintain
+a formal vulnerability disclosure or numbering process: we do not request or assign CVE/GHSA
+identifiers, do not publish numbered GitHub Security Advisories, and do not provide an advisory or
+disclosure timeline. Please understand that a report may be handled and fixed without a numbered
+public record.
+
 ## Access Control and Symbolic Links
 
-Only explicit permission rules restrict access. A symlink's target is checked only when the target
-path itself or one of its ancestors has an explicit rule: if it does, the stricter of the requested
-path's permission and the target's rule applies, and the target's subtree rules are honored for
-recursive operations; if the target has no explicit rule of its own or on an ancestor, the
-requested path alone decides the permission. Unresolvable targets, such as link loops, are denied.
+A symlink's target is restricted only when the target path itself or one of its ancestors has an
+explicit permission rule: if it does, the stricter of the requested path's permission and the
+target's rule applies, and the target's subtree rules are honored for recursive operations;
+otherwise the requested path's permission applies to the target itself. Unresolvable targets, such
+as link loops, are denied.
 Out-of-root targets have no path rules and are governed by `--external-symlinks` (not served without
 it) plus the requested path's permission; see [Out of Scope](#out-of-scope-expected-behavior-and-deployment-risks).
 
@@ -37,17 +43,22 @@ on a target (or an ancestor such as `/private`) to keep it read-only or unreacha
 
 With access rules configured, `MOVE` refuses to relocate a symlink (or a directory containing one)
 to another directory, and refuses to move any directory containing a symlink even within the same
-directory. Both `MOVE` and `DELETE` are rejected when the resolved subtree contains a stricter rule.
-Removing the link entry itself remains allowed unless the link's request path, or the canonical
-link path when reached through a symlinked parent, has an explicit rule that denies the write or a
-stricter descendant rule; it does not require access to the target. A same-directory rename of a
-symlink is allowed only when its in-root target has no stricter descendant, and is authorized as a
-write against the requested path, the canonical link item path when reached through a symlinked
-parent (including stricter descendant rules), and, for in-root targets, the resolved target. All
-entry points follow these rules,
-including `MOVE`/`COPY` destinations, `?zip` archives, search results, and listings, which resolve
-entries and hide or downgrade inaccessible ones; the anonymous `PROPFIND` behavior described below
-is the exception.
+directory. Both `MOVE` and `DELETE` are rejected when the subtree actually affected by the operation
+contains a stricter rule. Deleting a final symlink entry affects only the link, so stricter rules in
+its target's subtree do not block the unlink (stricter rules under the link paths still do, as
+described below). Removing the link entry itself remains allowed unless the effective permission
+for the link's request path, or for the canonical link path when reached through a symlinked parent,
+denies the write. When the link resolves to a directory, a stricter descendant rule under either of
+those link paths also blocks removal or same-directory rename. A link that resolves to a file has no
+descendants, so descendant rules under its path do not block unlinking the link entry itself.
+Removing a link entry does not require read or write access to the target, although an unresolvable
+target is still denied as above. A same-directory rename of a symlink is allowed only when its
+in-root target has no stricter descendant, and is authorized as a write against the requested path,
+the canonical link item path when reached through a symlinked parent (including stricter descendant
+rules when the link resolves to a directory), and, for in-root targets, the resolved target. All
+entry points follow these rules, including `MOVE`/`COPY` destinations, `?zip` archives, search
+results, and listings, which resolve entries and hide or downgrade inaccessible ones; the anonymous
+`PROPFIND` behavior described below is the exception.
 
 *Dufs* recognizes an alias of an existing directory entry by its directory-entry identity
 (device/inode on Unix, volume/file index on Windows). It does not predict whether names that do not
@@ -61,9 +72,9 @@ each can still cause an incident if the deployment ignores it.
 ### Unauthenticated WebDAV requests list protected directories
 
 When anonymous access (including an index-only anonymous rule on an ancestor) reaches a directory,
-an unauthenticated `PROPFIND` lists all of its directory entries, including protected ones. If the
-requested path itself requires authentication and no anonymous rule reaches it, the request is
-rejected with `401`. Listing protected entries is required because WebDAV clients send no
+an unauthenticated `PROPFIND` lists all otherwise listable entries in it, including protected ones.
+If the requested path itself requires authentication and no anonymous rule reaches it, the request
+is rejected with `401`. Listing protected entries is required because WebDAV clients send no
 `Authorization` until challenged with `401`; hiding entries would leave them with only the public
 directory and no way to reach protected ones. Listing a name grants no permission of its own:
 access to each entry still follows its path rules, and protected entries still return `401`/`403`
@@ -77,7 +88,8 @@ isolate the service at the network layer.
 `--enable-cors` is an explicit opt-in that lets every origin call the API; there is no origin
 allowlist. Responses carry `Access-Control-Allow-Origin: *` and explicit lists of allowed methods,
 allowed request headers (including `Authorization`), and exposed response headers, so any web page
-can list, download, upload, or delete content when the corresponding global permissions are enabled.
+can list, download, upload, or delete content that is anonymously accessible, or accessible with
+credentials the page already has, when the corresponding global permissions are enabled.
 *Dufs* does not send `Access-Control-Allow-Credentials` and does not reflect the request origin, so
 browser-managed credentials (`credentials: "include"`) are rejected. Cross-origin clients must send
 an `Authorization` header directly with credentials they already know. This is the flag's purpose,
@@ -140,9 +152,10 @@ provide over HTTP.
 
 The same boundary applies to time-of-check/time-of-use races: authorization resolves a path, then
 the handler opens, creates, renames, or removes it, so another local process can replace a component
-in between. Closing that window requires per-component resolution with OS primitives such as
-`openat2(RESOLVE_BENEATH)`, not rechecking a pathname; *dufs* does not currently attempt to provide
-that guarantee.
+in between. Concurrent HTTP writers can participate in the same races; upload overwrite
+preconditions and PATCH offset checks are best-effort under the current lock-free design. Closing
+that window requires per-component resolution with OS primitives such as `openat2(RESOLVE_BENEATH)`,
+not rechecking a pathname; *dufs* does not currently attempt to provide that guarantee.
 
 **How to avoid:** Limit who can independently modify the served tree. Treat local write or mount
 access, including writable network or shared mounts, as equivalent to *dufs*-granted permissions,
@@ -173,12 +186,13 @@ search endpoints.
 ### Trusted assets and error page
 
 The `--assets` directory is trusted configuration served before authentication: files reachable
-under it can be returned without credentials. The optional error page is an administrator-selected
-file configured with the `error-page` configuration key or automatically via `404.html` inside the
-`--assets` directory. Missing paths that reach the error handler after request authentication return
-this file without checking the file itself against the request's path rules; it is not a
-request-selected path, and pointing it at a sensitive file is a configuration error, not path
-traversal.
+under it can be returned without credentials. The built-in health check endpoint
+(`__dufs__/health`) is also served before authentication and returns only a fixed status JSON. The
+optional error page is an administrator-selected file configured with the `error-page`
+configuration key or automatically via `404.html` inside the `--assets` directory. Missing paths
+that reach the error handler after request authentication return this file without checking the
+file itself against the request's path rules; it is not a request-selected path, and pointing it at
+a sensitive file is a configuration error, not path traversal.
 
 **How to avoid:** Keep `--assets` writable only by trusted build or administration processes, and do
 not place links to sensitive files in it. Point `error-page` or `--assets/404.html` at a dedicated
@@ -186,17 +200,18 @@ non-sensitive file.
 
 ### Authentication protocol and credential-handling limits
 
-Digest authentication uses MD5 because the protocol requires it. It does not track nonce counts, so
-a captured `Authorization` header can be replayed against the same method and request target until
-the nonce expires (`digest-auth-timeout`, one hour by default); `qop=auth` also does not authenticate
-the request body. A `$6$` password-hash account
-cannot verify Digest, so when any account uses one *dufs* advertises only Basic authentication;
-without TLS, the password is then sent in clear text. There is no login rate limiting or account
-lockout. Plaintext passwords and the share-token signing secret (`--set tokengen-secret=...`,
-`DUFS_SET`, or `set:` in the configuration file) on the command line or in configuration files can
-leak through process listings or file permissions. Digest nonce signing uses a dedicated secret
-(`--set nonce-secret=...`, `DUFS_SET`, or `set:` in the configuration file), random per process when omitted;
-a weak configured secret can be guessed offline from an unauthenticated challenge. Reusing a nonce
+Digest authentication implements only legacy MD5 Digest; *dufs* does not support SHA-256 Digest or
+algorithm negotiation. It does not track nonce counts, so a captured `Authorization` header can be
+replayed against the same method and request target until the nonce expires
+(`digest-auth-timeout`, one hour by default); `qop=auth` also does not authenticate the request
+body. A `$6$` password-hash account cannot verify Digest, so when any account uses one *dufs*
+advertises only Basic authentication; without TLS, the password is then sent in clear text. There
+is no login rate limiting or account lockout. Plaintext passwords and the share-token signing
+secret (`--set tokengen-secret=...`, `DUFS_SET`, or `set:` in the configuration file) can leak
+through process command lines, process environments, or configuration file permissions. Digest
+nonce signing uses a dedicated secret (`--set nonce-secret=...`, `DUFS_SET`, or `set:` in the
+configuration file), random per process when omitted; a weak configured secret can be guessed
+offline from an unauthenticated challenge. Reusing a nonce
 secret across environments lets a matching captured `Authorization` header be replayed there until
 the nonce expires.
 
