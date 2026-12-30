@@ -14,27 +14,49 @@ pub(crate) enum EntryIdentity {
 }
 
 #[cfg(unix)]
-pub(crate) fn identity_sync(path: &Path, follow_final_symlink: bool) -> Option<EntryIdentity> {
+fn identity_from_metadata(meta: &std::fs::Metadata) -> EntryIdentity {
     use std::os::unix::fs::MetadataExt;
+    EntryIdentity::Unix {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn identity_sync(path: &Path, follow_final_symlink: bool) -> Option<EntryIdentity> {
     let meta = if follow_final_symlink {
         std::fs::metadata(path)
     } else {
         std::fs::symlink_metadata(path)
     }
     .ok()?;
-    Some(EntryIdentity::Unix {
-        dev: meta.dev(),
-        ino: meta.ino(),
+    Some(identity_from_metadata(&meta))
+}
+
+#[cfg(windows)]
+fn identity_from_file_windows(file: &std::fs::File) -> Option<EntryIdentity> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` owns a valid open handle, and `info` is a valid out-pointer
+    // for the duration of the call.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        return None;
+    }
+    Some(EntryIdentity::Windows {
+        volume: info.dwVolumeSerialNumber,
+        index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
     })
 }
 
 #[cfg(windows)]
 pub(crate) fn identity_sync(path: &Path, follow_final_symlink: bool) -> Option<EntryIdentity> {
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     };
     // Open the entry itself rather than a symlink target unless the caller is
     // asking for target identity. `access_mode(0)` is enough to query metadata,
@@ -49,22 +71,39 @@ pub(crate) fn identity_sync(path: &Path, follow_final_symlink: bool) -> Option<E
         .custom_flags(flags)
         .open(path)
         .ok()?;
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: `file` owns a valid open handle, and `info` is a valid out-pointer
-    // for the duration of the call.
-    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
-    if ok == 0 {
-        return None;
-    }
-    Some(EntryIdentity::Windows {
-        volume: info.dwVolumeSerialNumber,
-        index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-    })
+    identity_from_file_windows(&file)
 }
 
 #[cfg(not(any(unix, windows)))]
 pub(crate) fn identity_sync(_path: &Path, _follow_final_symlink: bool) -> Option<EntryIdentity> {
     None
+}
+
+/// Identity of an already opened file handle. On Unix this is the same
+/// device/inode pair as [`identity_sync`] with follow enabled; on Windows it
+/// queries the open handle directly.
+#[cfg(unix)]
+pub(crate) fn identity_from_file_sync(file: &std::fs::File) -> Option<EntryIdentity> {
+    let meta = file.metadata().ok()?;
+    Some(identity_from_metadata(&meta))
+}
+
+#[cfg(windows)]
+pub(crate) fn identity_from_file_sync(file: &std::fs::File) -> Option<EntryIdentity> {
+    identity_from_file_windows(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn identity_from_file_sync(_file: &std::fs::File) -> Option<EntryIdentity> {
+    None
+}
+
+pub(crate) async fn file_identity(file: &tokio::fs::File) -> Option<EntryIdentity> {
+    let file = file.try_clone().await.ok()?.into_std().await;
+    tokio::task::spawn_blocking(move || identity_from_file_sync(&file))
+        .await
+        .ok()
+        .flatten()
 }
 
 pub(crate) async fn identity_async(

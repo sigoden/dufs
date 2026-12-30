@@ -24,9 +24,17 @@ impl Server {
         ctx: &RequestContext<'_>,
         res: &mut Response,
     ) -> Result<()> {
-        let Some(mut pathitem) = self.to_pathitem(path, &self.args.serve_path).await? else {
-            status_not_found(res);
-            return Ok(());
+        let mut pathitem = match self.to_pathitem(path, &self.args.serve_path).await {
+            Ok(Some(item)) => item,
+            Ok(None) => {
+                status_not_found(res);
+                return Ok(());
+            }
+            Err(err) if is_not_found_error(&err) => {
+                status_not_found(res);
+                return Ok(());
+            }
+            Err(err) => return Err(err),
         };
         let readwrite =
             ctx.access_paths.perm().readwrite() && self.path_readwrite(path, ctx.user()).await;
@@ -65,7 +73,14 @@ impl Server {
         res: &mut Response,
     ) -> Result<()> {
         let head_only = is_head_only(method);
-        let mut file = fs::File::open(path).await?;
+        let mut file = match fs::File::open(path).await {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                status_not_found(res);
+                return Ok(());
+            }
+            Err(err) => return Err(err.into()),
+        };
         let meta = file.metadata().await?;
         let size = meta.len();
         let cache_headers = extract_cache_headers(&meta);
@@ -211,7 +226,14 @@ impl Server {
         res: &mut Response,
     ) -> Result<()> {
         let head_only = is_head_only(method);
-        let output = sha256_file(path).await?;
+        let output = match sha256_file(path).await {
+            Ok(output) => output,
+            Err(err) if is_not_found_error(&err) => {
+                status_not_found(res);
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
         res.headers_mut()
             .typed_insert(ContentType::from(mime_guess::mime::TEXT_PLAIN_UTF_8));
         res.headers_mut()
@@ -227,6 +249,36 @@ impl Server {
 mod tests {
     use super::*;
     use assert_fs::prelude::*;
+
+    #[tokio::test]
+    async fn handle_file_json_maps_missing_entry_to_not_found() {
+        let dir = assert_fs::TempDir::new().unwrap();
+        let root = tokio::fs::canonicalize(dir.path()).await.unwrap();
+        let server = Server::init(
+            Args {
+                serve_path: root.clone(),
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(true)),
+        )
+        .unwrap();
+        let method = Method::GET;
+        let query = QueryParams::default();
+        let headers = HeaderMap::new();
+        let ctx = RequestContext {
+            method: &method,
+            query: &query,
+            headers: &headers,
+            user: None,
+            access_paths: GuardedAccess::new(AccessPerm::ReadOnly),
+        };
+        let mut res = Response::default();
+        server
+            .handle_file_json(&root.join("missing"), &ctx, &mut res)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
 
     #[tokio::test]
     async fn sha256_file_reads_across_buffer_boundaries() {

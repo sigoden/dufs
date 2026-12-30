@@ -715,6 +715,169 @@ fn put_file_concurrent_create_dir(#[with(&["-A"])] server: TestServer) -> Result
 }
 
 #[rstest]
+fn patch_concurrent_eof_range_appends(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    use std::io::{BufReader, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    std::fs::write(server.path().join("append.txt"), "base")?;
+    let body_len = 4096;
+    let clients = 6;
+    let mut streams = Vec::new();
+    let mut readers = Vec::new();
+    for index in 0..clients {
+        let stream = TcpStream::connect(("127.0.0.1", server.port()))?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_nodelay(true)?;
+        let reader = BufReader::new(stream.try_clone()?);
+        let range = if index % 2 == 0 {
+            "bytes=4-".to_string()
+        } else {
+            "bytes=4-99999".to_string()
+        };
+        let head = format!(
+            "PATCH /append.txt HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: {}\r\nX-Update-Range: {}\r\n\r\n",
+            server.port(),
+            body_len,
+            range
+        );
+        let mut stream = stream;
+        stream.write_all(head.as_bytes())?;
+        stream.flush()?;
+        streams.push(stream);
+        readers.push(reader);
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    for (index, stream) in streams.iter_mut().enumerate() {
+        let byte = b'A' + index as u8;
+        let body = vec![byte; body_len];
+        stream.write_all(&body)?;
+        stream.flush()?;
+    }
+    for reader in readers.iter_mut() {
+        let (status, _) = utils::read_http_response_head(reader)?;
+        assert_eq!(status, 204);
+    }
+    let content = std::fs::read(server.path().join("append.txt"))?;
+    assert_eq!(content.len(), 4 + clients * body_len);
+    assert_eq!(&content[..4], b"base");
+    for index in 0..clients {
+        let byte = b'A' + index as u8;
+        assert_eq!(
+            content.iter().filter(|value| **value == byte).count(),
+            body_len
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[rstest]
+fn put_if_none_match_concurrent_dangling_symlink(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
+    use std::os::unix::fs::symlink;
+
+    let client = reqwest::blocking::Client::new();
+    let base_url = server.url();
+    for round in 0..20 {
+        let target = format!("dangling-target-{round}.txt");
+        let link = format!("dangling-link-{round}");
+        symlink(&target, server.path().join(&link))?;
+        let url = format!("{base_url}{link}");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let statuses = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|index| {
+                    let client = client.clone();
+                    let url = url.clone();
+                    let barrier = barrier.clone();
+                    scope.spawn(move || {
+                        let body = format!("writer-{index}");
+                        barrier.wait();
+                        let resp = client
+                            .put(&url)
+                            .header("If-None-Match", "*")
+                            .body(body)
+                            .send()?;
+                        Ok::<_, reqwest::Error>((resp.status(), index))
+                    })
+                })
+                .collect();
+            let mut results = vec![];
+            for handle in handles {
+                results.push(handle.join().unwrap()?);
+            }
+            Ok::<_, Error>(results)
+        })?;
+        let created: Vec<_> = statuses
+            .iter()
+            .filter(|(status, _)| *status == 201)
+            .collect();
+        assert_eq!(created.len(), 1, "{statuses:?}");
+        for (status, _) in &statuses {
+            assert!(
+                *status == 201 || *status == 412,
+                "unexpected status {status}"
+            );
+        }
+        let winner = created[0].1;
+        let content = std::fs::read_to_string(server.path().join(&target))?;
+        assert_eq!(content, format!("writer-{winner}"));
+    }
+    Ok(())
+}
+
+#[rstest]
+fn put_if_none_match_concurrent_create(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    let client = reqwest::blocking::Client::new();
+    let base_url = server.url();
+    for round in 0..20 {
+        let url = format!("{base_url}conditional-{round}");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let statuses = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|index| {
+                    let client = client.clone();
+                    let url = url.clone();
+                    let barrier = barrier.clone();
+                    scope.spawn(move || {
+                        let body = format!("writer-{index}");
+                        barrier.wait();
+                        let resp = client
+                            .put(&url)
+                            .header("If-None-Match", "*")
+                            .body(body)
+                            .send()?;
+                        Ok::<_, reqwest::Error>((resp.status(), index))
+                    })
+                })
+                .collect();
+            let mut results = vec![];
+            for handle in handles {
+                results.push(handle.join().unwrap()?);
+            }
+            Ok::<_, Error>(results)
+        })?;
+        let created: Vec<_> = statuses
+            .iter()
+            .filter(|(status, _)| *status == 201)
+            .collect();
+        assert_eq!(created.len(), 1, "{statuses:?}");
+        for (status, _) in &statuses {
+            assert!(
+                *status == 201 || *status == 412,
+                "unexpected status {status}"
+            );
+        }
+        let winner = created[0].1;
+        let content = std::fs::read_to_string(server.path().join(format!("conditional-{round}")))?;
+        assert_eq!(content, format!("writer-{winner}"));
+    }
+    Ok(())
+}
+
+#[rstest]
 fn put_file_conflict_dir(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     let url = format!("{}dir1", server.url());
     let resp = fetch!(b"PUT", &url).body(b"abc".to_vec()).send()?;
@@ -729,6 +892,45 @@ fn delete_file(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     assert_eq!(resp.status(), 204);
     let resp = reqwest::blocking::get(url)?;
     assert_eq!(resp.status(), 404);
+    Ok(())
+}
+
+#[rstest]
+fn delete_file_concurrent(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+    let client = reqwest::blocking::Client::new();
+    let base_url = server.url();
+    for round in 0..20 {
+        let name = format!("delete-race-{round}");
+        std::fs::write(server.path().join(&name), "data")?;
+        let url = format!("{base_url}{name}");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let statuses = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let client = client.clone();
+                    let url = url.clone();
+                    let barrier = barrier.clone();
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let resp = client.delete(&url).send()?;
+                        Ok::<_, reqwest::Error>(resp.status())
+                    })
+                })
+                .collect();
+            let mut statuses = vec![];
+            for handle in handles {
+                statuses.push(handle.join().unwrap()?);
+            }
+            Ok::<_, Error>(statuses)
+        })?;
+        // Some filesystems allow more than one concurrent unlink of the same
+        // name to report success, so require at least one 204 instead of
+        // exactly one.
+        assert!(statuses.iter().any(|status| *status == 204), "{statuses:?}");
+        for status in statuses {
+            assert!(status == 204 || status == 404, "unexpected status {status}");
+        }
+    }
     Ok(())
 }
 

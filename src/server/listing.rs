@@ -299,6 +299,10 @@ impl Server {
                 .await
             {
                 Ok(paths) => paths,
+                Err(err) if is_not_found_error(&err) => {
+                    status_not_found(res);
+                    return Ok(());
+                }
                 Err(_) => {
                     DufsErrorCode::InternalError.respond(res);
                     return Ok(());

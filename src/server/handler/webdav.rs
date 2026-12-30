@@ -468,7 +468,14 @@ pub(crate) fn reject_propfind_infinite_depth(depth: DavDepth, res: &mut Response
 
 impl Server {
     pub(crate) async fn handle_delete(&self, path: &Path, res: &mut Response) -> Result<()> {
-        remove_fs_entry(path).await?;
+        match remove_fs_entry(path).await {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                status_not_found(res);
+                return Ok(());
+            }
+            Err(err) => return Err(err.into()),
+        }
 
         status_no_content(res);
         Ok(())
@@ -482,9 +489,14 @@ impl Server {
         ctx: &RequestContext<'_>,
         res: &mut Response,
     ) -> Result<()> {
-        let mut paths = match self.to_pathitem(path, &self.args.serve_path).await? {
-            Some(v) => vec![v],
-            None => vec![],
+        let mut paths = match self.to_pathitem(path, &self.args.serve_path).await {
+            Ok(Some(v)) => vec![v],
+            Ok(None) => vec![],
+            Err(err) if is_not_found_error(&err) => {
+                status_not_found(res);
+                return Ok(());
+            }
+            Err(err) => return Err(err),
         };
         if depth == DavDepth::One {
             match self
@@ -492,6 +504,10 @@ impl Server {
                 .await
             {
                 Ok(child) => paths.extend(child),
+                Err(err) if is_not_found_error(&err) => {
+                    status_not_found(res);
+                    return Ok(());
+                }
                 Err(_) => {
                     DufsErrorCode::InternalError.respond(res);
                     return Ok(());
@@ -512,13 +528,16 @@ impl Server {
         request: &PropfindRequest,
         res: &mut Response,
     ) -> Result<()> {
-        if let Some(pathitem) = self.to_pathitem(path, &self.args.serve_path).await? {
-            res_multistatus(
-                res,
-                &to_dav_response(&pathitem, self.args.uri_prefix.as_str(), request),
-            );
-        } else {
-            status_not_found(res);
+        match self.to_pathitem(path, &self.args.serve_path).await {
+            Ok(Some(pathitem)) => {
+                res_multistatus(
+                    res,
+                    &to_dav_response(&pathitem, self.args.uri_prefix.as_str(), request),
+                );
+            }
+            Ok(None) => status_not_found(res),
+            Err(err) if is_not_found_error(&err) => status_not_found(res),
+            Err(err) => return Err(err),
         }
         Ok(())
     }
@@ -538,7 +557,20 @@ impl Server {
             DufsErrorCode::Conflict.respond(res);
             return Ok(());
         }
-        match fs::create_dir_all(path).await {
+        if let Some(parent) = path.parent() {
+            if let Err(err) = fs::create_dir_all(parent).await {
+                match err.kind() {
+                    io::ErrorKind::AlreadyExists
+                    | io::ErrorKind::NotFound
+                    | io::ErrorKind::NotADirectory => {
+                        DufsErrorCode::Conflict.respond(res);
+                        return Ok(());
+                    }
+                    _ => return Err(err.into()),
+                }
+            }
+        }
+        match fs::create_dir(path).await {
             Ok(()) => {
                 *res.status_mut() = StatusCode::CREATED;
             }
@@ -550,7 +582,12 @@ impl Server {
                     DufsErrorCode::Conflict.respond(res);
                 }
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
                 DufsErrorCode::Conflict.respond(res);
             }
             Err(err) => return Err(err.into()),
@@ -574,7 +611,14 @@ impl Server {
             return Ok(());
         }
 
-        let source_entry_meta = fs::symlink_metadata(path).await?;
+        let source_entry_meta = match fs::symlink_metadata(path).await {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                status_not_found(res);
+                return Ok(());
+            }
+            Err(err) => return Err(err.into()),
+        };
         let source_entry_is_dir = source_entry_meta.is_dir();
         if !source_entry_is_dir {
             // A symlink to a directory is still a link entry. Keep treating it
@@ -627,7 +671,7 @@ impl Server {
         } else {
             DavDepth::Infinity
         };
-        let dest_existed = fs::symlink_metadata(&dest.path).await.is_ok();
+        let mut dest_existed = fs::symlink_metadata(&dest.path).await.is_ok();
         if !overwrite && dest_existed {
             DufsErrorCode::DestinationExists.respond(res);
             return Ok(());
@@ -647,14 +691,19 @@ impl Server {
             return Ok(());
         }
         if source_entry_is_dir && copy_depth == DavDepth::Infinity {
-            let copy_tree_supported = tokio::task::spawn_blocking({
+            let copy_tree_supported = match tokio::task::spawn_blocking({
                 let path = path.to_path_buf();
                 move || collection_copy_supported(&path)
             })
             .await
-            .ok()
-            .and_then(|result| result.ok())
-            .unwrap_or(false);
+            {
+                Ok(Ok(supported)) => supported,
+                Ok(Err(err)) if err.kind() == io::ErrorKind::NotFound => {
+                    status_not_found(res);
+                    return Ok(());
+                }
+                _ => false,
+            };
             if !copy_tree_supported {
                 status_forbidden_message(
                     res,
@@ -662,14 +711,19 @@ impl Server {
                 );
                 return Ok(());
             }
-            if self.args.auth.has_rules()
-                && !self
-                    .collection_copy_allowed(path, ctx.user())
-                    .await
-                    .unwrap_or(false)
-            {
-                DufsErrorCode::Forbidden.respond(res);
-                return Ok(());
+            if self.args.auth.has_rules() {
+                let allowed = match self.collection_copy_allowed(path, ctx.user()).await {
+                    Ok(allowed) => allowed,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        status_not_found(res);
+                        return Ok(());
+                    }
+                    Err(_) => false,
+                };
+                if !allowed {
+                    DufsErrorCode::Forbidden.respond(res);
+                    return Ok(());
+                }
             }
         }
 
@@ -681,13 +735,23 @@ impl Server {
         {
             return Ok(());
         }
+        if entry_missing(path).await {
+            status_not_found(res);
+            return Ok(());
+        }
         ensure_path_parent(&dest.path).await?;
 
         let mut failures = Vec::new();
         // RFC 4918 §9.8.5: an existing destination is removed before the copy
         // when Overwrite is T. No temporary sibling is created in the parent.
         if dest_existed && overwrite {
-            remove_fs_entry(&dest.path).await?;
+            match remove_fs_entry(&dest.path).await {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    dest_existed = false;
+                }
+                Err(err) => return Err(err.into()),
+            }
         }
         if let Err(err) = copy_entry(
             path,
@@ -698,7 +762,7 @@ impl Server {
         )
         .await
         {
-            return respond_copy_error(err, res);
+            return respond_copy_entry_error(path, err, res).await;
         }
         if !failures.is_empty() {
             self.respond_copy_failures(&dest.path, &failures, res);
@@ -762,7 +826,7 @@ impl Server {
             DufsErrorCode::InvalidOverwrite.respond(res);
             return Ok(());
         };
-        let dest_meta = if dest.case_rename {
+        let mut dest_meta = if dest.case_rename {
             None
         } else {
             fs::symlink_metadata(&dest.path).await.ok()
@@ -835,12 +899,22 @@ impl Server {
         {
             return Ok(());
         }
+        if entry_missing(path).await {
+            status_not_found(res);
+            return Ok(());
+        }
         ensure_path_parent(&dest.path).await?;
 
         // RFC 4918 §9.9.3: an existing destination is removed with Depth:
         // infinity before the move when Overwrite is T.
         if dest_meta.is_some() {
-            remove_fs_entry(&dest.path).await?;
+            match remove_fs_entry(&dest.path).await {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    dest_meta = None;
+                }
+                Err(err) => return Err(err.into()),
+            }
         }
 
         match fs::rename(path, &dest.path).await {
@@ -860,7 +934,11 @@ impl Server {
                     return Ok(());
                 }
                 io::ErrorKind::NotFound => {
-                    DufsErrorCode::Conflict.respond(res);
+                    if entry_missing(path).await {
+                        status_not_found(res);
+                    } else {
+                        DufsErrorCode::Conflict.respond(res);
+                    }
                     return Ok(());
                 }
                 _ => return Err(err.into()),
@@ -1011,6 +1089,21 @@ async fn copy_entry(
     }
 }
 
+async fn entry_missing(path: &Path) -> bool {
+    matches!(
+        fs::symlink_metadata(path).await,
+        Err(err) if err.kind() == io::ErrorKind::NotFound
+    )
+}
+
+async fn respond_copy_entry_error(src: &Path, err: io::Error, res: &mut Response) -> Result<()> {
+    if err.kind() == io::ErrorKind::NotFound && entry_missing(src).await {
+        status_not_found(res);
+        return Ok(());
+    }
+    respond_copy_error(err, res)
+}
+
 fn respond_copy_error(err: io::Error, res: &mut Response) -> Result<()> {
     match err.kind() {
         io::ErrorKind::AlreadyExists => DufsErrorCode::DestinationExists.respond(res),
@@ -1067,6 +1160,21 @@ async fn copy_directory_contents(
 }
 
 async fn remove_fs_entry(path: &Path) -> io::Result<()> {
+    let result = remove_fs_entry_inner(path).await;
+    if let Err(err) = result {
+        // A concurrent delete can make the platform report a different error
+        // (for example ERROR_ACCESS_DENIED on Windows) after the entry is
+        // already gone. Report the operation as not found so callers return
+        // 404/Conflict instead of 500.
+        if err.kind() != io::ErrorKind::NotFound && entry_missing(path).await {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+async fn remove_fs_entry_inner(path: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(path).await?;
     #[cfg(windows)]
     {
@@ -1127,6 +1235,31 @@ mod tests {
             assert_eq!(failure.status, status, "{kind:?}");
             assert_eq!(failure.dest, Path::new("/dest"));
         }
+    }
+
+    #[tokio::test]
+    async fn copy_entry_error_maps_vanished_source_to_not_found() {
+        use assert_fs::prelude::*;
+
+        let dir = assert_fs::TempDir::new().unwrap();
+        let missing = dir.path().join("missing");
+        let mut res = Response::default();
+        respond_copy_entry_error(&missing, io::Error::from(io::ErrorKind::NotFound), &mut res)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+        let existing = dir.child("source.txt");
+        existing.write_str("x").unwrap();
+        let mut res = Response::default();
+        respond_copy_entry_error(
+            existing.path(),
+            io::Error::from(io::ErrorKind::NotFound),
+            &mut res,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
     }
 
     #[test]

@@ -5,6 +5,11 @@ pub(crate) fn is_head_only(method: &Method) -> bool {
     *method == Method::HEAD || *method == Method::OPTIONS
 }
 
+pub(crate) fn is_not_found_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<io::Error>()
+        .is_some_and(|err| err.kind() == io::ErrorKind::NotFound)
+}
+
 pub(crate) fn system_time_to_millis(time: &SystemTime) -> u64 {
     time.duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
@@ -92,16 +97,8 @@ pub(crate) async fn copy_new_file(src: &Path, dest: &Path) -> std::io::Result<()
         .create_new(true)
         .open(dest)
         .await?;
-    if let Err(err) = io::copy(&mut src_file, &mut dest_file).await {
-        drop(dest_file);
-        let _ = fs::remove_file(dest).await;
-        return Err(err);
-    }
-    drop(dest_file);
-    if let Err(err) = fs::set_permissions(dest, permissions).await {
-        let _ = fs::remove_file(dest).await;
-        return Err(err);
-    }
+    io::copy(&mut src_file, &mut dest_file).await?;
+    dest_file.set_permissions(permissions).await?;
     Ok(())
 }
 
@@ -379,6 +376,20 @@ mod tests {
         assert!(params.flag("json"));
         params.set_flag("json");
         assert_eq!(params.get("json"), Some(""));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copy_new_file_keeps_partial_destination_on_failure() {
+        use assert_fs::prelude::*;
+
+        let dir = assert_fs::TempDir::new().unwrap();
+        let src_dir = dir.child("src-dir");
+        src_dir.create_dir_all().unwrap();
+        let dest = dir.child("dest.bin");
+
+        assert!(copy_new_file(src_dir.path(), dest.path()).await.is_err());
+        assert!(std::fs::symlink_metadata(dest.path()).is_ok());
     }
 
     #[tokio::test]
