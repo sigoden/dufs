@@ -1164,14 +1164,50 @@ async fn remove_fs_entry(path: &Path) -> io::Result<()> {
     if let Err(err) = result {
         // A concurrent delete can make the platform report a different error
         // (for example ERROR_ACCESS_DENIED on Windows) after the entry is
-        // already gone. Report the operation as not found so callers return
-        // 404/Conflict instead of 500.
-        if err.kind() != io::ErrorKind::NotFound && entry_missing(path).await {
+        // already gone or delete-pending. Report the operation as not found
+        // so callers return 404/Conflict instead of 500.
+        if err.kind() == io::ErrorKind::NotFound
+            || entry_missing_after_delete_error(path, &err).await
+        {
             return Err(io::Error::from(io::ErrorKind::NotFound));
         }
         return Err(err);
     }
     Ok(())
+}
+
+#[cfg(not(windows))]
+async fn entry_missing_after_delete_error(path: &Path, _err: &io::Error) -> bool {
+    entry_missing(path).await
+}
+
+#[cfg(windows)]
+async fn entry_missing_after_delete_error(path: &Path, err: &io::Error) -> bool {
+    entry_missing(path).await
+        || (is_access_denied_error(err) && wait_for_delete_pending(path).await)
+}
+
+#[cfg(windows)]
+fn is_access_denied_error(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32)
+}
+
+#[cfg(windows)]
+async fn wait_for_delete_pending(path: &Path) -> bool {
+    // While a deleted file has open handles, Windows keeps it in a
+    // delete-pending state where concurrent deletes and metadata queries
+    // fail with ERROR_ACCESS_DENIED. Wait briefly for that state to clear so
+    // transient race errors are classified as NotFound, while genuine
+    // permission errors (where the entry remains readable) still propagate.
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        match fs::symlink_metadata(path).await {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return true,
+            Err(err) if is_access_denied_error(&err) => {}
+            _ => return false,
+        }
+    }
+    false
 }
 
 async fn remove_fs_entry_inner(path: &Path) -> io::Result<()> {

@@ -927,8 +927,11 @@ fn delete_file_concurrent(#[with(&["-A"])] server: TestServer) -> Result<(), Err
         // name to report success, so require at least one 204 instead of
         // exactly one.
         assert!(statuses.iter().any(|status| *status == 204), "{statuses:?}");
-        for status in statuses {
-            assert!(status == 204 || status == 404, "unexpected status {status}");
+        for status in &statuses {
+            assert!(
+                *status == 204 || *status == 404,
+                "unexpected status {status} in {statuses:?}"
+            );
         }
     }
     Ok(())
