@@ -118,6 +118,8 @@ pub struct AdvancedSettings {
     )]
     #[default(default_tls_handshake_timeout())]
     pub tls_handshake_timeout: Duration,
+    #[serde(default)]
+    pub skip_internal_log: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, Default)]
@@ -206,6 +208,9 @@ pub(crate) fn apply_setting(args: &mut Args, setting: &str) -> Result<()> {
         "tls-handshake-timeout" => {
             args.set.tls_handshake_timeout = parse_duration_allow_zero(value)?;
         }
+        "skip-internal-log" => {
+            args.set.skip_internal_log = parse_bool(value)?;
+        }
         _ => bail!("Unknown setting `{key}`. Run `dufs --set help` to list available settings"),
     }
     Ok(())
@@ -279,6 +284,14 @@ pub(crate) fn check_removed_keys(contents: &str) -> Result<()> {
         bail!("`allow-symlink` has been removed, use `external-symlinks` instead");
     }
     Ok(())
+}
+
+pub(crate) fn parse_bool(value: &str) -> Result<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => bail!("Invalid boolean `{value}`, expected `true` or `false`"),
+    }
 }
 
 pub(crate) fn parse_duration(value: &str) -> Result<Duration> {
