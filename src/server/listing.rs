@@ -380,6 +380,7 @@ impl Server {
     ) -> Option<SearchTruncationReason> {
         let hidden = self.hidden.clone();
         let search = search.to_owned();
+        let folded_search = fold_uname(&search);
         let prefix = self.relative_parts(path);
         let entries = stream_dir_entries(
             DirWalkConfig {
@@ -393,7 +394,13 @@ impl Server {
                 user: ctx.user.clone(),
                 max_entries,
             },
-            move |x| get_file_name(x.path()).to_lowercase().contains(&search),
+            move |x| {
+                let name = get_file_name(x.path());
+                name.to_lowercase().contains(&search)
+                    // Other spellings of the same text, such as decomposed names from macOS.
+                    || (!(name.is_ascii() && search.is_ascii())
+                        && fold_uname(name).contains(&folded_search))
+            },
         );
         pin_mut!(entries);
         while let Some(item) = futures_util::StreamExt::next(&mut entries).await {
