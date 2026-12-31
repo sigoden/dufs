@@ -369,15 +369,15 @@ Log user-agent
 dufs --log-format '$remote_addr "$request" $status $http_user_agent'
 ```
 ```
-2022-08-06T06:53:55+08:00 INFO - 127.0.0.1 "GET /" 200 Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/104.0.0.0 Safari/537.36
+127.0.0.1 "GET /" 200 Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/104.0.0.0 Safari/537.36
 ```
 
 Log remote-user
 ```
-dufs --log-format '$remote_addr $remote_user "$request" $status' -a /@admin:admin -a /folder1@user1:pass1
+dufs --log-format '$remote_addr $remote_user "$request" $status' -a admin:admin@/:rw -a user1:pass1@/folder1:rw
 ```
 ```
-2022-08-06T07:04:37+08:00 INFO - 127.0.0.1 admin "GET /" 200
+127.0.0.1 admin "GET /" 200
 ```
 
 ## Environment variables
