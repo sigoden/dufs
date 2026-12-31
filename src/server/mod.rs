@@ -16,9 +16,9 @@ use crate::http::{
 };
 use crate::http_logger::sanitize_log_value;
 use crate::utils::{
-    contains_ntfs_stream_syntax, decode_uri, encode_uri, get_file_name, is_valid_new_component,
-    join_within, names_case_equivalent, parse_range, parse_range_strict, to_last_modified,
-    try_get_file_name, RangeParse,
+    contains_ntfs_stream_syntax, decode_uri, encode_uri, fold_uname, get_file_name,
+    is_valid_new_component, join_within, names_case_equivalent, parse_range, parse_range_strict,
+    to_last_modified, try_get_file_name, RangeParse,
 };
 
 use anyhow::{anyhow, Result};

@@ -171,3 +171,31 @@ fn search_timeout_truncates_and_reports(
     let resp = reqwest::blocking::get(format!("{}?q=hit-&json", server.url()))?;
     assert_truncated_search(resp, "timeout", &generated, Some(400))
 }
+
+#[rstest]
+#[case::decomposed_name("Re\u{301}sume\u{301}.txt", "r\u{e9}sum\u{e9}", true)]
+#[case::decomposed_query("R\u{e9}sum\u{e9}.txt", "re\u{301}sume\u{301}", true)]
+#[case::decomposed_hangul("\u{1107}\u{1169}\u{1100}\u{1169}.txt", "\u{bcf4}\u{ace0}", true)]
+#[case::exact_name_with_final_sigma("ΟΔΟΣ.txt", "ΟΔΟΣ", true)]
+#[case::sharp_s_name("Straße.txt", "strasse", true)]
+#[case::sharp_s_query("STRASSE.txt", "straße", true)]
+#[case::base_letter_in_decomposed_name("Re\u{301}sume\u{301}.txt", "resume", false)]
+#[case::base_letter_prefix_of_decomposed_name("Cafe\u{301}.txt", "cafe", true)]
+#[case::other_accent("Re\u{301}sume\u{301}.txt", "r\u{e8}sum\u{e8}", false)]
+fn search_matches_equivalent_unicode_names(
+    #[with(&["-A"])] server: TestServer,
+    #[case] name: &str,
+    #[case] query: &str,
+    #[case] found: bool,
+) -> Result<(), Error> {
+    fs::write(server.path().join(name), b"match")?;
+
+    let mut url = server.url();
+    url.query_pairs_mut()
+        .append_pair("q", query)
+        .append_pair("json", "");
+    let json: Value = serde_json::from_str(&reqwest::blocking::get(url)?.text()?)?;
+    let expected: Vec<String> = found.then(|| name.to_owned()).into_iter().collect();
+    assert_eq!(json_path_names_from_value(&json), expected);
+    Ok(())
+}
