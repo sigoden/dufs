@@ -271,6 +271,7 @@ mod tests {
             headers: &headers,
             user: None,
             access_paths: GuardedAccess::new(AccessPerm::ReadOnly),
+            via_token: false,
         };
         let mut res = Response::default();
         server

@@ -223,6 +223,49 @@ fn render_index_explicit_grant(
 }
 
 #[rstest]
+fn render_spa_rejects_share_token_outside_route() -> Result<(), Error> {
+    let server = server(&[
+        "--auth",
+        "guest:pass@/dir1:rw,/index.html:ro",
+        "--render-spa",
+    ]);
+    let client = reqwest::blocking::Client::new();
+
+    let token = client
+        .get(format!("{}dir1/route?tokengen", server.url()))
+        .basic_auth("guest", Some("pass"))
+        .send()?
+        .text()?;
+
+    // The token's exact route is authorized, but it does not exist. SPA
+    // fallback must not read the root index.html outside the token route.
+    let resp = client
+        .get(format!("{}dir1/route?token={token}", server.url()))
+        .send()?;
+    assert_eq!(resp.status(), 404);
+    assert!(!resp.text()?.contains("This is index.html"));
+
+    // Direct access to the fallback file remains rejected by the token scope.
+    let resp = client
+        .get(format!("{}index.html?token={token}", server.url()))
+        .send()?;
+    assert_eq!(resp.status(), 401);
+
+    // An existing file on the token's exact route still works.
+    let file_token = client
+        .get(format!("{}dir1/test.txt?tokengen", server.url()))
+        .basic_auth("guest", Some("pass"))
+        .send()?
+        .text()?;
+    let resp = client
+        .get(format!("{}dir1/test.txt?token={file_token}", server.url()))
+        .send()?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text()?, "This is dir1/test.txt");
+    Ok(())
+}
+
+#[rstest]
 #[case(&["--render-spa"])]
 #[case(&["--render-spa", "--render-try-index"])]
 fn render_spa_propfind_missing_file(#[case] render_args: &[&str]) -> Result<(), Error> {
