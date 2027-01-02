@@ -100,6 +100,11 @@ impl AccessControl {
             if access_paths.has_conflicting_names() {
                 bail!("Ambiguous auth paths for `{user}`: names may alias on some filesystems");
             }
+            if users.contains_key(user) {
+                bail!(
+                    "Invalid auth, duplicate user `{user}`: combine paths with commas in a single rule"
+                );
+            }
             if pass.starts_with("$6$") {
                 use_hashed_password = true;
             }
@@ -893,6 +898,8 @@ mod tests {
             vec!["user:@/:rw"],
             vec!["user:pass@/:rwx"],
             vec!["user:pass@/:rw,/:ro"],
+            vec!["alice:pass@/secret:ro", "alice:pass@/:rw"],
+            vec!["alice:$6$salt$hash@/secret:ro", "alice:plain@/:rw"],
         ] {
             assert!(AccessControl::new(&rules).is_err(), "{rules:?}");
         }
