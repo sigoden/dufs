@@ -44,7 +44,7 @@ impl Server {
         ctx: &RequestContext<'_>,
         res: &mut Response,
     ) -> Result<()> {
-        if path.extension().is_none() {
+        if !ctx.via_token && path.extension().is_none() {
             let index_path = self.args.serve_path.join(INDEX_NAME);
             let index_is_file = fs::metadata(&index_path)
                 .await

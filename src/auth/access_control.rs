@@ -496,10 +496,12 @@ impl AccessControl {
     ///
     /// Unlike [`Self::guard`], the check is not scoped to the request path. It
     /// is used for files that are served implicitly, such as the index file
-    /// rendered for a directory request or used as the SPA fallback. A share
-    /// token's path scope is intentionally not re-applied here: the token
-    /// scopes the requested route, while the index file is part of that
-    /// route's response.
+    /// rendered for a directory request. A share token's path scope is
+    /// intentionally not re-applied here: the token scopes the requested
+    /// directory route, while its index file is part of that route's response.
+    /// The SPA fallback is not covered by this exception because it can read
+    /// an index file outside the token's route; callers must reject it for
+    /// token-authenticated requests.
     pub async fn can_read(&self, user: Option<&str>, path: &str, root: &Path) -> bool {
         self.can_access_file(user, path, &Method::GET, root).await
     }

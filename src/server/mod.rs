@@ -189,6 +189,7 @@ pub(crate) struct RequestContext<'a> {
     pub(crate) headers: &'a HeaderMap<HeaderValue>,
     pub(crate) user: Option<String>,
     pub(crate) access_paths: GuardedAccess,
+    pub(crate) via_token: bool,
 }
 
 impl RequestContext<'_> {
@@ -464,6 +465,7 @@ impl Server {
             headers,
             user,
             access_paths,
+            via_token,
         };
 
         if self.args.path_is_file {
