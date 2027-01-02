@@ -221,7 +221,8 @@ fn asset_drive_relative_path_is_not_served(tmpdir: TempDir, port: Port) -> Resul
 
     let drive = match cwd.path().components().next() {
         Some(Component::Prefix(prefix)) => prefix.as_os_str().to_string_lossy().into_owned(),
-        // e.g. a UNC path; the drive-relative form does not apply.
+        // No Prefix component (for example a relative path); the drive-relative
+        // form does not apply.
         _ => {
             child.kill()?;
             return Ok(());

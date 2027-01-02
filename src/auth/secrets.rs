@@ -137,7 +137,8 @@ pub(crate) fn validate_nonce_at(
         u32::from_str_radix(&n[..NONCE_TIME_LEN], 16),
         u64::from_str_radix(&n[NONCE_TIME_LEN..NONCE_HASH_OFFSET], 16),
     ) {
-        //check tag before evaluating time so clock skew never turns an authentic nonce into an invalid one
+        // Check the tag before evaluating time so a forged nonce is not reported
+        // as stale, while still tolerating only a small forward clock skew.
         let tag = hex::encode(nonce_secret.tag(secs_nonce, random));
         if constant_time_eq(
             &tag.as_bytes()[..NONCE_HASH_LEN],

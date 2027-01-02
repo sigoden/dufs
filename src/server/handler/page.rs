@@ -170,9 +170,7 @@ impl Server {
                 HeaderValue::from_static("nosniff"),
             );
             if ctx.head_only() {
-                // HEAD skips listing/search, so the generated output does not
-                // represent the GET body. Omit Content-Length instead of
-                // advertising a mismatched one.
+                // HEAD skips listing/search; don't advertise a mismatched Content-Length.
                 return Ok(());
             }
             res.headers_mut()
@@ -226,9 +224,7 @@ impl Server {
             HeaderValue::from_static("nosniff"),
         );
         if ctx.head_only() {
-            // HEAD skips listing/search, so the generated output does not
-            // represent the GET body. Omit Content-Length instead of
-            // advertising a mismatched one.
+            // HEAD skips listing/search; don't advertise a mismatched Content-Length.
             return Ok(());
         }
         res.headers_mut()

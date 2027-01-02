@@ -299,7 +299,7 @@ pub fn is_ipv6_available() -> bool {
     std::net::TcpListener::bind("[::]:0").is_ok() && std::net::TcpListener::bind("[::1]:0").is_ok()
 }
 
-/// Wait a max of 2s for the server on `port` to become reachable.
+/// Wait up to about 3s for the server on `port` to become reachable.
 pub fn wait_for_port(port: &Port) {
     let start_wait = Instant::now();
 

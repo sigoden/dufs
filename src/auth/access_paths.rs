@@ -258,9 +258,10 @@ impl AccessPaths {
     }
     /// Resolve `path` against the permission tree.
     ///
-    /// This drops the configured children of the matched node and is used by
-    /// unit tests only; production callers use [`Self::guard`], which keeps
-    /// them so recursive operations can inspect the subtree.
+    /// This is used by unit tests only. It keeps the configured children when
+    /// the resolved effective permission is `IndexOnly` and drops them
+    /// otherwise; production callers use [`Self::guard`], which keeps them so
+    /// recursive operations can inspect the subtree.
     ///
     /// `root` is the on-disk directory the relative `path` resolves against. It
     /// is used to recognize filesystem aliases of configured names: the backing
@@ -560,6 +561,8 @@ pub struct EntryAccess {
     pub perm: AccessPerm,
     /// Whether the subtree rooted at the entry contains a rule stricter than
     /// read-write. For directories this blocks recursive delete and move.
+    /// [`AccessPaths::entry_access`] only sets this for read-write entries, but
+    /// callers may downgrade `perm` afterwards without clearing it.
     pub restricted: bool,
     /// Whether the access rules allow deleting the entry itself. For a final
     /// symlink this depends on the link path rather than its target, so it can

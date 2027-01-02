@@ -294,7 +294,7 @@ impl<'a> IfParser<'a> {
         Err(())
     }
 
-    /// Parse `[entity-tag]` (RFC 4918 §10.4.1). The ETag itself is a quoted
+    /// Parse `[entity-tag]` (RFC 4918 §10.4.2 "Syntax"). The ETag itself is a quoted
     /// string with an optional `W/` prefix, so `]` may legally appear inside
     /// the quoted opaque tag.
     fn parse_etag(&mut self) -> Result<String, ()> {
