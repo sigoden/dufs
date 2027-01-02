@@ -72,8 +72,8 @@ pub(crate) async fn resolve_target(root: &Path, path: &Path) -> ResolvedTarget {
 
 /// Convert an absolute path below `root` into a `/`-separated relative path.
 ///
-/// Returns `None` when the path is not lexically below `root` or contains
-/// components other than normal names.
+/// `.` components are ignored. Returns `None` when the path is not lexically
+/// below `root` or contains components other than normal names and `.`.
 pub(crate) fn relative_path(root: &Path, path: &Path) -> Option<String> {
     let rel = path.strip_prefix(root).ok()?;
     path_to_rel(rel)
@@ -130,6 +130,8 @@ pub(crate) async fn resolve_missing_rel(abs: &Path, root: &Path) -> ResolvedTarg
     }
 }
 
+/// Convert a relative path into a `/`-separated string, ignoring `.`
+/// components and returning `None` for any other non-normal component.
 pub(crate) fn path_to_rel(path: &Path) -> Option<String> {
     let mut parts = vec![];
     for component in path.components() {

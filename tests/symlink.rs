@@ -93,13 +93,12 @@ fn move_directory_symlink_onto_directory_symlink_replaces_entry(
     Ok(())
 }
 
-/// A real directory cannot replace a directory symlink entry, so the conflict
-/// response must report the entry type separately from its resolved target.
+/// With `Overwrite: F`, replacing a directory symlink entry reports the resolved
+/// target type and the entry type separately. With `Overwrite: T`, the symlink
+/// entry itself is replaced and the original target directory is left intact.
 #[cfg(unix)]
 #[rstest]
-fn move_directory_onto_directory_symlink_rejected(
-    #[with(&["-A"])] server: TestServer,
-) -> Result<(), Error> {
+fn move_directory_onto_directory_symlink(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     std::fs::create_dir(server.path().join("srcdir"))?;
     std::fs::write(server.path().join("srcdir/file.txt"), "DATA")?;
     std::fs::create_dir(server.path().join("realdir"))?;
@@ -1607,11 +1606,11 @@ fn put_dangling_symlink_inside_root_creates_target(
     Ok(())
 }
 
-/// `COPY` with overwrite must follow the same resolution for a dangling
-/// interior symlink destination.
+/// `COPY` with overwrite replaces a final dangling symlink entry instead of
+/// following it, so the link's target (`target.txt`) is not created.
 #[cfg(unix)]
 #[rstest]
-fn copy_to_dangling_symlink_inside_root_creates_target(
+fn copy_to_dangling_symlink_inside_root_replaces_entry(
     #[with(&["-A"])] server: TestServer,
 ) -> Result<(), Error> {
     symlink_file("target.txt", server.path().join("link"))?;
@@ -1784,11 +1783,11 @@ fn mkcol_on_symlink_rejected(
     Ok(())
 }
 
-/// Renaming a directory over a dangling symlink fails with ENOTDIR on Unix;
-/// reject it as an invalid destination instead of returning a server error.
+/// Renaming a directory with `Overwrite: T` over a final dangling symlink
+/// replaces the link entry with the directory instead of failing.
 #[cfg(unix)]
 #[rstest]
-fn move_dir_onto_dangling_symlink_rejected(
+fn move_dir_onto_dangling_symlink_replaces_entry(
     #[with(&["-A"])] server: TestServer,
 ) -> Result<(), Error> {
     std::fs::create_dir(server.path().join("srcdir"))?;

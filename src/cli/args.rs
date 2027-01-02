@@ -49,10 +49,11 @@ pub struct Args {
 }
 
 impl Args {
-    /// Parse command-line arguments.
+    /// Parse command-line arguments from already-matched CLI values.
     ///
-    /// If a parsing error occurred, exit the process and print out informative
-    /// error message to user.
+    /// Returns an error for invalid configuration or validation failures; the
+    /// caller is responsible for reporting it. CLI syntax errors are handled by
+    /// `get_matches`, which exits before this function is called.
     pub fn parse(matches: ArgMatches) -> Result<Args> {
         let mut args = Self::load_config(&matches)?;
         args.apply_cli(&matches)?;

@@ -25,9 +25,11 @@ pub const DESTINATION_ENTRY_IS_DIR_HEADER: &str = "x-dufs-destination-entry-is-d
 /// server both return 403). Clients can tell them apart through
 /// [`ERROR_CODE_HEADER`].
 ///
-/// Error codes are intended for the dufs web UI and HTTP API clients. They are
-/// **not applicable to WebDAV responses**, which report errors through DAV XML
-/// error bodies as defined by RFC 4918.
+/// Error codes are intended for the dufs web UI and HTTP API clients. WebDAV
+/// responses may also include this header. Most WebDAV error responses use
+/// plain text with the status code, while RFC 4918 DAV XML is used for 207
+/// responses and specific error conditions; clients should not treat the
+/// header as protocol semantics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DufsErrorCode {
     // 400

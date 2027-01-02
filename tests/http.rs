@@ -663,7 +663,8 @@ fn put_file(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.text()?, "abc");
 
-    // RFC 9110 §9.3.4: overwriting an existing representation is 204.
+    // RFC 9110 §9.3.4 requires 201 only when creating a new resource; dufs
+    // returns 204 when overwriting an existing representation.
     let resp = fetch!(b"PUT", &url).body(b"xyz".to_vec()).send()?;
     assert_eq!(resp.status(), 204);
     let resp = reqwest::blocking::get(url)?;

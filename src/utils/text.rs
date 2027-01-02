@@ -29,12 +29,14 @@ pub fn contains_ntfs_stream_syntax(value: &str) -> bool {
     cfg!(windows) && value.contains(':')
 }
 
-/// Whether a single path component is safe to create on the current platform.
+/// Whether a single path component is safe to use on the current platform.
 ///
-/// Existing directory entries are matched exactly by the caller instead. This
-/// check only applies to names that do not exist yet, where Win32 would
-/// otherwise silently rewrite the name (`foo.` -> `foo`), address a device
-/// (`NUL`) or treat a colon as an alternate data stream.
+/// Callers match existing directory entries exactly first, but this check is
+/// not limited to names that do not exist yet: Windows request parsing and
+/// case-rename resolution also validate candidate components with it.
+/// Rejecting Win32 aliases and invalid names prevents the platform from
+/// silently rewriting a name (`foo.` -> `foo`), addressing a device (`NUL`)
+/// or treating a colon as an alternate data stream.
 pub fn is_valid_new_component(value: &str) -> bool {
     if value.is_empty() || value == "." || value == ".." || value.contains('\0') {
         return false;

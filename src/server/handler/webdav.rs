@@ -727,8 +727,7 @@ impl Server {
             }
         }
 
-        // RFC 9110 §13.2.1: ignore conditional headers when the same request
-        // without them would have failed before processing request content.
+        // RFC 9110 §13.2.1: ignore conditional headers if the request fails before content.
         if !self
             .check_dav_preconditions(req.headers(), target, ctx.user(), res)
             .await
@@ -742,8 +741,9 @@ impl Server {
         ensure_path_parent(&dest.path).await?;
 
         let mut failures = Vec::new();
-        // RFC 4918 §9.8.5: an existing destination is removed before the copy
-        // when Overwrite is T. No temporary sibling is created in the parent.
+        // RFC 4918 §9.8.4 defines COPY overwrite behavior. This implementation
+        // removes an existing destination before copying when Overwrite is T
+        // and creates no temporary sibling in the parent directory.
         if dest_existed && overwrite {
             match remove_fs_entry(&dest.path).await {
                 Ok(()) => {}
@@ -891,8 +891,7 @@ impl Server {
             return Ok(());
         }
 
-        // RFC 9110 §13.2.1: ignore conditional headers when the same request
-        // without them would have failed before processing request content.
+        // RFC 9110 §13.2.1: ignore conditional headers if the request fails before content.
         if !self
             .check_dav_preconditions(req.headers(), target, ctx.user(), res)
             .await

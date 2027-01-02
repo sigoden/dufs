@@ -17,9 +17,9 @@ impl Server {
             .handle_upload_inner(path, upload_offset, headers, user, body, res)
             .await;
         if result.is_err() {
-            // Preserve the previous connection handling: an upload that fails
-            // inside the handler has already taken responsibility for the
-            // request body, so the connection must not be reused.
+            // A failed upload may have consumed the request body or left it
+            // unread, so discard the body; the server then marks the HTTP/1.1
+            // connection as non-reusable.
             body.take();
         }
         result

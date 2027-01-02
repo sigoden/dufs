@@ -21,9 +21,9 @@
  * @property {boolean} allow_search
  * @property {boolean} allow_archive
  * @property {boolean} auth
- * @property {string} user
+ * @property {string|null} user
  * @property {boolean} dir_exists
- * @property {string} editable
+ * @property {boolean} editable
  * @property {boolean} [search_truncated]
  * @property {"max_results" | "max_entries" | "timeout"} [search_truncated_reason]
  */
@@ -74,7 +74,7 @@ const ICONS = {
 }
 
 /**
- * @type Map<string, Uploader>
+ * @type {Map<number, Uploader>}
  */
 const failUploaders = new Map();
 
@@ -715,8 +715,10 @@ function renderPathsTableBody() {
     if (len > 0) {
       $pathsTable.classList.remove("hidden");
     }
-    // Show an action column when it is available for the current directory or
-    // at least one entry. Rows without permission render the action disabled.
+    // The Actions column and each row's action cell are always rendered.
+    // `showMove` and `showDelete` only control whether the corresponding
+    // buttons are generated: when false they are omitted (not disabled), while
+    // generated buttons for rows without permission are rendered disabled.
     const showMove =
       (DATA.allow_upload && DATA.allow_delete) ||
       DATA.paths.some((p) => p?.allow_upload && p?.allow_delete);

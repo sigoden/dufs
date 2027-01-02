@@ -200,7 +200,7 @@ pub(crate) fn check_auth_with_timeout(
 }
 
 /// Verify a Digest `Authorization` header. Returns `None` for malformed input;
-/// `check_auth` maps that to [`AuthResult::Invalid`].
+/// `check_auth_with_timeout` maps that to [`AuthResult::Invalid`].
 pub(crate) fn check_digest_auth(
     value: &[u8],
     method: &str,

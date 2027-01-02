@@ -87,7 +87,8 @@ fn allow_upload_not_exist_dir(
 #[rstest]
 #[case::upload_no_override(&["--allow-upload"], 403)]
 #[case::delete_no_override(&["--allow-delete"], 403)]
-// RFC 9110 §9.3.4: overwriting an existing representation is 204, not 201.
+// RFC 9110 §9.3.4 requires 201 only when creating a new resource; dufs
+// returns 204 when overwriting an existing representation.
 #[case::upload_delete_can_override(&["-A"], 204)]
 fn put_existing_file(#[case] args: &[&str], #[case] expected_status: u16) -> Result<(), Error> {
     let server = server(args);
