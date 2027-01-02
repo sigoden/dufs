@@ -2,7 +2,7 @@ use super::*;
 use std::pin::Pin;
 use std::sync::Mutex;
 use std::task::{Context, Poll};
-use tokio::io::{AsyncRead, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub(crate) struct ZipDirConfig {
     pub(crate) access_paths: GuardedAccess,
@@ -116,17 +116,95 @@ impl AsyncRead for ZipBodyReader {
     }
 }
 
-fn is_client_disconnect(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        cause.downcast_ref::<io::Error>().is_some_and(|err| {
-            matches!(
-                err.kind(),
-                io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::ConnectionAborted
-                    | io::ErrorKind::ConnectionReset
-            )
-        })
-    })
+const UNEXPECTED_ARCHIVE_ERROR: &str = "archive generation terminated unexpectedly";
+
+fn is_client_disconnect_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+    )
+}
+
+struct ZipTaskWriter {
+    inner: tokio::io::DuplexStream,
+    error: Arc<Mutex<Option<String>>>,
+    completed: bool,
+    client_disconnected: bool,
+}
+
+impl ZipTaskWriter {
+    fn new(inner: tokio::io::DuplexStream, error: Arc<Mutex<Option<String>>>) -> Self {
+        Self {
+            inner,
+            error,
+            completed: false,
+            client_disconnected: false,
+        }
+    }
+
+    fn complete(&mut self) {
+        self.completed = true;
+    }
+
+    fn fail(&mut self, message: String) {
+        if let Ok(mut error) = self.error.lock() {
+            *error = Some(message);
+        }
+        self.completed = true;
+    }
+
+    fn client_disconnected(&self) -> bool {
+        self.client_disconnected
+    }
+
+    fn record_write_result<T>(&mut self, result: &Poll<io::Result<T>>) {
+        if let Poll::Ready(Err(err)) = result {
+            if is_client_disconnect_error(err) {
+                self.client_disconnected = true;
+            }
+        }
+    }
+}
+
+impl Drop for ZipTaskWriter {
+    fn drop(&mut self) {
+        if !self.completed {
+            if let Ok(mut error) = self.error.lock() {
+                if error.is_none() {
+                    *error = Some(UNEXPECTED_ARCHIVE_ERROR.to_string());
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for ZipTaskWriter {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.inner).poll_write(cx, buf);
+        this.record_write_result(&result);
+        result
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.inner).poll_flush(cx);
+        this.record_write_result(&result);
+        result
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.inner).poll_shutdown(cx);
+        this.record_write_result(&result);
+        result
+    }
 }
 
 impl Server {
@@ -136,8 +214,9 @@ impl Server {
         ctx: &RequestContext<'_>,
         res: &mut Response,
     ) -> Result<()> {
-        let (mut writer, reader) = tokio::io::duplex(BUF_SIZE);
+        let (writer, reader) = tokio::io::duplex(BUF_SIZE);
         let error_slot = Arc::new(Mutex::new(None));
+        let mut writer = ZipTaskWriter::new(writer, error_slot.clone());
         let filename = try_get_file_name(path)?;
         set_content_disposition(res, Disposition::Attachment, &format!("{filename}.zip"))?;
         res.headers_mut()
@@ -154,7 +233,6 @@ impl Server {
         let auth = self.args.auth.clone();
         let user = ctx.user.clone();
         let access_paths = ctx.access_paths.clone();
-        let task_error_slot = error_slot.clone();
         tokio::spawn(async move {
             let config = ZipDirConfig {
                 access_paths,
@@ -166,21 +244,23 @@ impl Server {
                 user,
                 running,
             };
-            if let Err(e) = zip_dir(&mut writer, &path, config).await {
-                let message = e.to_string();
-                if let Ok(mut error) = task_error_slot.lock() {
-                    *error = Some(message.clone());
-                }
-                // Closing the write half wakes the response body reader; the
-                // stored error turns this into an aborted body instead of a
-                // normal EOF.
-                drop(writer);
-                if !is_client_disconnect(&e) {
-                    error!(
-                        "Failed to zip {}, {}",
-                        sanitize_log_value(&path.display().to_string()),
-                        sanitize_log_value(&message)
-                    );
+            match zip_dir(&mut writer, &path, config).await {
+                Ok(()) => writer.complete(),
+                Err(e) => {
+                    let message = e.to_string();
+                    let client_disconnected = writer.client_disconnected();
+                    writer.fail(message.clone());
+                    // Closing the write half wakes the response body reader;
+                    // the stored error turns this into an aborted body instead
+                    // of a normal EOF.
+                    drop(writer);
+                    if !client_disconnected {
+                        error!(
+                            "Failed to zip {}, {}",
+                            sanitize_log_value(&path.display().to_string()),
+                            sanitize_log_value(&message)
+                        );
+                    }
                 }
             }
         });
@@ -199,5 +279,73 @@ impl Server {
         let boxed_body = stream_body.boxed();
         *res.body_mut() = boxed_body;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    async fn read_body_error(
+        reader: tokio::io::DuplexStream,
+        error: Arc<Mutex<Option<String>>>,
+    ) -> io::Error {
+        let mut reader = ZipBodyReader {
+            inner: reader,
+            error,
+        };
+        let mut buf = [0u8; 16];
+        reader
+            .read(&mut buf)
+            .await
+            .expect_err("body must report the producer error")
+    }
+
+    #[tokio::test]
+    async fn zip_task_panic_aborts_body() {
+        let (writer, reader) = tokio::io::duplex(64);
+        let error = Arc::new(Mutex::new(None));
+        let mut writer = ZipTaskWriter::new(writer, error.clone());
+        let task = tokio::spawn(async move {
+            let _ = &mut writer;
+            panic!("simulated panic");
+        });
+        assert!(task.await.expect_err("task should panic").is_panic());
+        let err = read_body_error(reader, error).await;
+        assert!(err.to_string().contains(UNEXPECTED_ARCHIVE_ERROR));
+    }
+
+    #[tokio::test]
+    async fn zip_task_cancellation_aborts_body() {
+        let (writer, reader) = tokio::io::duplex(64);
+        let error = Arc::new(Mutex::new(None));
+        let writer = ZipTaskWriter::new(writer, error.clone());
+        let task = tokio::spawn(async move {
+            let _writer = writer;
+            std::future::pending::<()>().await;
+        });
+        task.abort();
+        assert!(task
+            .await
+            .expect_err("task should be cancelled")
+            .is_cancelled());
+        let err = read_body_error(reader, error).await;
+        assert!(err.to_string().contains(UNEXPECTED_ARCHIVE_ERROR));
+    }
+
+    #[tokio::test]
+    async fn zip_task_normal_completion_keeps_clean_eof() {
+        let (writer, reader) = tokio::io::duplex(64);
+        let error = Arc::new(Mutex::new(None));
+        let mut writer = ZipTaskWriter::new(writer, error.clone());
+        writer.complete();
+        drop(writer);
+        let mut reader = ZipBodyReader {
+            inner: reader,
+            error,
+        };
+        let mut buf = [0u8; 16];
+        assert_eq!(reader.read(&mut buf).await.unwrap(), 0);
     }
 }
